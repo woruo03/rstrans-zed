@@ -448,7 +448,12 @@ impl TranslationEngine {
         );
 
         if miss_texts.is_empty() {
-            return Ok(complete_batch_outcome(results, cache_hits, 0, skipped_count));
+            return Ok(complete_batch_outcome(
+                results,
+                cache_hits,
+                0,
+                skipped_count,
+            ));
         }
 
         let ctx = DispatchContext {
@@ -706,11 +711,10 @@ impl TranslationEngine {
 
             let Some(provider) = slot.provider.as_ref() else {
                 if saw_non_rate_limit_err.is_none() {
-                    saw_non_rate_limit_err = Some(EngineError::Config(
-                        slot.init_error
-                            .clone()
-                            .unwrap_or_else(|| format!("provider {:?} unavailable", slot.id)),
-                    ));
+                    saw_non_rate_limit_err =
+                        Some(EngineError::Config(slot.init_error.clone().unwrap_or_else(
+                            || format!("provider {:?} unavailable", slot.id),
+                        )));
                 }
                 continue;
             };
@@ -808,10 +812,8 @@ impl TranslationEngine {
         };
 
         for chunk in chunks {
-            let chunk_pending_pairs: Vec<(usize, usize)> = chunk
-                .iter()
-                .map(|&pos| (pos, batch.pending[pos]))
-                .collect();
+            let chunk_pending_pairs: Vec<(usize, usize)> =
+                chunk.iter().map(|&pos| (pos, batch.pending[pos])).collect();
             let chunk_restored = self
                 .execute_and_cache_chunk(&chunk_ctx, &chunk_pending_pairs)
                 .await?;
@@ -926,7 +928,9 @@ impl TranslationEngine {
                 .iter()
                 .map(|&(_, orig_idx)| ctx.texts[orig_idx].as_str())
                 .collect();
-            ctx.dispatch.glossary.format_prompt_fragment(&chunk_raw_refs)
+            ctx.dispatch
+                .glossary
+                .format_prompt_fragment(&chunk_raw_refs)
         } else {
             None
         };
@@ -1581,8 +1585,12 @@ mod tests {
             Some("Reset state to empty".to_owned()),
         ];
         let mut results = vec![None; raw_items.len()];
-        let (unresolved, skipped_count) =
-            filter_skippable(&mut raw_items, "zh-CN", SkipTargetLang::Enabled, &mut results);
+        let (unresolved, skipped_count) = filter_skippable(
+            &mut raw_items,
+            "zh-CN",
+            SkipTargetLang::Enabled,
+            &mut results,
+        );
 
         assert_eq!(
             unresolved,

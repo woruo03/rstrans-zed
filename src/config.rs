@@ -325,7 +325,11 @@ fn xdg_dir_from(
 
 /// Return the XDG config root on Linux (`$XDG_CONFIG_HOME` or `$HOME/.config`).
 pub fn xdg_config_home() -> Option<PathBuf> {
-    xdg_dir_from(env::var_os("XDG_CONFIG_HOME"), env::var_os("HOME"), ".config")
+    xdg_dir_from(
+        env::var_os("XDG_CONFIG_HOME"),
+        env::var_os("HOME"),
+        ".config",
+    )
 }
 
 /// Return the XDG cache root on Linux (`$XDG_CACHE_HOME` or `$HOME/.cache`).
@@ -666,7 +670,11 @@ fn extract_zed_lsp_section(mut root: Value) -> Option<Value> {
     rstrans
         .remove("settings")
         .filter(|v| !v.is_null())
-        .or_else(|| rstrans.remove("initialization_options").filter(|v| !v.is_null()))
+        .or_else(|| {
+            rstrans
+                .remove("initialization_options")
+                .filter(|v| !v.is_null())
+        })
 }
 
 #[cfg(test)]
@@ -926,15 +934,20 @@ mod tests {
             }
         });
         let section = extract_zed_lsp_section(root).expect("fallback to init_options");
-        assert_eq!(section["languages"]["target"], "fr", "must fall back past null settings");
+        assert_eq!(
+            section["languages"]["target"], "fr",
+            "must fall back past null settings"
+        );
 
         let dir = tempdir().expect("tempdir");
-        let (cfg, src) = resolve_for_lsp_update(
-            Some(dir.path()),
-            serde_json::json!({ "rstrans": null }),
-        )
-        .expect("null envelope");
-        assert_eq!(src, ConfigSource::Default, "rstrans: null must unwrap as empty payload");
+        let (cfg, src) =
+            resolve_for_lsp_update(Some(dir.path()), serde_json::json!({ "rstrans": null }))
+                .expect("null envelope");
+        assert_eq!(
+            src,
+            ConfigSource::Default,
+            "rstrans: null must unwrap as empty payload"
+        );
         assert_eq!(cfg, ZedConfig::default(), "null envelope yields defaults");
     }
 

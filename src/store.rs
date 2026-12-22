@@ -40,6 +40,9 @@ fn is_corrupt_sqlite_error(err: &CacheError) -> bool {
 /// its sidecar files are removed and creation is retried once. If opening still fails (or fails
 /// for another reason such as permissions), falls back to an in-memory cache so neither
 /// `rstrans-lsp` nor `rstrans-lsp proxy` prevents Zed from starting.
+///
+/// # Panics
+/// Panics only if opening the in-memory SQLite fallback cache fails.
 pub fn open_shared_cache(db_path: &Path, cfg: CacheConfig) -> TranslationCache {
     match TranslationCache::open(CacheBackend::Persistent(db_path.to_path_buf()), cfg.clone()) {
         Ok(cache) => cache,

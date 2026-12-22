@@ -334,7 +334,7 @@ rstrans-lsp check-config
 | `baseCooldownSecs` | `u64` | 秒 | `30` | 普通网络/服务端错误熔断的基础冷却时间（指数退避起点） |
 | `captchaBaseCooldownSecs` | `u64` | 秒 | `60` | 遇到验证码或 HTML 质询页时的基础冷却时间 |
 | `maxCooldownSecs` | `u64` | 秒 | `300` | 单次熔断冷却时间的上限 |
-| `jitterRatio` | `f64` | `0.0` ~ `1.0` | `0.1` | 冷却时间叠加的随机抖动比例，防止多请求同时重试 |
+| `jitterRatio` | `f64` | `0.0` ~ `0.5` | `0.1` | 冷却时间叠加的随机抖动比例，防止多请求同时重试 |
 
 ## 常见问题排查
 

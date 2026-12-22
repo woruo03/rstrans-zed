@@ -14,14 +14,14 @@ use rstrans_lsp::config::ZedConfig;
 use rstrans_lsp::server::{ServerState, run_connection};
 use serde_json::{Value, json};
 
-pub struct TestLspClient {
+pub(crate) struct TestLspClient {
     conn: Connection,
     handle: Option<JoinHandle<()>>,
     next_id: i32,
 }
 
 impl TestLspClient {
-    pub fn start(state: Arc<ServerState>) -> Self {
+    pub(crate) fn start(state: Arc<ServerState>) -> Self {
         let (client_conn, server_conn) = Connection::memory();
         let handle = std::thread::spawn(move || {
             let server_rt = tokio::runtime::Runtime::new().expect("server rt");
@@ -34,18 +34,18 @@ impl TestLspClient {
         }
     }
 
-    pub fn start_with_config(cache_backend: CacheBackend, cfg: ZedConfig) -> Self {
+    pub(crate) fn start_with_config(cache_backend: CacheBackend, cfg: ZedConfig) -> Self {
         let state = Arc::new(ServerState::new(cache_backend, cfg).expect("server state"));
         Self::start(state)
     }
 
-    pub fn initialize(&mut self, params: Value) -> Response {
+    pub(crate) fn initialize(&mut self, params: Value) -> Response {
         let resp = self.request("initialize", params);
         self.notify("initialized", json!({}));
         resp
     }
 
-    pub fn notify(&self, method: &str, params: Value) {
+    pub(crate) fn notify(&self, method: &str, params: Value) {
         self.conn
             .sender
             .send(Message::Notification(Notification::new(
@@ -55,7 +55,7 @@ impl TestLspClient {
             .expect("send notification");
     }
 
-    pub fn send_request(&mut self, method: &str, params: Value) -> RequestId {
+    pub(crate) fn send_request(&mut self, method: &str, params: Value) -> RequestId {
         let id = RequestId::from(self.next_id);
         self.next_id += 1;
         self.conn
@@ -69,7 +69,7 @@ impl TestLspClient {
         id
     }
 
-    pub fn request(&mut self, method: &str, params: Value) -> Response {
+    pub(crate) fn request(&mut self, method: &str, params: Value) -> Response {
         let id = self.send_request(method, params);
         match self.recv() {
             Message::Response(resp) => {
@@ -80,21 +80,21 @@ impl TestLspClient {
         }
     }
 
-    pub fn recv(&self) -> Message {
+    pub(crate) fn recv(&self) -> Message {
         self.conn
             .receiver
             .recv_timeout(Duration::from_secs(5))
             .expect("recv LSP message")
     }
 
-    pub fn recv_timeout(&self, timeout: Duration) -> Message {
+    pub(crate) fn recv_timeout(&self, timeout: Duration) -> Message {
         self.conn
             .receiver
             .recv_timeout(timeout)
             .expect("recv LSP message within timeout")
     }
 
-    pub fn open_rust(&self, uri: &Uri, text: &str) {
+    pub(crate) fn open_rust(&self, uri: &Uri, text: &str) {
         self.notify(
             "textDocument/didOpen",
             serde_json::to_value(DidOpenTextDocumentParams {
@@ -109,7 +109,7 @@ impl TestLspClient {
         );
     }
 
-    pub fn change_doc(
+    pub(crate) fn change_doc(
         &self,
         uri: &Uri,
         version: i32,
@@ -128,7 +128,7 @@ impl TestLspClient {
         );
     }
 
-    pub fn shutdown(mut self) {
+    pub(crate) fn shutdown(mut self) {
         let _ = self.request("shutdown", Value::Null);
         self.notify("exit", Value::Null);
         if let Some(handle) = self.handle.take() {

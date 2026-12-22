@@ -167,11 +167,9 @@ impl<V: Clone + Send + Sync + 'static> SingleFlight<V> {
                 let result = work(upstream_cancel).await;
                 cleanup.completed = true;
                 // Evict from the map BEFORE publishing so new arrivals never join a finished error flight.
-                cleanup
-                    .map
-                    .remove_if(&cleanup.key, |_, current| {
-                        Arc::ptr_eq(current, &cleanup.flight)
-                    });
+                cleanup.map.remove_if(&cleanup.key, |_, current| {
+                    Arc::ptr_eq(current, &cleanup.flight)
+                });
                 let _ = cleanup.flight.tx.send(Some(result));
             });
         }
@@ -308,11 +306,9 @@ mod tests {
             .expect("upstream token must be cancelled when last waiter leaves");
 
         let fresh = sf
-            .execute(
-                key("evict-me"),
-                &CancellationToken::new(),
-                |_| async { Ok("fresh-run".to_owned()) },
-            )
+            .execute(key("evict-me"), &CancellationToken::new(), |_| async {
+                Ok("fresh-run".to_owned())
+            })
             .await
             .expect("subsequent call after eviction must succeed");
         assert_eq!(

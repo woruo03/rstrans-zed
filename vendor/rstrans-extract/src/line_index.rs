@@ -86,10 +86,8 @@ impl LineIndex {
                     let utf8_len = ch.len_utf8();
                     let utf16_unit_len = u32::try_from(ch.len_utf16()).unwrap_or(1);
                     if utf8_len > 1
-                        && let (Ok(byte_start), Ok(byte_end)) = (
-                            u32::try_from(byte_rel),
-                            u32::try_from(byte_rel + utf8_len),
-                        )
+                        && let (Ok(byte_start), Ok(byte_end)) =
+                            (u32::try_from(byte_rel), u32::try_from(byte_rel + utf8_len))
                     {
                         wide_chars.push(WideChar {
                             byte_start,

@@ -610,7 +610,10 @@ mod tests {
             "should not double-append /translator"
         );
         assert_eq!(
-            append_path_segment("https://api.example.com/v1?api-version=2024", "/chat/completions"),
+            append_path_segment(
+                "https://api.example.com/v1?api-version=2024",
+                "/chat/completions"
+            ),
             "https://api.example.com/v1/chat/completions?api-version=2024",
             "should preserve query string when appending path segment"
         );

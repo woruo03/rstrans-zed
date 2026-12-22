@@ -128,13 +128,12 @@ impl TranslationProvider for Google2Provider {
             };
             let tgt = target_lang.trim();
             // Serialize directly from borrowed tuple once before any retry (zero json! DOM alloc).
-            let serialized = serde_json::to_string(&((items, src, tgt), "wt_lib")).map_err(
-                |err| {
+            let serialized =
+                serde_json::to_string(&((items, src, tgt), "wt_lib")).map_err(|err| {
                     EngineError::InvalidResponse(format!(
                         "failed to serialize google2 payload: {err}"
                     ))
-                },
-            )?;
+                })?;
 
             let first = self.send_once(&serialized, items.len(), &cancel).await;
             match first {

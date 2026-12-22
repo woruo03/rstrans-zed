@@ -460,20 +460,18 @@ fn handle_notification(notif: Notification, state: &Arc<ServerState>, connection
                 }
             }
         }
-        Cancel::METHOD => {
-            match serde_json::from_value::<lsp_types::CancelParams>(notif.params) {
-                Ok(params) => {
-                    let id = match params.id {
-                        lsp_types::NumberOrString::Number(n) => RequestId::from(n),
-                        lsp_types::NumberOrString::String(s) => RequestId::from(s),
-                    };
-                    if let Some((_, (_, token))) = state.in_flight.remove(&id) {
-                        token.cancel();
-                    }
+        Cancel::METHOD => match serde_json::from_value::<lsp_types::CancelParams>(notif.params) {
+            Ok(params) => {
+                let id = match params.id {
+                    lsp_types::NumberOrString::Number(n) => RequestId::from(n),
+                    lsp_types::NumberOrString::String(s) => RequestId::from(s),
+                };
+                if let Some((_, (_, token))) = state.in_flight.remove(&id) {
+                    token.cancel();
                 }
-                Err(err) => tracing::warn!(error = %err, "malformed $/cancelRequest params"),
             }
-        }
+            Err(err) => tracing::warn!(error = %err, "malformed $/cancelRequest params"),
+        },
         _ => {}
     }
 }
@@ -767,7 +765,10 @@ fn exec_reload_config(id: RequestId, state: &Arc<ServerState>, connection: &Conn
             }
             if let Some(msg) = show_message_notification(
                 MessageType::INFO,
-                format!("RsTrans: reloaded config from {}.", describe_config_source(&source)),
+                format!(
+                    "RsTrans: reloaded config from {}.",
+                    describe_config_source(&source)
+                ),
             ) {
                 let _ = connection.sender.send(msg);
             }

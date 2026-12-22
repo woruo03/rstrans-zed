@@ -96,11 +96,26 @@ pub fn protect(text: &str, style: ProtectionStyle, glossary: &Glossary) -> Prote
     let token_prefix = unique_token_prefix(text, glossary);
 
     // 1. Fenced code blocks (3+ backticks or tildes matching closing fence length)
-    apply_fenced_code_rule(&mut segments, &mut scratch, &mut placeholders, &token_prefix);
+    apply_fenced_code_rule(
+        &mut segments,
+        &mut scratch,
+        &mut placeholders,
+        &token_prefix,
+    );
     // 2. Inline code spans (CommonMark single- and multi-backtick runs on one line)
-    apply_inline_code_rule(&mut segments, &mut scratch, &mut placeholders, &token_prefix);
+    apply_inline_code_rule(
+        &mut segments,
+        &mut scratch,
+        &mut placeholders,
+        &token_prefix,
+    );
     // 3. URLs (ASCII only; trim trailing prose punctuation and preserve balanced `()` and `[]`)
-    apply_url_rule(&mut segments, &mut scratch, &mut placeholders, &token_prefix);
+    apply_url_rule(
+        &mut segments,
+        &mut scratch,
+        &mut placeholders,
+        &token_prefix,
+    );
     // 4. Format placeholders (${var}, {0}/{name}/{:?}/{x!r}, %s/%ld/%zu/%c/%T/...)
     apply_regex_rule(
         &mut segments,
@@ -116,52 +131,22 @@ pub fn protect(text: &str, style: ProtectionStyle, glossary: &Glossary) -> Prote
         &RE_BRACE_PLACEHOLDER,
         &token_prefix,
     );
-    apply_printf_rule(&mut segments, &mut scratch, &mut placeholders, &token_prefix);
+    apply_printf_rule(
+        &mut segments,
+        &mut scratch,
+        &mut placeholders,
+        &token_prefix,
+    );
 
-    // 5. Explicit glossary terms (source -> target replacement)
+    // 5. Explicit glossary terms and do-not-translate entries
     if glossary.is_enabled() {
-        if let Some(re) = glossary.terms_regex() {
-            apply_term_regex_rule(
-                &mut segments,
-                &mut scratch,
-                &mut placeholders,
-                re,
-                glossary,
-                &token_prefix,
-            );
-        } else {
-            for (src, dst) in glossary.terms() {
-                apply_term_rule(
-                    &mut segments,
-                    &mut scratch,
-                    &mut placeholders,
-                    src,
-                    TermMode::Override(dst),
-                    &token_prefix,
-                );
-            }
-        }
-        // 6. Do-not-translate terms (preserve matched source casing)
-        if let Some(re) = glossary.dnt_regex() {
-            apply_regex_rule(
-                &mut segments,
-                &mut scratch,
-                &mut placeholders,
-                re,
-                &token_prefix,
-            );
-        } else {
-            for term in glossary.do_not_translate() {
-                apply_term_rule(
-                    &mut segments,
-                    &mut scratch,
-                    &mut placeholders,
-                    term,
-                    TermMode::PreserveMatched,
-                    &token_prefix,
-                );
-            }
-        }
+        apply_glossary_rules(
+            &mut segments,
+            &mut scratch,
+            &mut placeholders,
+            glossary,
+            &token_prefix,
+        );
     }
 
     let mut masked = String::with_capacity(text.len() + placeholders.len() * 24);
@@ -406,7 +391,10 @@ fn match_common_prefix_token(
     }
     let digits = &rest[..digit_len];
     let after_digits = skip_ws(text, digit_start + digit_len);
-    if !text.get(after_digits..).is_some_and(|s| s.starts_with("__")) {
+    if !text
+        .get(after_digits..)
+        .is_some_and(|s| s.starts_with("__"))
+    {
         return None;
     }
     let end = after_digits + 2;
@@ -568,75 +556,81 @@ fn apply_fenced_code_rule<'a>(
     placeholders: &mut Vec<Placeholder>,
     token_prefix: &str,
 ) {
-    apply_rule_to_segments(segments, scratch, placeholders, token_prefix, |text, cursor| {
-        let bytes = text.as_bytes();
-        let mut i = cursor;
-        while i < bytes.len() {
-            let at_line_start = i == 0 || bytes[i - 1] == b'\n';
-            if at_line_start {
-                let mut p = i;
-                while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
-                    p += 1;
-                }
-                if let Some(&ch) = bytes.get(p)
-                    && (ch == b'`' || ch == b'~')
-                {
-                    let fence_start = p;
-                    let fence_len = bytes[p..].iter().take_while(|&&b| b == ch).count();
-                    if fence_len >= 3 {
-                        let after_fence = p + fence_len;
-                        let line_end = bytes[after_fence..]
-                            .iter()
-                            .position(|&b| b == b'\n')
-                            .map_or(bytes.len(), |rel| after_fence + rel);
-                        let info_ok =
-                            ch == b'~' || !bytes[after_fence..line_end].contains(&b'`');
-                        if info_ok && line_end < bytes.len() {
-                            let mut scan = line_end + 1;
-                            while scan < bytes.len() {
-                                let mut lp = scan;
-                                while lp < bytes.len() && matches!(bytes[lp], b' ' | b'\t') {
-                                    lp += 1;
-                                }
-                                let close_len =
-                                    bytes[lp..].iter().take_while(|&&b| b == ch).count();
-                                let close_after = lp + close_len;
-                                let close_line_end = bytes[close_after..]
-                                    .iter()
-                                    .position(|&b| b == b'\n')
-                                    .map_or(bytes.len(), |rel| close_after + rel);
-                                if close_len >= fence_len
-                                    && bytes[close_after..close_line_end]
+    apply_rule_to_segments(
+        segments,
+        scratch,
+        placeholders,
+        token_prefix,
+        |text, cursor| {
+            let bytes = text.as_bytes();
+            let mut i = cursor;
+            while i < bytes.len() {
+                let at_line_start = i == 0 || bytes[i - 1] == b'\n';
+                if at_line_start {
+                    let mut p = i;
+                    while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+                        p += 1;
+                    }
+                    if let Some(&ch) = bytes.get(p)
+                        && (ch == b'`' || ch == b'~')
+                    {
+                        let fence_start = p;
+                        let fence_len = bytes[p..].iter().take_while(|&&b| b == ch).count();
+                        if fence_len >= 3 {
+                            let after_fence = p + fence_len;
+                            let line_end = bytes[after_fence..]
+                                .iter()
+                                .position(|&b| b == b'\n')
+                                .map_or(bytes.len(), |rel| after_fence + rel);
+                            let info_ok =
+                                ch == b'~' || !bytes[after_fence..line_end].contains(&b'`');
+                            if info_ok && line_end < bytes.len() {
+                                let mut scan = line_end + 1;
+                                while scan < bytes.len() {
+                                    let mut lp = scan;
+                                    while lp < bytes.len() && matches!(bytes[lp], b' ' | b'\t') {
+                                        lp += 1;
+                                    }
+                                    let close_len =
+                                        bytes[lp..].iter().take_while(|&&b| b == ch).count();
+                                    let close_after = lp + close_len;
+                                    let close_line_end = bytes[close_after..]
                                         .iter()
-                                        .all(|&b| matches!(b, b' ' | b'\t' | b'\r'))
-                                {
-                                    let end = close_line_end
-                                        .checked_sub(1)
-                                        .filter(|&prev| bytes[prev] == b'\r')
-                                        .unwrap_or(close_line_end);
-                                    return Some((
-                                        fence_start,
-                                        end,
-                                        text[fence_start..end].to_owned(),
-                                    ));
+                                        .position(|&b| b == b'\n')
+                                        .map_or(bytes.len(), |rel| close_after + rel);
+                                    if close_len >= fence_len
+                                        && bytes[close_after..close_line_end]
+                                            .iter()
+                                            .all(|&b| matches!(b, b' ' | b'\t' | b'\r'))
+                                    {
+                                        let end = close_line_end
+                                            .checked_sub(1)
+                                            .filter(|&prev| bytes[prev] == b'\r')
+                                            .unwrap_or(close_line_end);
+                                        return Some((
+                                            fence_start,
+                                            end,
+                                            text[fence_start..end].to_owned(),
+                                        ));
+                                    }
+                                    scan = if close_line_end < bytes.len() {
+                                        close_line_end + 1
+                                    } else {
+                                        bytes.len()
+                                    };
                                 }
-                                scan = if close_line_end < bytes.len() {
-                                    close_line_end + 1
-                                } else {
-                                    bytes.len()
-                                };
                             }
                         }
                     }
                 }
+                i = bytes[i..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(bytes.len(), |rel| i + rel + 1);
             }
-            i = bytes[i..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(bytes.len(), |rel| i + rel + 1);
-        }
-        None
-    });
+            None
+        },
+    );
 }
 
 /// Match `CommonMark` inline code spans (single or multi-backtick delimiters on a single line)
@@ -647,41 +641,47 @@ fn apply_inline_code_rule<'a>(
     placeholders: &mut Vec<Placeholder>,
     token_prefix: &str,
 ) {
-    apply_rule_to_segments(segments, scratch, placeholders, token_prefix, |text, cursor| {
-        let bytes = text.as_bytes();
-        let mut i = cursor;
-        while i < bytes.len() {
-            if bytes[i] != b'`' {
-                i += 1;
-                continue;
-            }
-            let open_ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-            let mut j = i + open_ticks;
-            let mut found_end = None;
-            while j < bytes.len() {
-                if bytes[j] == b'\n' {
-                    break;
-                }
-                if bytes[j] == b'`' {
-                    let close_ticks = bytes[j..].iter().take_while(|&&b| b == b'`').count();
-                    if close_ticks == open_ticks {
-                        if j > i + open_ticks {
-                            found_end = Some(j + close_ticks);
-                        }
-                        break;
-                    }
-                    j += close_ticks;
+    apply_rule_to_segments(
+        segments,
+        scratch,
+        placeholders,
+        token_prefix,
+        |text, cursor| {
+            let bytes = text.as_bytes();
+            let mut i = cursor;
+            while i < bytes.len() {
+                if bytes[i] != b'`' {
+                    i += 1;
                     continue;
                 }
-                j += 1;
+                let open_ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                let mut j = i + open_ticks;
+                let mut found_end = None;
+                while j < bytes.len() {
+                    if bytes[j] == b'\n' {
+                        break;
+                    }
+                    if bytes[j] == b'`' {
+                        let close_ticks = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+                        if close_ticks == open_ticks {
+                            if j > i + open_ticks {
+                                found_end = Some(j + close_ticks);
+                            }
+                            break;
+                        }
+                        j += close_ticks;
+                        continue;
+                    }
+                    j += 1;
+                }
+                if let Some(end) = found_end {
+                    return Some((i, end, text[i..end].to_owned()));
+                }
+                i += open_ticks;
             }
-            if let Some(end) = found_end {
-                return Some((i, end, text[i..end].to_owned()));
-            }
-            i += open_ticks;
-        }
-        None
-    });
+            None
+        },
+    );
 }
 
 fn apply_url_rule<'a>(
@@ -690,18 +690,24 @@ fn apply_url_rule<'a>(
     placeholders: &mut Vec<Placeholder>,
     token_prefix: &str,
 ) {
-    apply_rule_to_segments(segments, scratch, placeholders, token_prefix, |text, cursor| {
-        for mat in RE_URL.find_iter(&text[cursor..]) {
-            let trimmed_len = trim_url_trailing_punct(mat.as_str());
-            if trimmed_len == 0 {
-                continue;
+    apply_rule_to_segments(
+        segments,
+        scratch,
+        placeholders,
+        token_prefix,
+        |text, cursor| {
+            for mat in RE_URL.find_iter(&text[cursor..]) {
+                let trimmed_len = trim_url_trailing_punct(mat.as_str());
+                if trimmed_len == 0 {
+                    continue;
+                }
+                let start = cursor + mat.start();
+                let end = start + trimmed_len;
+                return Some((start, end, text[start..end].to_owned()));
             }
-            let start = cursor + mat.start();
-            let end = start + trimmed_len;
-            return Some((start, end, text[start..end].to_owned()));
-        }
-        None
-    });
+            None
+        },
+    );
 }
 
 fn trim_url_trailing_punct(raw: &str) -> usize {
@@ -742,25 +748,31 @@ fn apply_printf_rule<'a>(
     placeholders: &mut Vec<Placeholder>,
     token_prefix: &str,
 ) {
-    apply_rule_to_segments(segments, scratch, placeholders, token_prefix, |text, cursor| {
-        for mat in RE_PRINTF.find_iter(&text[cursor..]) {
-            // Reject bare specifiers immediately followed by ASCII letters (e.g. "%done"),
-            // while allowing qualified format specifiers adjacent to units (e.g. "%.2fms").
-            let start = cursor + mat.start();
-            let end = cursor + mat.end();
-            let is_bare_single = mat.as_str().len() == 2 && !mat.as_str().ends_with('%');
-            if is_bare_single
-                && text[end..]
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| ch.is_ascii_alphabetic())
-            {
-                continue;
+    apply_rule_to_segments(
+        segments,
+        scratch,
+        placeholders,
+        token_prefix,
+        |text, cursor| {
+            for mat in RE_PRINTF.find_iter(&text[cursor..]) {
+                // Reject bare specifiers immediately followed by ASCII letters (e.g. "%done"),
+                // while allowing qualified format specifiers adjacent to units (e.g. "%.2fms").
+                let start = cursor + mat.start();
+                let end = cursor + mat.end();
+                let is_bare_single = mat.as_str().len() == 2 && !mat.as_str().ends_with('%');
+                if is_bare_single
+                    && text[end..]
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| ch.is_ascii_alphabetic())
+                {
+                    continue;
+                }
+                return Some((start, end, mat.as_str().to_owned()));
             }
-            return Some((start, end, mat.as_str().to_owned()));
-        }
-        None
-    });
+            None
+        },
+    );
 }
 
 fn apply_regex_rule<'a>(
@@ -770,10 +782,16 @@ fn apply_regex_rule<'a>(
     re: &Regex,
     token_prefix: &str,
 ) {
-    apply_rule_to_segments(segments, scratch, placeholders, token_prefix, |text, cursor| {
-        let mat = re.find_at(text, cursor)?;
-        Some((mat.start(), mat.end(), mat.as_str().to_owned()))
-    });
+    apply_rule_to_segments(
+        segments,
+        scratch,
+        placeholders,
+        token_prefix,
+        |text, cursor| {
+            let mat = re.find_at(text, cursor)?;
+            Some((mat.start(), mat.end(), mat.as_str().to_owned()))
+        },
+    );
 }
 
 fn apply_term_regex_rule<'a>(
@@ -784,14 +802,57 @@ fn apply_term_regex_rule<'a>(
     glossary: &Glossary,
     token_prefix: &str,
 ) {
-    apply_rule_to_segments(segments, scratch, placeholders, token_prefix, |text, cursor| {
-        let mat = re.find_at(text, cursor)?;
-        let matched = mat.as_str();
-        let replacement = glossary
-            .lookup_term_override(matched)
-            .map_or_else(|| matched.to_owned(), str::to_owned);
-        Some((mat.start(), mat.end(), replacement))
-    });
+    apply_rule_to_segments(
+        segments,
+        scratch,
+        placeholders,
+        token_prefix,
+        |text, cursor| {
+            let mat = re.find_at(text, cursor)?;
+            let matched = mat.as_str();
+            let replacement = glossary
+                .lookup_term_override(matched)
+                .map_or_else(|| matched.to_owned(), str::to_owned);
+            Some((mat.start(), mat.end(), replacement))
+        },
+    );
+}
+
+fn apply_glossary_rules<'a>(
+    segments: &mut Vec<Segment<'a>>,
+    scratch: &mut Vec<Segment<'a>>,
+    placeholders: &mut Vec<Placeholder>,
+    glossary: &Glossary,
+    token_prefix: &str,
+) {
+    if let Some(re) = glossary.terms_regex() {
+        apply_term_regex_rule(segments, scratch, placeholders, re, glossary, token_prefix);
+    } else {
+        for (src, dst) in glossary.terms() {
+            apply_term_rule(
+                segments,
+                scratch,
+                placeholders,
+                src,
+                TermMode::Override(dst),
+                token_prefix,
+            );
+        }
+    }
+    if let Some(re) = glossary.dnt_regex() {
+        apply_regex_rule(segments, scratch, placeholders, re, token_prefix);
+    } else {
+        for term in glossary.do_not_translate() {
+            apply_term_rule(
+                segments,
+                scratch,
+                placeholders,
+                term,
+                TermMode::PreserveMatched,
+                token_prefix,
+            );
+        }
+    }
 }
 
 fn apply_term_rule<'a>(
@@ -802,14 +863,20 @@ fn apply_term_rule<'a>(
     mode: TermMode<'_>,
     token_prefix: &str,
 ) {
-    apply_rule_to_segments(segments, scratch, placeholders, token_prefix, |text, cursor| {
-        let (start, end) = find_term_span(text, term, cursor)?;
-        let replacement = match mode {
-            TermMode::Override(dst) => dst.to_owned(),
-            TermMode::PreserveMatched => text[start..end].to_owned(),
-        };
-        Some((start, end, replacement))
-    });
+    apply_rule_to_segments(
+        segments,
+        scratch,
+        placeholders,
+        token_prefix,
+        |text, cursor| {
+            let (start, end) = find_term_span(text, term, cursor)?;
+            let replacement = match mode {
+                TermMode::Override(dst) => dst.to_owned(),
+                TermMode::PreserveMatched => text[start..end].to_owned(),
+            };
+            Some((start, end, replacement))
+        },
+    );
 }
 
 #[cfg(test)]

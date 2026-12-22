@@ -23,7 +23,7 @@ mod markdown_split {
     #[test]
     fn keeps_clangd_heading_and_code_verbatim_while_translating_doxygen_prose() {
         let md = "### function `epoll_wait`\n\n---\n\nWaits for events on an epoll instance.\n\n```cpp\nint epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout);\n```";
-        let segs = split_hover_markdown(md, true);
+        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
         let prose: Vec<String> = segs
             .iter()
             .filter_map(|s| match s {
@@ -48,7 +48,7 @@ mod markdown_split {
             "```rust\nlet (tx, rx) = oneshot::channel();\n```\n\n",
             "[task]: https://docs.rs/tokio/1.55.0/tokio/task/index.html"
         );
-        let segs = split_hover_markdown(md, true);
+        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
 
         let prose_texts: Vec<String> = segs
             .iter()
@@ -70,7 +70,8 @@ mod markdown_split {
             batch_item("使用 [ `oneshot` 通道 ]( `LNK0` )。"),
         ];
 
-        let reassembled = reassemble_hover_markdown(&segs, &translated_items).expect("reassembled");
+        let reassembled =
+            reassemble_hover_markdown(md, &segs, &translated_items).expect("reassembled");
         assert!(reassembled.contains("```rust\npub mod sync\n```"));
         assert!(reassembled.contains("## 消息传递"));
         assert!(reassembled.contains(
@@ -89,7 +90,7 @@ mod markdown_split {
             "| --- | --- |\n",
             "| oneshot | single |"
         );
-        let segs = split_hover_markdown(md, true);
+        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
         let prose: Vec<(&str, String)> = segs
             .iter()
             .filter_map(|s| match s {
@@ -113,7 +114,7 @@ mod markdown_split {
     #[test]
     fn handles_nested_parens_in_urls_tilde_fences_unclosed_fences_and_crlf() {
         let md = "See [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language))\r\nwith wrap.\r\n\r\n~~~rust\r\nlet a = 1;\r\n~~~\r\n\r\n```c\r\nint unclosed = 0;";
-        let segs = split_hover_markdown(md, true);
+        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
         let prose: Vec<String> = segs
             .iter()
             .filter_map(|s| match s {
@@ -157,7 +158,7 @@ mod markdown_split {
             ]
         });
         let md = extract_hover_markdown(&result).expect("markdown");
-        let segs = split_hover_markdown(&md, true);
+        let segs = split_hover_markdown(&md, ClangdHeadingMode::Strip);
         let prose: Vec<String> = segs
             .iter()
             .filter_map(|s| match s {
@@ -178,7 +179,7 @@ mod markdown_split {
             "contents": { "language": "rust", "value": "pub fn spawn<T>(future: T)" }
         });
         let single_md = extract_hover_markdown(&single_code).expect("single code md");
-        let single_segs = split_hover_markdown(&single_md, true);
+        let single_segs = split_hover_markdown(&single_md, ClangdHeadingMode::Strip);
         assert!(
             single_segs
                 .iter()
@@ -198,7 +199,7 @@ mod markdown_split {
     #[test]
     fn handles_bare_blockquote_separator_and_cjk_bold_emphasis() {
         let md = "> First quote paragraph.\n>\n> Second quote paragraph.";
-        let segs = split_hover_markdown(md, true);
+        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
         let prose: Vec<(&str, String)> = segs
             .iter()
             .filter_map(|s| match s {
@@ -237,7 +238,7 @@ mod markdown_split {
     #[test]
     fn coalesces_compound_rustdoc_types_and_splits_span_heavy_paragraphs_by_sentence() {
         let input = "Additionally, the return value of this function is [`fmt::Result`](https://doc.rust-lang.org/Result) which is a type alias of [`Result`](https://doc.rust-lang.org/core/result)`<(), `[`std::fmt::Error`](https://doc.rust-lang.org/Error)`>`. Formatting implementations should ensure that they propagate errors from the [`Formatter`](https://doc.rust-lang.org/Formatter) (e.g., when calling [`write!`](https://doc.rust-lang.org/write)). However, they should never return errors spuriously.";
-        let segs = split_hover_markdown(input, true);
+        let segs = split_hover_markdown(input, ClangdHeadingMode::Strip);
         let HoverSegment::Prose {
             sentences,
             link_targets,
@@ -263,6 +264,115 @@ mod markdown_split {
                     .to_owned()
             )
         );
+    }
+
+    #[test]
+    fn handles_blockquote_fences_nested_spaceless_quotes_indented_fences_and_pipeless_tables() {
+        let md = concat!(
+            "> ```rust\n",
+            "> let x = 1;\n",
+            "> ```\n\n",
+            ">text without space\n\n",
+            "> > nested quote line.\n\n",
+            "> - quoted list item.\n\n",
+            "    ```\n",
+            "    indented fence literal\n",
+            "    ```\n\n",
+            "Col A | Col B\n",
+            "--- | ---\n",
+            "val 1 | val 2\n\n",
+            "After table prose."
+        );
+        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
+        assert!(segs.iter().any(|s| matches!(
+            s,
+            HoverSegment::Verbatim(v) if v == "> ```rust\n> let x = 1;\n> ```"
+        )));
+        assert!(segs.iter().any(|s| matches!(
+            s,
+            HoverSegment::Prose { prefix, sentences, .. }
+                if prefix == ">" && sentences == &["text without space"]
+        )));
+        assert!(segs.iter().any(|s| matches!(
+            s,
+            HoverSegment::Prose { prefix, sentences, .. }
+                if prefix == "> > " && sentences == &["nested quote line."]
+        )));
+        assert!(segs.iter().any(|s| matches!(
+            s,
+            HoverSegment::Prose { prefix, sentences, .. }
+                if prefix == "> - " && sentences == &["quoted list item."]
+        )));
+        assert!(segs.iter().any(|s| matches!(
+            s,
+            HoverSegment::Verbatim(v) if v.contains("indented fence literal")
+        )));
+        assert!(segs.iter().any(|s| matches!(
+            s,
+            HoverSegment::Verbatim(v) if v == "Col A | Col B\n--- | ---\nval 1 | val 2"
+        )));
+        assert!(segs.iter().any(|s| matches!(
+            s,
+            HoverSegment::Prose { sentences, .. } if sentences == &["After table prose."]
+        )));
+    }
+
+    #[test]
+    fn recognizes_extended_clangd_signature_headings() {
+        for heading in [
+            "### union `Value`",
+            "### enum-constant `Ok`",
+            "### local-variable `buf`",
+            "### static-field `COUNT`",
+            "### parameter `fd`",
+            "### concept `Readable`",
+            "### template-param `T`",
+            "### typedef `usize`",
+            "### constructor `Foo::Foo`",
+            "### destructor `Foo::~Foo`",
+            "### conversion-operator `operator bool`",
+        ] {
+            assert!(
+                is_clangd_signature_heading(heading),
+                "expected clangd heading to match: {heading}"
+            );
+        }
+        assert!(!is_clangd_signature_heading("### Overview"));
+    }
+
+    #[test]
+    fn split_sentences_handles_macros_decimals_digit_paren_starts_abbrevs_and_unclosed_tick() {
+        assert_eq!(
+            split_sentences("Calls panic! `SYM0` on error. Next sentence."),
+            vec!["Calls panic! `SYM0` on error.", "Next sentence."]
+        );
+        assert_eq!(
+            split_sentences("Threshold is 3.14 seconds. 2nd phase begins. (See note.)"),
+            vec![
+                "Threshold is 3.14 seconds.",
+                "2nd phase begins.",
+                "(See note.)"
+            ]
+        );
+        assert_eq!(
+            split_sentences("See approx. 10 units, resp. 20 units. Ref. sec. 3 works."),
+            vec![
+                "See approx. 10 units, resp. 20 units.",
+                "Ref. sec. 3 works."
+            ]
+        );
+        assert_eq!(
+            split_sentences("Unclosed `tick here. Second sentence still splits."),
+            vec!["Unclosed `tick here.", "Second sentence still splits."]
+        );
+    }
+
+    #[test]
+    fn reassemble_returns_none_when_only_sym_backticks_were_stripped() {
+        let md = "Use [`Foo`](https://example.com/Foo).";
+        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
+        let items = vec![batch_item("Use SYM0.")];
+        assert!(reassemble_hover_markdown(md, &segs, &items).is_none());
     }
 }
 
@@ -431,7 +541,7 @@ mod link_masking {
             "[`RwLock`]: https://doc.rust-lang.org/stable/std/sync/struct.RwLock.html"
         );
 
-        let segs = split_hover_markdown(md, true);
+        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
         let prose_items: Vec<String> = segs
             .iter()
             .flat_map(|s| match s {
@@ -472,7 +582,7 @@ mod link_masking {
             batch_item("[`LazyLock`]：延迟变量初始化。"),
             batch_item("`SYM0`：读写锁。"),
         ];
-        let reassembled = reassemble_hover_markdown(&segs, &translated).expect("reassembled");
+        let reassembled = reassemble_hover_markdown(md, &segs, &translated).expect("reassembled");
         assert!(reassembled.contains(
             "[内存围栏](https://doc.rust-lang.org/stable/std/sync/atomic/fn.fence.html)"
         ));
@@ -512,7 +622,7 @@ mod link_masking {
 ",
         );
 
-        let segs = split_hover_markdown(md, false);
+        let segs = split_hover_markdown(md, ClangdHeadingMode::Preserve);
         let prose_items: Vec<&str> = segs
             .iter()
             .flat_map(|s| match s {
@@ -538,7 +648,7 @@ mod link_masking {
             batch_item("`SYM0`：原子引用计数指针。"),
             batch_item("`SYM0`：确保多个线程等待。"),
         ];
-        let reassembled = reassemble_hover_markdown(&segs, &translated).expect("reassembled");
+        let reassembled = reassemble_hover_markdown(md, &segs, &translated).expect("reassembled");
         assert!(reassembled.contains(
             "[内存围栏](file:///home/user/.rustup/toolchains/stable/lib/rustlib/src/rust/library/core/src/sync/atomic.rs#L123)"
         ));
@@ -553,39 +663,158 @@ mod link_masking {
         ));
         assert!(!reassembled.contains("【内存围栏】"));
     }
+
+    #[test]
+    fn masks_nested_brackets_html_code_links_unresolved_full_refs_and_html_fragments() {
+        // Nested brackets inside inline code spans in links.
+        let (masked, targets) = mask_markdown_links(
+            "See [`[T]`](https://example.com/slice) and [`Foo[0]`](https://example.com/foo) and [`[T; N]`](https://example.com/arr).",
+        );
+        assert_eq!(masked, "See `SYM0` and `SYM1` and `SYM2`.");
+        assert_eq!(
+            targets,
+            vec![
+                MaskedLink::Full("[`[T]`](https://example.com/slice)".to_owned()),
+                MaskedLink::Full("[`Foo[0]`](https://example.com/foo)".to_owned()),
+                MaskedLink::Full("[`[T; N]`](https://example.com/arr)".to_owned()),
+            ]
+        );
+
+        // `[<code>Foo</code>](url)` must not leak literal `SYM0`, and supports attributes/case.
+        let (masked_html, html_targets) = mask_markdown_links(
+            r#"Uses [<code>Foo</code>](https://example.com) and [<code class="rust">Bar</code>](https://example.com/b)."#,
+        );
+        assert_eq!(masked_html, "Uses `SYM0` and `SYM1`.");
+        assert_eq!(
+            html_targets,
+            vec![
+                MaskedLink::Full("[<code>Foo</code>](https://example.com)".to_owned()),
+                MaskedLink::Full(
+                    r#"[<code class="rust">Bar</code>](https://example.com/b)"#.to_owned()
+                ),
+            ]
+        );
+        assert_eq!(
+            restore_markdown_links(&masked_html, &html_targets),
+            r#"Uses [<code>Foo</code>](https://example.com) and [<code class="rust">Bar</code>](https://example.com/b)."#
+        );
+
+        // Unmatched `](url)` returns None (no blind `LNK` fallback).
+        let (unmatched, unmatched_targets) = mask_markdown_links("stray](https://example.com)");
+        assert!(matches!(unmatched, Cow::Borrowed(_)));
+        assert_eq!(unmatched_targets, []);
+
+        // `.html#method.new` is resolvable.
+        assert!(is_resolvable_link_dest("struct.Arc.html#method.new"));
+        assert!(is_resolvable_link_dest("index.html?q=arc"));
+
+        // Unresolved full ref link preserves `[m]`.
+        let md = "Use [`Mutex`][m].\n\n[m]: crate::sync::Mutex";
+        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
+        let HoverSegment::Prose {
+            sentences,
+            link_targets,
+            ..
+        } = &segs[0]
+        else {
+            panic!("expected prose");
+        };
+        assert_eq!(sentences, &["Use `SYM0`."]);
+        assert_eq!(link_targets, &[MaskedLink::Full("[`Mutex`][m]".to_owned())]);
+
+        // Ref link definition with balanced `[...]` inside backticks.
+        assert_eq!(
+            parse_ref_link_def("[`[T]`]: https://example.com/slice"),
+            Some(("`[T]`", "https://example.com/slice"))
+        );
+        // 4-space indented ref def must be ignored by `collect_ref_link_defs`.
+        assert!(collect_ref_link_defs("    [foo]: https://example.com").is_empty());
+    }
+
+    #[test]
+    fn code_label_heuristic_distinguishes_prose_emphasis_caps_and_macros() {
+        assert!(!is_untranslatable_code_label("_here_"));
+        assert!(!is_untranslatable_code_label("WARNING"));
+        assert!(is_untranslatable_code_label("println!"));
+        assert!(is_untranslatable_code_label("foo()"));
+        assert!(is_untranslatable_code_label("std::sync::Arc"));
+    }
+
+    #[test]
+    fn restore_markdown_links_enforces_boundaries_spacing_and_expr_backticks() {
+        let mut targets: Vec<MaskedLink> = (0..11)
+            .map(|i| MaskedLink::Full(format!("`X{i}`")))
+            .collect();
+        targets[0] = MaskedLink::Full("`ZERO`".to_owned());
+        targets[10] = MaskedLink::Full("`TEN`".to_owned());
+
+        // Strict left/right word boundaries: MY_SYM0, SYM0_bar, FOOLNK0 untouched.
+        let untouched = "MY_SYM0 SYM0_bar FOOLNK0";
+        assert!(matches!(
+            restore_markdown_links(untouched, &targets),
+            Cow::Borrowed(_)
+        ));
+        // SYM1 vs SYM10 must not truncate at `1`.
+        assert_eq!(restore_markdown_links("`SYM10`", &targets), "`TEN`");
+        // Optional single space `SYM 0` / `LNK 0`.
+        assert_eq!(restore_markdown_links("`SYM 0`", &targets), "`ZERO`");
+        // Avoid stranding closing backtick in `` `SYM0 + 1` ``.
+        let expr = restore_markdown_links("value `SYM0 + 1` end", &targets);
+        assert_eq!(expr.matches('`').count() % 2, 0, "got: {expr}");
+        // Avoid double space when dropping bare LNK0.
+        let lnk_targets = vec![MaskedLink::Target {
+            label: "doc".to_owned(),
+            target: "https://example.com".to_owned(),
+        }];
+        assert_eq!(
+            restore_markdown_links("foo LNK0 bar", &lnk_targets),
+            "foo bar"
+        );
+        assert_eq!(
+            restore_markdown_links("[文档](`LNK 0`)", &lnk_targets),
+            "[文档](https://example.com)"
+        );
+    }
+
+    #[test]
+    fn sanitize_unbalanced_backticks_preserves_quoted_cjk_and_repairs_even_orphans_kana_hangul() {
+        // Quoted CJK literal is preserved even alongside an unbalanced backtick.
+        assert_eq!(
+            sanitize_unbalanced_backticks("前缀` 说明 `\"你好\"` 结尾"),
+            "前缀 说明 `\"你好\"` 结尾"
+        );
+        // Even-count (2) orphaned backticks wrapping CJK prose are repaired.
+        assert_eq!(
+            sanitize_unbalanced_backticks("使用 `这是中文说明` 结束。"),
+            "使用 这是中文说明 结束。"
+        );
+        // Japanese Kana and Korean Hangul are detected as CJK prose.
+        assert_eq!(
+            sanitize_unbalanced_backticks("説明 `こんにちは世界` 終わり"),
+            "説明 こんにちは世界 終わり"
+        );
+        assert_eq!(
+            sanitize_unbalanced_backticks("설명 `안녕하세요` 끝"),
+            "설명 안녕하세요 끝"
+        );
+        // `](/` and `.html)` trigger link-swallow detection.
+        assert!(contains_markdown_link_or_code_tag("see [a](/docs)"));
+        assert!(contains_markdown_link_or_code_tag("see [a](index.html)"));
+    }
 }
 
 mod diagnostics_and_hover {
     use super::*;
     use crate::store::CacheStoreAdapter;
-    use rstrans_cache::{CacheBackend, TranslationCache};
-    use rstrans_protocol::config::{ProviderConfig, ProviderType};
     use serde_json::json;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn make_interceptor(base_url: String, hover_timeout_ms: u64) -> Arc<ProxyInterceptor> {
-        let mut cfg = ZedConfig {
-            providers: vec![ProviderConfig {
-                id: "mock".to_owned(),
-                r#type: ProviderType::OpenaiCompatible,
-                enabled: true,
-                mirror: None,
-                base_url: Some(base_url),
-                model: Some("test".to_owned()),
-                api_key_secret: None,
-                api_key_env: None,
-                api_key: Some("key".to_owned()),
-                rate_limit: None,
-                batch: None,
-                timeout_ms: Some(5_000),
-            }],
-            ..ZedConfig::default()
-        };
+        let mut cfg = crate::test_support::mock_openai_config(base_url);
         cfg.proxy.hover_timeout_ms = hover_timeout_ms;
         let rt_cfg = cfg.to_runtime_config().expect("rt cfg");
-        let cache =
-            TranslationCache::open(CacheBackend::InMemory, rt_cfg.cache.clone()).expect("cache");
+        let cache = crate::test_support::make_test_cache(rt_cfg.cache.clone());
         let engine =
             TranslationEngine::new(rt_cfg, Arc::new(CacheStoreAdapter::new(cache))).expect("eng");
         Arc::new(ProxyInterceptor::new(engine, cfg))
@@ -808,8 +1037,7 @@ mod diagnostics_and_hover {
         };
         let (initial_cfg, _) = load_config_from_paths(&paths).expect("load");
         let rt_cfg = initial_cfg.to_runtime_config().expect("rt");
-        let cache =
-            TranslationCache::open(CacheBackend::InMemory, rt_cfg.cache.clone()).expect("cache");
+        let cache = crate::test_support::make_test_cache(rt_cfg.cache.clone());
         let engine =
             TranslationEngine::new(rt_cfg, Arc::new(CacheStoreAdapter::new(cache))).expect("eng");
         let interceptor = Arc::new(ProxyInterceptor::with_config_paths(
@@ -939,7 +1167,7 @@ mod diagnostics_and_hover {
     #[test]
     fn unwraps_multiline_blockquote_into_single_prose_segment_and_splits_on_bare_quote() {
         let md = "> First line of a wrapped\n> blockquote note.\n>\n> Second blockquote paragraph.";
-        let segs = split_hover_markdown(md, true);
+        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
         assert_eq!(segs.len(), 2);
         match &segs[0] {
             HoverSegment::Prose {
@@ -1043,6 +1271,154 @@ mod diagnostics_and_hover {
         assert_eq!(
             code_action_req["params"]["context"]["diagnostics"][0]["message"],
             "expected `u32`, found `&str`"
+        );
+    }
+
+    #[tokio::test]
+    async fn hover_preserves_plaintext_kind_when_translating() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "纯文本悬停译文。" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let interceptor = make_interceptor(format!("{}/v1", mock.uri()), 1500);
+        let resp = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "result": {
+                "contents": { "kind": "plaintext", "value": "Plain hover text." }
+            }
+        });
+        let patched = interceptor
+            .translate_hover_response(CancellationToken::new(), resp)
+            .await
+            .expect("translated");
+        assert_eq!(patched["result"]["contents"]["kind"], "plaintext");
+        assert!(
+            patched["result"]["contents"]["value"]
+                .as_str()
+                .expect("str")
+                .contains("纯文本悬停译文。")
+        );
+    }
+
+    #[tokio::test]
+    async fn diagnostics_toctou_race_cancels_slow_gen1_on_did_close() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(120))
+                    .set_body_json(json!({
+                        "choices": [{ "message": { "content": "不应复活的旧译文" } }]
+                    })),
+            )
+            .mount(&mock)
+            .await;
+
+        let interceptor = make_interceptor(format!("{}/v1", mock.uri()), 1500);
+        let (tx, mut rx) = mpsc::channel(4);
+        let _keep_open = tx.clone();
+
+        interceptor.spawn_diagnostics_translation(
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/publishDiagnostics",
+                "params": {
+                    "uri": "file:///tmp/race.rs",
+                    "diagnostics": [{
+                        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 2 } },
+                        "message": "old error"
+                    }]
+                }
+            }),
+            tx,
+        );
+        interceptor.clear_diagnostics_for_uri("file:///tmp/race.rs");
+
+        let recv = tokio::time::timeout(Duration::from_millis(220), rx.recv()).await;
+        assert!(
+            recv.is_err(),
+            "closed URI must never emit stale diagnostics"
+        );
+        assert!(!interceptor.diag_states.contains_key("file:///tmp/race.rs"));
+    }
+
+    #[test]
+    fn diag_states_lru_evicts_only_oldest_uri_beyond_512_preserving_active_uri() {
+        let interceptor = make_interceptor("http://127.0.0.1:1/v1".to_owned(), 1500);
+        let (tx, _rx) = mpsc::channel(4);
+        let active_uri = "file:///tmp/active.rs";
+
+        // Insert active URI first.
+        interceptor.spawn_diagnostics_translation(
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/publishDiagnostics",
+                "params": { "uri": active_uri, "diagnostics": [] }
+            }),
+            tx.clone(),
+        );
+        if let Some(mut state) = interceptor.diag_states.get_mut(active_uri) {
+            state.originals.push(DiagRestoreEntry {
+                range: (0, 0, 0, 1),
+                translated_message: "orig\n译文".to_owned(),
+                original_message: "orig".to_owned(),
+            });
+        }
+
+        // Fill up to 512 entries (active + 511 others).
+        for i in 0..511 {
+            interceptor.spawn_diagnostics_translation(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/publishDiagnostics",
+                    "params": { "uri": format!("file:///tmp/file_{i}.rs"), "diagnostics": [] }
+                }),
+                tx.clone(),
+            );
+        }
+        assert_eq!(interceptor.diag_states.len(), MAX_TRACKED_DIAG_URIS);
+
+        // Touch active URI via codeAction so it becomes the most recently used.
+        let mut ca = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": active_uri },
+                "context": {
+                    "diagnostics": [{
+                        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } },
+                        "message": "orig\n译文"
+                    }]
+                }
+            }
+        });
+        assert!(interceptor.restore_code_action_diagnostics(&mut ca));
+
+        // Insert 10 more URIs: capacity stays capped at 512 and active URI is preserved!
+        for i in 511..521 {
+            interceptor.spawn_diagnostics_translation(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/publishDiagnostics",
+                    "params": { "uri": format!("file:///tmp/file_{i}.rs"), "diagnostics": [] }
+                }),
+                tx.clone(),
+            );
+        }
+        assert_eq!(interceptor.diag_states.len(), MAX_TRACKED_DIAG_URIS);
+        assert!(interceptor.diag_states.contains_key(active_uri));
+        assert!(
+            !interceptor
+                .diag_states
+                .contains_key("file:///tmp/file_0.rs")
         );
     }
 }

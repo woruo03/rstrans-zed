@@ -187,9 +187,8 @@ pub fn merge_comments_with_options(
         } = raw;
         match kind {
             CommentKind::Line { prefix } if start_line == end_line => {
-                let pending = build_pending_line(
-                    byte_range, start_line, end_line, prefix, text, line_index,
-                );
+                let pending =
+                    build_pending_line(byte_range, start_line, end_line, prefix, text, line_index);
                 let can_merge = match (merge_adjacent, group.last()) {
                     (MergeLineComments::Enabled, Some(prev)) => {
                         prev.placement == LinePlacement::FullLine

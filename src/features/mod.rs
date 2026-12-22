@@ -439,13 +439,19 @@ pub(crate) fn fix_cjk_markdown_emphasis(text: &str) -> Cow<'_, str> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum BoldPad {
+    None,
+    Before,
+    After,
+}
+
 fn push_bold_edit(
     out: &mut Option<String>,
     text: &str,
     copied_up_to: &mut usize,
     slice_end: usize,
-    prefix_space: bool,
-    suffix_space: bool,
+    pad: BoldPad,
     next_copied: usize,
 ) {
     let buf = out.get_or_insert_with(|| {
@@ -454,11 +460,11 @@ fn push_bold_edit(
         s
     });
     buf.push_str(&text[*copied_up_to..slice_end]);
-    if prefix_space {
+    if matches!(pad, BoldPad::Before) {
         buf.push(' ');
     }
     buf.push_str("**");
-    if suffix_space {
+    if matches!(pad, BoldPad::After) {
         buf.push(' ');
     }
     *copied_up_to = next_copied;
@@ -507,8 +513,11 @@ fn fix_cjk_bold_delimiters(text: &str) -> Cow<'_, str> {
                         text,
                         &mut copied_up_to,
                         end_ws_start,
-                        false,
-                        need_space_after,
+                        if need_space_after {
+                            BoldPad::After
+                        } else {
+                            BoldPad::None
+                        },
                         i + 2,
                     );
                 }
@@ -528,8 +537,11 @@ fn fix_cjk_bold_delimiters(text: &str) -> Cow<'_, str> {
                         text,
                         &mut copied_up_to,
                         i,
-                        need_space_before,
-                        false,
+                        if need_space_before {
+                            BoldPad::Before
+                        } else {
+                            BoldPad::None
+                        },
                         i + 2 + ws_len,
                     );
                     i += 2 + ws_len;
@@ -977,7 +989,10 @@ mod tests {
             "headings and fences must stay separated from following paragraphs"
         );
         assert!(
-            matches!(unwrap_comment_soft_newlines("Single line"), Cow::Borrowed("Single line")),
+            matches!(
+                unwrap_comment_soft_newlines("Single line"),
+                Cow::Borrowed("Single line")
+            ),
             "single-line input must borrow without allocation"
         );
         assert!(
@@ -1003,11 +1018,17 @@ mod tests {
     #[test]
     fn emphasis_fixer_preserves_unmatched_power_operator_and_borrows_when_clean() {
         assert!(
-            matches!(fix_cjk_markdown_emphasis("2 ** 8 = 256"), Cow::Borrowed("2 ** 8 = 256")),
+            matches!(
+                fix_cjk_markdown_emphasis("2 ** 8 = 256"),
+                Cow::Borrowed("2 ** 8 = 256")
+            ),
             "unmatched ** must borrow without allocating"
         );
         assert!(
-            matches!(fix_cjk_markdown_emphasis("**粗体** 文本"), Cow::Borrowed("**粗体** 文本")),
+            matches!(
+                fix_cjk_markdown_emphasis("**粗体** 文本"),
+                Cow::Borrowed("**粗体** 文本")
+            ),
             "already clean bold must borrow without allocating"
         );
         assert_eq!(
@@ -1071,14 +1092,20 @@ mod tests {
         let folded = wrap_to_lines("一二三四五六七八九十\n\n第二段\n\n第三段", 16, 2);
         assert_eq!(folded.len(), 2, "must cap at max_lines=2");
         assert_eq!(folded[0], "一二三四五六七八");
-        assert!(folded[1].ends_with('…'), "overflow line must end with ellipsis");
+        assert!(
+            folded[1].ends_with('…'),
+            "overflow line must end with ellipsis"
+        );
     }
 
     #[test]
     fn normalize_cjk_punctuation_borrows_without_allocation_when_already_clean() {
         let clean = "线程安全的引用计数指针，包括 `AtomicBool`、`AtomicIsize` 等（详见 [`Arc`](file:///sync.rs)）。";
         assert!(
-            matches!(normalize_cjk_translation_punctuation(clean), Cow::Borrowed(_)),
+            matches!(
+                normalize_cjk_translation_punctuation(clean),
+                Cow::Borrowed(_)
+            ),
             "clean text must borrow without allocation"
         );
     }

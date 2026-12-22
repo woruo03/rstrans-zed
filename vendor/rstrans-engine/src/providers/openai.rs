@@ -126,12 +126,12 @@ impl OpenAiProvider {
             EngineError::InvalidResponse(format!("failed to serialize prompt items: {err}"))
         })?;
 
-        let params = if is_reasoning_model(&self.model) || self.force_minimal.load(Ordering::Relaxed)
-        {
-            OpenAiRequestParams::Minimal
-        } else {
-            OpenAiRequestParams::Standard
-        };
+        let params =
+            if is_reasoning_model(&self.model) || self.force_minimal.load(Ordering::Relaxed) {
+                OpenAiRequestParams::Minimal
+            } else {
+                OpenAiRequestParams::Standard
+            };
 
         let resp_body = match self
             .send_chat_request(&system_prompt, &user_payload, params, cancel)
@@ -388,8 +388,7 @@ fn extract_assistant_content(body: &str) -> Result<String, EngineError> {
                     .get("type")
                     .and_then(serde_json::Value::as_str)
                     .is_none_or(|t| t == "text");
-                if is_text
-                    && let Some(text) = part.get("text").and_then(serde_json::Value::as_str)
+                if is_text && let Some(text) = part.get("text").and_then(serde_json::Value::as_str)
                 {
                     out.push_str(text);
                 }
@@ -538,7 +537,13 @@ mod tests {
                 "expected reasoning model match for {model:?}"
             );
         }
-        for model in ["deepseek-chat", "gpt-4o-mini", "gpt-50", "claude-3-7-sonnet", ""] {
+        for model in [
+            "deepseek-chat",
+            "gpt-4o-mini",
+            "gpt-50",
+            "claude-3-7-sonnet",
+            "",
+        ] {
             assert!(
                 !is_reasoning_model(model),
                 "expected non-reasoning model for {model:?}"

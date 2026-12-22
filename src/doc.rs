@@ -294,7 +294,10 @@ mod tests {
             MergeLineComments::Enabled,
         );
         let snap6 = mgr.snapshot(&uri).expect("snap v6");
-        assert!(!snap6.has_code_before(0, 4), "line 0 has only indent before //");
+        assert!(
+            !snap6.has_code_before(0, 4),
+            "line 0 has only indent before //"
+        );
         assert!(snap6.has_code_before(1, 11), "line 1 has code before //");
         assert_eq!(
             mgr.line_text(&uri, 1).as_deref(),

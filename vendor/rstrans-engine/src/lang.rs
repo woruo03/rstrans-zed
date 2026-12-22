@@ -280,9 +280,7 @@ fn strip_non_prose_markup(text: &str) -> String {
         }
 
         // 3. Doxygen / JSDoc / Javadoc tag at token boundary: @brief, @param item, \return, ...
-        if at_token_boundary
-            && let Some(after_tag) = try_skip_doc_tag(text, i)
-        {
+        if at_token_boundary && let Some(after_tag) = try_skip_doc_tag(text, i) {
             i = after_tag;
             out.push(' ');
             at_line_start = false;
@@ -516,8 +514,15 @@ mod tests {
             "ja must not match zh-CN"
         );
 
-        assert_eq!(detect_language("이것은 한국어 주석입니다"), "ko", "detect ko");
-        assert!(is_target_language("이것은 한국어 주석입니다", "ko"), "match ko");
+        assert_eq!(
+            detect_language("이것은 한국어 주석입니다"),
+            "ko",
+            "detect ko"
+        );
+        assert!(
+            is_target_language("이것은 한국어 주석입니다", "ko"),
+            "match ko"
+        );
 
         assert_eq!(detect_language("Привет мир"), "ru", "detect ru");
         assert!(is_target_language("Привет мир", "ru"), "match ru");
@@ -558,10 +563,7 @@ mod tests {
             !is_target_language("12345 --- ===", "zh-CN"),
             "noise never matches zh-CN"
         );
-        assert!(
-            !is_target_language("", "en"),
-            "empty never matches en"
-        );
+        assert!(!is_target_language("", "en"), "empty never matches en");
     }
 
     #[test]

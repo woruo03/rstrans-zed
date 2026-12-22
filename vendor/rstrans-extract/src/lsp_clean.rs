@@ -63,9 +63,7 @@ pub fn extract_lsp_prose_segments(markdown: &str) -> Vec<String> {
         }
         in_indented_code = false;
 
-        if !is_indented
-            && let Some((fence_char, fence_len)) = opening_fence(trimmed)
-        {
+        if !is_indented && let Some((fence_char, fence_len)) = opening_fence(trimmed) {
             flush_segment(&mut current, &mut segments);
             active_fence = Some((fence_char, fence_len));
             prev_blank = false;

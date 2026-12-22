@@ -2,50 +2,20 @@
 
 mod common;
 
-use std::sync::Arc;
-
-use rstrans_cache::{CacheBackend, TranslationCache};
-use rstrans_engine::TranslationEngine;
-use rstrans_lsp::proxy::intercept::ProxyInterceptor;
-use rstrans_lsp::proxy::{read_lsp_frame, run_proxy_io, write_lsp_frame};
-use rstrans_lsp::store::CacheStoreAdapter;
-use serde_json::{Value, json};
-use tokio::io::{BufReader, duplex};
+use serde_json::json;
 use wiremock::MockServer;
 
-use common::{mock_openai_config, mount_openai_translation};
+use common::{TestProxyHarness, mock_openai_config, mount_openai_translation};
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn proxy_e2e_preserves_ra_actions_and_restores_code_action_diagnostics() {
     let mock_server = MockServer::start().await;
     mount_openai_translation(&mock_server, "将元素追加到集合末尾", 0).await;
 
     let cfg = mock_openai_config(format!("{}/v1", mock_server.uri()));
-    let runtime_cfg = cfg.to_runtime_config().expect("runtime cfg");
-    let cache =
-        TranslationCache::open(CacheBackend::InMemory, runtime_cfg.cache.clone()).expect("cache");
-    let engine =
-        TranslationEngine::new(runtime_cfg, Arc::new(CacheStoreAdapter::new(cache))).expect("eng");
-    let interceptor = Arc::new(ProxyInterceptor::new(engine, cfg));
+    let mut harness = TestProxyHarness::spawn(cfg);
 
-    let (mut zed_side_w, proxy_in_r) = duplex(16 * 1024);
-    let (proxy_out_w, zed_side_r) = duplex(16 * 1024);
-    let (proxy_to_srv_w, srv_in_r) = duplex(16 * 1024);
-    let (mut srv_out_w, proxy_from_srv_r) = duplex(16 * 1024);
-
-    let proxy_task = tokio::spawn(run_proxy_io(
-        proxy_in_r,
-        proxy_out_w,
-        proxy_to_srv_w,
-        proxy_from_srv_r,
-        interceptor,
-    ));
-
-    let mut zed_reader = BufReader::new(zed_side_r);
-    let mut srv_reader = BufReader::new(srv_in_r);
-
-    // 1. Zed sends textDocument/hover -> reaches mock rust-analyzer unchanged
+    // 1. Zed sends textDocument/hover -> reaches mock rust-analyzer unchanged.
     let hover_req = json!({
         "jsonrpc": "2.0",
         "id": 10,
@@ -55,22 +25,10 @@ async fn proxy_e2e_preserves_ra_actions_and_restores_code_action_diagnostics() {
             "position": { "line": 3, "character": 8 }
         }
     });
-    write_lsp_frame(
-        &mut zed_side_w,
-        &serde_json::to_vec(&hover_req).expect("ser"),
-    )
-    .await
-    .expect("write hover");
-    let srv_got = read_lsp_frame(&mut srv_reader)
-        .await
-        .expect("read")
-        .expect("frame");
-    assert_eq!(
-        serde_json::from_slice::<Value>(&srv_got).expect("v"),
-        hover_req
-    );
+    harness.send_from_zed(&hover_req).await;
+    assert_eq!(harness.recv_at_server().await, hover_req);
 
-    // 2. Mock rust-analyzer responds with custom `actions` field
+    // 2. Mock rust-analyzer responds with custom `actions` field.
     let ra_hover_resp = json!({
         "jsonrpc": "2.0",
         "id": 10,
@@ -85,18 +43,9 @@ async fn proxy_e2e_preserves_ra_actions_and_restores_code_action_diagnostics() {
             ]
         }
     });
-    write_lsp_frame(
-        &mut srv_out_w,
-        &serde_json::to_vec(&ra_hover_resp).expect("ser"),
-    )
-    .await
-    .expect("write ra hover");
+    harness.send_from_server(&ra_hover_resp).await;
 
-    let zed_got_hover = read_lsp_frame(&mut zed_reader)
-        .await
-        .expect("read")
-        .expect("frame");
-    let patched: Value = serde_json::from_slice(&zed_got_hover).expect("parse patched");
+    let patched = harness.recv_at_zed().await;
     let md = patched["result"]["contents"]["value"].as_str().expect("md");
     assert!(
         md.contains("将元素追加到集合末尾"),
@@ -111,7 +60,7 @@ async fn proxy_e2e_preserves_ra_actions_and_restores_code_action_diagnostics() {
         "rust-analyzer custom actions MUST be preserved"
     );
 
-    // 3. Mock server pushes publishDiagnostics -> phase 1 immediate original + phase 2 translated
+    // 3. Mock server pushes publishDiagnostics -> phase 1 immediate original + phase 2 translated.
     let diag_notif = json!({
         "jsonrpc": "2.0",
         "method": "textDocument/publishDiagnostics",
@@ -123,32 +72,15 @@ async fn proxy_e2e_preserves_ra_actions_and_restores_code_action_diagnostics() {
             }]
         }
     });
-    write_lsp_frame(
-        &mut srv_out_w,
-        &serde_json::to_vec(&diag_notif).expect("ser"),
-    )
-    .await
-    .expect("write diag");
+    harness.send_from_server(&diag_notif).await;
 
-    let phase1: Value = serde_json::from_slice(
-        &read_lsp_frame(&mut zed_reader)
-            .await
-            .expect("read p1")
-            .expect("f1"),
-    )
-    .expect("p1");
+    let phase1 = harness.recv_at_zed().await;
     assert_eq!(
         phase1["params"]["diagnostics"][0]["message"],
         "expected semicolon"
     );
 
-    let phase2: Value = serde_json::from_slice(
-        &read_lsp_frame(&mut zed_reader)
-            .await
-            .expect("read p2")
-            .expect("f2"),
-    )
-    .expect("p2");
+    let phase2 = harness.recv_at_zed().await;
     let translated_msg = phase2["params"]["diagnostics"][0]["message"]
         .as_str()
         .expect("p2 msg")
@@ -175,32 +107,37 @@ async fn proxy_e2e_preserves_ra_actions_and_restores_code_action_diagnostics() {
             }
         }
     });
-    write_lsp_frame(
-        &mut zed_side_w,
-        &serde_json::to_vec(&code_action_req).expect("ser"),
-    )
-    .await
-    .expect("write ca");
+    harness.send_from_zed(&code_action_req).await;
 
-    let srv_got_ca: Value = serde_json::from_slice(
-        &read_lsp_frame(&mut srv_reader)
-            .await
-            .expect("read ca")
-            .expect("ca"),
-    )
-    .expect("ca");
+    let srv_got_ca = harness.recv_at_server().await;
     assert_eq!(
         srv_got_ca["params"]["context"]["diagnostics"][0]["message"], "expected semicolon",
         "diagnostic message must be restored to original English for backend Quick Fixes"
     );
 
-    drop(zed_side_w);
-    drop(srv_out_w);
-    let _ = proxy_task.await;
+    harness.finish().await;
+}
+
+fn write_proxy_mode(cfg_file: &std::path::Path, mock_uri: &str, mode: &str) {
+    std::fs::write(
+        cfg_file,
+        serde_json::to_string(&json!({
+            "providers": [{
+                "id": "mock",
+                "type": "openaiCompatible",
+                "enabled": true,
+                "baseUrl": format!("{mock_uri}/v1"),
+                "model": "test",
+                "apiKey": "k"
+            }],
+            "proxy": { "hoverContentMode": mode }
+        }))
+        .expect("json"),
+    )
+    .expect("write cfg");
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn proxy_e2e_hot_reloads_hover_mode_and_cleans_up_on_did_close() {
     let mock_server = MockServer::start().await;
     mount_openai_translation(&mock_server, "热重载悬停译文", 0).await;
@@ -209,122 +146,39 @@ async fn proxy_e2e_hot_reloads_hover_mode_and_cleans_up_on_did_close() {
     let zed_dir = dir.path().join(".zed");
     std::fs::create_dir_all(&zed_dir).expect("mkdir .zed");
     let cfg_file = zed_dir.join("rstrans.json");
-    let write_mode = |mode: &str| {
-        std::fs::write(
-            &cfg_file,
-            serde_json::to_string(&json!({
-                "providers": [{
-                    "id": "mock",
-                    "type": "openaiCompatible",
-                    "enabled": true,
-                    "baseUrl": format!("{}/v1", mock_server.uri()),
-                    "model": "test",
-                    "apiKey": "k"
-                }],
-                "proxy": { "hoverContentMode": mode }
-            }))
-            .expect("json"),
-        )
-        .expect("write cfg");
-    };
-    write_mode("appendBelow");
+    write_proxy_mode(&cfg_file, &mock_server.uri(), "appendBelow");
 
     let cfg = mock_openai_config(format!("{}/v1", mock_server.uri()));
-    let runtime_cfg = cfg.to_runtime_config().expect("runtime cfg");
-    let cache =
-        TranslationCache::open(CacheBackend::InMemory, runtime_cfg.cache.clone()).expect("cache");
-    let engine =
-        TranslationEngine::new(runtime_cfg, Arc::new(CacheStoreAdapter::new(cache))).expect("eng");
-    let interceptor = Arc::new(ProxyInterceptor::new(engine, cfg));
-    let interceptor_obs = Arc::clone(&interceptor);
+    let mut harness = TestProxyHarness::spawn(cfg);
 
-    let (mut zed_side_w, proxy_in_r) = duplex(16 * 1024);
-    let (proxy_out_w, zed_side_r) = duplex(16 * 1024);
-    let (proxy_to_srv_w, srv_in_r) = duplex(16 * 1024);
-    let (mut srv_out_w, proxy_from_srv_r) = duplex(16 * 1024);
-
-    let proxy_task = tokio::spawn(run_proxy_io(
-        proxy_in_r,
-        proxy_out_w,
-        proxy_to_srv_w,
-        proxy_from_srv_r,
-        interceptor,
-    ));
-
-    let mut zed_reader = BufReader::new(zed_side_r);
-    let mut srv_reader = BufReader::new(srv_in_r);
-
-    // 1. Initialize discovers `<workspace>/.zed/rstrans.json`
+    // 1. Initialize discovers `<workspace>/.zed/rstrans.json`.
     let init_req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "workspaceFolders": [{ "uri": format!("file://{}", dir.path().display()), "name": "ws" }]
-        }
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "workspaceFolders": [{ "uri": format!("file://{}", dir.path().display()), "name": "ws" }] }
     });
-    write_lsp_frame(
-        &mut zed_side_w,
-        &serde_json::to_vec(&init_req).expect("ser"),
-    )
-    .await
-    .expect("write init");
-    let _ = read_lsp_frame(&mut srv_reader)
-        .await
-        .expect("r")
-        .expect("f");
+    harness.send_from_zed(&init_req).await;
+    let _ = harness.recv_at_server().await;
 
-    // 2. Switch config to prependAbove and send workspace/didChangeConfiguration
-    write_mode("prependAbove");
-    let dcc = json!({
-        "jsonrpc": "2.0",
-        "method": "workspace/didChangeConfiguration",
-        "params": { "settings": {} }
-    });
-    write_lsp_frame(&mut zed_side_w, &serde_json::to_vec(&dcc).expect("ser"))
-        .await
-        .expect("write dcc");
-    let _ = read_lsp_frame(&mut srv_reader)
-        .await
-        .expect("r")
-        .expect("f");
+    // 2. Switch config to prependAbove and send workspace/didChangeConfiguration.
+    write_proxy_mode(&cfg_file, &mock_server.uri(), "prependAbove");
+    let dcc = json!({ "jsonrpc": "2.0", "method": "workspace/didChangeConfiguration", "params": { "settings": {} } });
+    harness.send_from_zed(&dcc).await;
+    let _ = harness.recv_at_server().await;
 
-    // 3. Hover now renders translated text ABOVE original without restarting proxy
+    // 3. Hover now renders translated text ABOVE original without restarting proxy.
     let hover_req = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "textDocument/hover",
+        "jsonrpc": "2.0", "id": 2, "method": "textDocument/hover",
         "params": { "textDocument": { "uri": "file:///tmp/live.rs" }, "position": { "line": 0, "character": 0 } }
     });
-    write_lsp_frame(
-        &mut zed_side_w,
-        &serde_json::to_vec(&hover_req).expect("ser"),
-    )
-    .await
-    .expect("write hover");
-    let _ = read_lsp_frame(&mut srv_reader)
-        .await
-        .expect("r")
-        .expect("f");
+    harness.send_from_zed(&hover_req).await;
+    let _ = harness.recv_at_server().await;
 
     let hover_resp = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
+        "jsonrpc": "2.0", "id": 2,
         "result": { "contents": { "kind": "markdown", "value": "Original hover." } }
     });
-    write_lsp_frame(
-        &mut srv_out_w,
-        &serde_json::to_vec(&hover_resp).expect("ser"),
-    )
-    .await
-    .expect("write hover resp");
-    let zed_hover: Value = serde_json::from_slice(
-        &read_lsp_frame(&mut zed_reader)
-            .await
-            .expect("r")
-            .expect("f"),
-    )
-    .expect("json");
+    harness.send_from_server(&hover_resp).await;
+    let zed_hover = harness.recv_at_zed().await;
     let md = zed_hover["result"]["contents"]["value"]
         .as_str()
         .expect("md");
@@ -337,29 +191,42 @@ async fn proxy_e2e_hot_reloads_hover_mode_and_cleans_up_on_did_close() {
         "expected original below, got: {md}"
     );
 
-    // 4. didClose cleans up diagnostic tracking maps for that URI
-    interceptor_obs
-        .diag_generations
-        .insert("file:///tmp/live.rs".to_owned(), 3);
+    // 4. Publish diagnostic, confirm restoration works, then didClose clears it.
+    let range =
+        json!({ "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 4 } });
+    let diag = json!({
+        "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+        "params": { "uri": "file:///tmp/live.rs", "diagnostics": [{ "range": range, "message": "unused import" }] }
+    });
+    harness.send_from_server(&diag).await;
+    let _phase1 = harness.recv_at_zed().await;
+    let phase2 = harness.recv_at_zed().await;
+    let translated_msg = phase2["params"]["diagnostics"][0]["message"]
+        .as_str()
+        .expect("p2 msg")
+        .to_owned();
+
     let close = json!({
-        "jsonrpc": "2.0",
-        "method": "textDocument/didClose",
+        "jsonrpc": "2.0", "method": "textDocument/didClose",
         "params": { "textDocument": { "uri": "file:///tmp/live.rs" } }
     });
-    write_lsp_frame(&mut zed_side_w, &serde_json::to_vec(&close).expect("ser"))
-        .await
-        .expect("write close");
-    let _ = read_lsp_frame(&mut srv_reader)
-        .await
-        .expect("r")
-        .expect("f");
-    assert!(
-        !interceptor_obs
-            .diag_generations
-            .contains_key("file:///tmp/live.rs")
+    harness.send_from_zed(&close).await;
+    let _ = harness.recv_at_server().await;
+
+    let ca_after_close = json!({
+        "jsonrpc": "2.0", "id": 3, "method": "textDocument/codeAction",
+        "params": {
+            "textDocument": { "uri": "file:///tmp/live.rs" },
+            "range": range,
+            "context": { "diagnostics": [{ "range": range, "message": translated_msg }] }
+        }
+    });
+    harness.send_from_zed(&ca_after_close).await;
+    let srv_ca = harness.recv_at_server().await;
+    assert_eq!(
+        srv_ca["params"]["context"]["diagnostics"][0]["message"], translated_msg,
+        "after didClose, diagnostic restore entries must be cleared"
     );
 
-    drop(zed_side_w);
-    drop(srv_out_w);
-    let _ = proxy_task.await;
+    harness.finish().await;
 }

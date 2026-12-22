@@ -578,7 +578,9 @@ impl DocStore {
 
     /// Slice text from `uri` for the given UTF-16 `range`.
     pub fn slice_range(&self, uri: &str, range: Range) -> Result<String, ExtractError> {
-        self.get_snapshot(uri)?.slice_range(range).map(str::to_owned)
+        self.get_snapshot(uri)?
+            .slice_range(range)
+            .map(str::to_owned)
     }
 }
 
@@ -1029,7 +1031,10 @@ mod tests {
 
         // Overlapping reextract_all: newer epoch 2 (Enabled) lands first; stale epoch 1 (Disabled) must not roll back.
         {
-            let mut state = store.merge_state.write().expect("merge_state lock poisoned");
+            let mut state = store
+                .merge_state
+                .write()
+                .expect("merge_state lock poisoned");
             *state = (2, MergeLineComments::Enabled);
         }
         store.reextract_all_with_epoch(MergeLineComments::Enabled, 2);

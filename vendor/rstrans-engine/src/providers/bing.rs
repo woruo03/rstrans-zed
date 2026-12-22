@@ -36,8 +36,9 @@ const JWT_EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 const MIN_JWT_TTL: Duration = Duration::from_secs(5);
 const DEFAULT_BING_IID: &str = "translator.5028";
 
-static RE_BING_IG: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"IG\s*:\s*["']([A-Za-z0-9]+)["']"#).expect("valid bing IG regex"));
+static RE_BING_IG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"IG\s*:\s*["']([A-Za-z0-9]+)["']"#).expect("valid bing IG regex")
+});
 static RE_BING_IID_TRANSLATOR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"data-iid\s*=\s*["'](translator\.[^"']+)["']"#)
         .expect("valid bing translator IID regex")

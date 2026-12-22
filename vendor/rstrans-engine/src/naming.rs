@@ -243,7 +243,11 @@ mod tests {
             ],
         );
         // camelCase, snake_case, and kebab-case all produce "cache" -> deduplicated.
-        assert_eq!(single.len(), 2, "identical formatted candidates deduplicate");
+        assert_eq!(
+            single.len(),
+            2,
+            "identical formatted candidates deduplicate"
+        );
         assert_eq!(single[0].name, "cache", "first deduplicated candidate");
         assert_eq!(single[1].name, "Cache", "second deduplicated candidate");
     }

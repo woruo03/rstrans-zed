@@ -1684,9 +1684,7 @@ async fn test_single_flight_panic_evicts_and_unblocks_waiters() {
     });
     tokio::time::sleep(Duration::from_millis(5)).await;
     let r2 = f2
-        .execute(boom_key, &c2, |_| async move {
-            Ok("unused".to_owned())
-        })
+        .execute(boom_key, &c2, |_| async move { Ok("unused".to_owned()) })
         .await;
     let r1 = t1.await.expect("join leader task");
 
@@ -1701,11 +1699,9 @@ async fn test_single_flight_panic_evicts_and_unblocks_waiters() {
 
     // Subsequent request for the same key must run cleanly (key evicted).
     let recovered = flight
-        .execute(
-            boom_key,
-            &CancellationToken::new(),
-            |_| async move { Ok("recovered".to_owned()) },
-        )
+        .execute(boom_key, &CancellationToken::new(), |_| async move {
+            Ok("recovered".to_owned())
+        })
         .await
         .expect("key must not remain poisoned after panic");
     assert_eq!(recovered, "recovered", "expected fresh recovery");
@@ -3242,7 +3238,11 @@ async fn test_google2_misparsed_shape_5xx_retry_and_timeout_no_retry() {
         )
         .await
         .expect("503 should retry once and succeed");
-    assert_eq!(ok, vec!["重试成功".to_owned()], "expected retried translation");
+    assert_eq!(
+        ok,
+        vec!["重试成功".to_owned()],
+        "expected retried translation"
+    );
 
     // Timeout must NOT retry (exact 1 HTTP request).
     let srv_timeout = MockServer::start().await;
@@ -3492,7 +3492,11 @@ async fn test_google_oversized_routes_to_at_and_empty_arrays_rejected() {
         )
         .await
         .expect("oversized text must route straight to POST client=at");
-    assert_eq!(ok, vec!["超长直走POST".to_owned()], "unexpected POST result");
+    assert_eq!(
+        ok,
+        vec!["超长直走POST".to_owned()],
+        "unexpected POST result"
+    );
 
     // Empty response arrays must be rejected for non-empty input.
     let srv_empty = MockServer::start().await;
@@ -3596,7 +3600,11 @@ fn test_protect_extended_edge_cases() {
     );
 
     // Unquoted / multi-class notranslate & translate=no spans.
-    let html_in = protect("see `foo` and `bar` and `baz`", ProtectionStyle::HtmlSpan, &glossary);
+    let html_in = protect(
+        "see `foo` and `bar` and `baz`",
+        ProtectionStyle::HtmlSpan,
+        &glossary,
+    );
     let translated_html = r#"见 <span class=notranslate>`foo`</span> 和 <span class="hl notranslate extra">`bar`</span> 和 <span translate="no">`baz`</span>"#;
     let r_html = restore(&html_in, translated_html);
     assert!(
@@ -3728,14 +3736,30 @@ async fn test_pipeline_en_source_guard_dedup_cache_and_multichunk_failover() {
         4,
         "2 unique texts across 2 providers must issue 4 cache key lookups, not 8"
     );
-    assert_eq!(res.items[0].text, "first done", "chunk 0 preserved from provider a");
-    assert_eq!(res.items[1].text, "first done", "duplicate alpha receives chunk 0 result");
-    assert_eq!(res.items[2].text, "second done", "chunk 1 failed over to provider b");
-    assert_eq!(res.items[3].text, "first done", "duplicate alpha receives chunk 0 result");
+    assert_eq!(
+        res.items[0].text, "first done",
+        "chunk 0 preserved from provider a"
+    );
+    assert_eq!(
+        res.items[1].text, "first done",
+        "duplicate alpha receives chunk 0 result"
+    );
+    assert_eq!(
+        res.items[2].text, "second done",
+        "chunk 1 failed over to provider b"
+    );
+    assert_eq!(
+        res.items[3].text, "first done",
+        "duplicate alpha receives chunk 0 result"
+    );
 
     // Provider b must ONLY have been asked to translate "beta", NOT "alpha".
     let seen = b_seen.lock().expect("b_seen");
-    assert_eq!(seen.len(), 1, "provider b should receive exactly 1 remaining chunk");
+    assert_eq!(
+        seen.len(),
+        1,
+        "provider b should receive exactly 1 remaining chunk"
+    );
     assert!(
         seen[0].contains("beta") && !seen[0].contains("alpha"),
         "provider b must not re-translate completed chunk 'alpha': {seen:?}"
@@ -3773,8 +3797,9 @@ async fn test_localhost_bypasses_global_proxy_and_en_probe_and_partial_status() 
     cfg.languages.target = "en".to_owned();
     cfg.languages.secondary = "zh-CN".to_owned();
 
-    let engine = TranslationEngine::with_clock(cfg, Arc::new(NoopStore), Arc::new(MockClock::new()))
-        .expect("engine");
+    let engine =
+        TranslationEngine::with_clock(cfg, Arc::new(NoopStore), Arc::new(MockClock::new()))
+            .expect("engine");
 
     // test_providers must reach localhost despite dead global proxy and avoid en->en.
     let probe = engine

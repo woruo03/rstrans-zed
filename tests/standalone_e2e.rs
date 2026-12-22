@@ -77,10 +77,7 @@ fn standalone_lsp_e2e_hover_inlay_hint_and_code_lens() {
         .as_str()
         .expect("hover md")
         .to_owned();
-    assert!(
-        hover_val.contains("初始化连接池"),
-        "hover got: {hover_val}"
-    );
+    assert!(hover_val.contains("初始化连接池"), "hover got: {hover_val}");
 
     // Hover on code symbol (`init_pool`) -> null (must not obstruct rust-analyzer).
     let sym_resp = client.request(
@@ -94,7 +91,11 @@ fn standalone_lsp_e2e_hover_inlay_hint_and_code_lens() {
         })
         .expect("symbol hover"),
     );
-    assert_eq!(sym_resp.result, Some(Value::Null), "code hover must be null");
+    assert_eq!(
+        sym_resp.result,
+        Some(Value::Null),
+        "code hover must be null"
+    );
 
     // InlayHint returns populated hints directly (no resolve step).
     let ih_resp = client.request(
@@ -109,7 +110,10 @@ fn standalone_lsp_e2e_hover_inlay_hint_and_code_lens() {
     let hints: Vec<InlayHint> =
         serde_json::from_value(ih_resp.result.expect("hints")).expect("parse hints");
     assert_eq!(hints.len(), 1, "expected one inlay hint");
-    assert!(hints[0].text_edits.is_none(), "inlay hint must be read-only");
+    assert!(
+        hints[0].text_edits.is_none(),
+        "inlay hint must be read-only"
+    );
     match &hints[0].label {
         InlayHintLabel::String(s) => assert_eq!(s, "初始化连接池"),
         InlayHintLabel::LabelParts(_) => panic!("expected string inlay hint label"),
@@ -262,8 +266,8 @@ fn standalone_lsp_e2e_did_change_configuration_reverts_deleted_field_to_default(
     client.open_rust(&uri, "// Revert check\nfn f() {}\n");
 
     // Send only custom providers while omitting `browse` -> reverts browse.mode to default (CodeLens).
-    let providers_only = serde_json::to_value(mock_openai_config(base_url).providers)
-        .expect("serialize providers");
+    let providers_only =
+        serde_json::to_value(mock_openai_config(base_url).providers).expect("serialize providers");
     client.notify(
         "workspace/didChangeConfiguration",
         json!({ "settings": { "providers": providers_only } }),
@@ -278,7 +282,11 @@ fn standalone_lsp_e2e_did_change_configuration_reverts_deleted_field_to_default(
             .expect("lenses"),
     )
     .expect("parse lenses");
-    assert_eq!(lenses.len(), 1, "omitted browse must revert to default CodeLens");
+    assert_eq!(
+        lenses.len(),
+        1,
+        "omitted browse must revert to default CodeLens"
+    );
     assert_eq!(
         lenses[0].command.as_ref().map(|c| c.title.as_str()),
         Some("默认行为验证"),

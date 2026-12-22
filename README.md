@@ -328,7 +328,7 @@ Controls `rstrans-lsp` hover behavior on source comments and string literals (do
 | `baseCooldownSecs` | `u64` | Seconds | `30` | Base cooldown after normal network/server failures |
 | `captchaBaseCooldownSecs` | `u64` | Seconds | `60` | Base cooldown after CAPTCHA or HTML challenge responses |
 | `maxCooldownSecs` | `u64` | Seconds | `300` | Maximum cooldown cap |
-| `jitterRatio` | `f64` | `0.0` – `1.0` | `0.1` | Random jitter fraction applied to cooldown durations |
+| `jitterRatio` | `f64` | `0.0` – `0.5` | `0.1` | Random jitter fraction applied to cooldown durations |
 
 ## Troubleshooting
 

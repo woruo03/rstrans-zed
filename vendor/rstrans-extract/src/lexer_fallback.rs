@@ -1049,8 +1049,7 @@ mod tests {
             extracted.comments
         );
         assert_eq!(
-            extracted.comments[0].text,
-            "/** Outer doc /* inner nested */ still outer doc */",
+            extracted.comments[0].text, "/** Outer doc /* inner nested */ still outer doc */",
             "full nested swift doc comment kept"
         );
         assert_eq!(extracted.comments[1].text, "// trailing", "trailing line");
