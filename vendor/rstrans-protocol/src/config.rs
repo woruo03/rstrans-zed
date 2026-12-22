@@ -522,7 +522,6 @@ fn default_providers() -> Vec<ProviderConfig> {
 #[serde(default, rename_all = "camelCase")]
 pub struct RuntimeConfig {
     /// Ordered list of configured translation providers.
-    #[serde(default = "default_providers")]
     pub providers: Vec<ProviderConfig>,
     /// Language pair and skipping settings.
     pub languages: LanguagesConfig,
@@ -578,6 +577,17 @@ impl RuntimeConfig {
     /// Returns [`ProtocolError::InvalidConfig`] if any provider ID or numeric
     /// configuration parameter violates its required bounds.
     pub fn validate(&self) -> Result<(), ProtocolError> {
+        if self.languages.source.trim().is_empty() {
+            return Err(ProtocolError::InvalidConfig(
+                "languages.source must not be empty".to_owned(),
+            ));
+        }
+        if self.languages.target.trim().is_empty() {
+            return Err(ProtocolError::InvalidConfig(
+                "languages.target must not be empty".to_owned(),
+            ));
+        }
+
         let mut seen_ids = HashSet::with_capacity(self.providers.len());
         for provider in &self.providers {
             validate_provider(provider, &mut seen_ids)?;
@@ -620,15 +630,21 @@ fn validate_provider<'a>(
     provider: &'a ProviderConfig,
     seen_ids: &mut HashSet<&'a str>,
 ) -> Result<(), ProtocolError> {
-    if provider.id.trim().is_empty() {
+    let trimmed_id = provider.id.trim();
+    if trimmed_id.is_empty() {
         return Err(ProtocolError::InvalidConfig(
             "provider id must not be empty".to_owned(),
         ));
     }
-    if !seen_ids.insert(provider.id.as_str()) {
+    if provider.id != trimmed_id {
         return Err(ProtocolError::InvalidConfig(format!(
-            "duplicate provider id: {}",
+            "provider id must not have leading or trailing whitespace: {:?}",
             provider.id
+        )));
+    }
+    if !seen_ids.insert(trimmed_id) {
+        return Err(ProtocolError::InvalidConfig(format!(
+            "duplicate provider id: {trimmed_id}"
         )));
     }
     if provider.timeout_ms == Some(0) {
@@ -716,43 +732,200 @@ fn validate_circuit_breaker(cb: &CircuitBreakerConfig) -> Result<(), ProtocolErr
 
 #[cfg(test)]
 mod tests {
-    use super::RuntimeConfig;
+    use super::{BatchConfig, ProviderConfig, RateLimitConfig, RuntimeConfig};
+    use crate::error::ProtocolError;
 
     #[test]
-    fn validate_accepts_default_and_rejects_invalid_bounds() {
+    fn validate_accepts_default_and_empty_providers() {
         let cfg = RuntimeConfig::default();
-        assert!(cfg.validate().is_ok());
+        assert!(cfg.validate().is_ok(), "default config must validate");
 
-        let mut zero_timeout = RuntimeConfig::default();
-        zero_timeout.network.timeout_ms = 0;
-        assert!(zero_timeout.validate().is_err());
-
-        let mut bad_ttl = RuntimeConfig::default();
-        bad_ttl.cache.ttl_days = 0;
-        assert!(bad_ttl.validate().is_err());
-
-        let mut bad_file_size = RuntimeConfig::default();
-        bad_file_size.extract.max_file_size_bytes = 512;
-        assert!(bad_file_size.validate().is_err());
-
-        let mut bad_line_width = RuntimeConfig::default();
-        bad_line_width.browse.max_line_width = 10;
-        assert!(bad_line_width.validate().is_err());
-
-        let mut bad_history = RuntimeConfig::default();
-        bad_history.sidebar.max_history_entries = 0;
-        assert!(bad_history.validate().is_err());
+        let mut empty_providers = RuntimeConfig::default();
+        empty_providers.providers.clear();
+        assert!(
+            empty_providers.validate().is_ok(),
+            "empty providers list must remain allowed"
+        );
     }
 
     #[test]
-    fn validate_rejects_empty_and_duplicate_provider_ids() {
+    fn validate_rejects_invalid_global_bounds_and_languages() {
+        let mut empty_source = RuntimeConfig::default();
+        empty_source.languages.source = "   ".to_owned();
+        assert!(
+            matches!(
+                empty_source.validate(),
+                Err(ProtocolError::InvalidConfig(_))
+            ),
+            "empty/whitespace languages.source rejected"
+        );
+
+        let mut empty_target = RuntimeConfig::default();
+        empty_target.languages.target = String::new();
+        assert!(
+            matches!(
+                empty_target.validate(),
+                Err(ProtocolError::InvalidConfig(_))
+            ),
+            "empty languages.target rejected"
+        );
+
+        let mut zero_timeout = RuntimeConfig::default();
+        zero_timeout.network.timeout_ms = 0;
+        assert!(
+            zero_timeout.validate().is_err(),
+            "network timeoutMs=0 rejected"
+        );
+
+        let mut bad_ttl = RuntimeConfig::default();
+        bad_ttl.cache.ttl_days = 0;
+        assert!(bad_ttl.validate().is_err(), "cache ttl_days=0 rejected");
+
+        let mut bad_file_size = RuntimeConfig::default();
+        bad_file_size.extract.max_file_size_bytes = 1023;
+        assert!(
+            bad_file_size.validate().is_err(),
+            "max_file_size_bytes < 1024 rejected"
+        );
+
+        let mut bad_line_width = RuntimeConfig::default();
+        bad_line_width.browse.max_line_width = 19;
+        assert!(
+            bad_line_width.validate().is_err(),
+            "max_line_width < 20 rejected"
+        );
+
+        let mut bad_history = RuntimeConfig::default();
+        bad_history.sidebar.max_history_entries = 0;
+        assert!(
+            bad_history.validate().is_err(),
+            "max_history_entries=0 rejected"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_invalid_provider_ids_rate_limits_and_batches() {
         let mut empty_id = RuntimeConfig::default();
         empty_id.providers[0].id = "   ".to_owned();
-        assert!(empty_id.validate().is_err());
+        assert!(empty_id.validate().is_err(), "empty provider id rejected");
+
+        let mut padded_id = RuntimeConfig::default();
+        padded_id.providers[0].id = " google ".to_owned();
+        assert!(
+            matches!(padded_id.validate(), Err(ProtocolError::InvalidConfig(_))),
+            "whitespace-padded provider id rejected"
+        );
 
         let mut dup = RuntimeConfig::default();
         let p1 = dup.providers[0].clone();
         dup.providers.push(p1);
-        assert!(dup.validate().is_err());
+        assert!(
+            matches!(dup.validate(), Err(ProtocolError::InvalidConfig(_))),
+            "duplicate provider id rejected"
+        );
+
+        let mut padded_dup = RuntimeConfig::default();
+        let mut p2 = ProviderConfig::default_google();
+        p2.id = " google ".to_owned();
+        padded_dup.providers.push(p2);
+        assert!(
+            matches!(padded_dup.validate(), Err(ProtocolError::InvalidConfig(_))),
+            "whitespace-padded duplicate provider id rejected"
+        );
+
+        let mut zero_timeout = RuntimeConfig::default();
+        zero_timeout.providers[0].timeout_ms = Some(0);
+        assert!(
+            zero_timeout.validate().is_err(),
+            "provider timeoutMs=0 rejected"
+        );
+
+        for bad_rl in [
+            RateLimitConfig {
+                max_concurrency: 0,
+                requests_per_sec: 1.0,
+                burst: 1,
+            },
+            RateLimitConfig {
+                max_concurrency: 1,
+                requests_per_sec: f64::NAN,
+                burst: 1,
+            },
+            RateLimitConfig {
+                max_concurrency: 1,
+                requests_per_sec: f64::INFINITY,
+                burst: 1,
+            },
+            RateLimitConfig {
+                max_concurrency: 1,
+                requests_per_sec: -1.0,
+                burst: 1,
+            },
+            RateLimitConfig {
+                max_concurrency: 1,
+                requests_per_sec: 0.0,
+                burst: 1,
+            },
+            RateLimitConfig {
+                max_concurrency: 1,
+                requests_per_sec: 1.0,
+                burst: 0,
+            },
+        ] {
+            let mut cfg = RuntimeConfig::default();
+            cfg.providers[0].rate_limit = Some(bad_rl);
+            assert!(cfg.validate().is_err(), "invalid rate_limit rejected");
+        }
+
+        let mut bad_batch = RuntimeConfig::default();
+        bad_batch.providers[0].batch = Some(BatchConfig {
+            max_items: 0,
+            max_chars: 100,
+        });
+        assert!(bad_batch.validate().is_err(), "batch max_items=0 rejected");
+        bad_batch.providers[0].batch = Some(BatchConfig {
+            max_items: 1,
+            max_chars: 0,
+        });
+        assert!(bad_batch.validate().is_err(), "batch max_chars=0 rejected");
+    }
+
+    #[test]
+    fn validate_checks_circuit_breaker_bounds() {
+        let mut cfg = RuntimeConfig::default();
+        for bad_jitter in [0.6, -0.1, f64::NAN, f64::INFINITY] {
+            cfg.circuit_breaker.jitter_ratio = bad_jitter;
+            assert!(
+                cfg.validate().is_err(),
+                "invalid jitter_ratio {bad_jitter} rejected"
+            );
+        }
+        cfg.circuit_breaker.jitter_ratio = 0.5;
+        assert!(cfg.validate().is_ok(), "jitter_ratio == 0.5 accepted");
+
+        cfg.circuit_breaker.base_cooldown_secs = 0;
+        assert!(cfg.validate().is_err(), "base_cooldown_secs == 0 rejected");
+        cfg.circuit_breaker.base_cooldown_secs = 30;
+        cfg.circuit_breaker.captcha_base_cooldown_secs = 0;
+        assert!(
+            cfg.validate().is_err(),
+            "captcha_base_cooldown_secs == 0 rejected"
+        );
+        cfg.circuit_breaker.captcha_base_cooldown_secs = 60;
+        cfg.circuit_breaker.max_cooldown_secs = 0;
+        assert!(cfg.validate().is_err(), "max_cooldown_secs == 0 rejected");
+        cfg.circuit_breaker.max_cooldown_secs = cfg.circuit_breaker.base_cooldown_secs - 1;
+        assert!(
+            cfg.validate().is_err(),
+            "max_cooldown_secs < base_cooldown_secs rejected"
+        );
+        cfg.circuit_breaker.max_cooldown_secs = cfg.circuit_breaker.captcha_base_cooldown_secs - 1;
+        assert!(
+            cfg.validate().is_err(),
+            "max_cooldown_secs < captcha_base_cooldown_secs rejected"
+        );
+        cfg.circuit_breaker.max_cooldown_secs = 300;
+        cfg.circuit_breaker.failure_threshold = 0;
+        assert!(cfg.validate().is_err(), "failure_threshold=0 rejected");
     }
 }

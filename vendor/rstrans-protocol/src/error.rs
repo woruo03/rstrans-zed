@@ -25,6 +25,7 @@ pub const PROVIDER_ERROR: i32 = -32003;
 pub const INVALID_CONFIG: i32 = -32004;
 
 /// Errors produced when decoding or validating `rstrans` protocol messages.
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum ProtocolError {
     /// Failed to parse or serialize JSON.

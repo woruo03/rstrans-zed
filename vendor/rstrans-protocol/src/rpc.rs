@@ -76,10 +76,24 @@ impl fmt::Display for RequestId {
     }
 }
 
+fn deserialize_jsonrpc_version<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let version = String::deserialize(deserializer)?;
+    if version != JSONRPC_VERSION {
+        return Err(de::Error::custom(format!(
+            "invalid JSON-RPC version: expected {JSONRPC_VERSION:?}, found {version:?}"
+        )));
+    }
+    Ok(version)
+}
+
 /// JSON-RPC 2.0 request envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RpcRequest {
     /// Protocol version string (must be `"2.0"`).
+    #[serde(deserialize_with = "deserialize_jsonrpc_version")]
     pub jsonrpc: String,
     /// Unique request identifier echoed in the response.
     pub id: RequestId,
@@ -166,15 +180,7 @@ fn deserialize_present_error<'de, D>(deserializer: D) -> Result<Option<RpcError>
 where
     D: Deserializer<'de>,
 {
-    let value = Value::deserialize(deserializer)?;
-    if value.is_null() {
-        return Err(de::Error::custom(
-            "error field must be an object when present",
-        ));
-    }
-    serde_json::from_value(value)
-        .map(Some)
-        .map_err(de::Error::custom)
+    RpcError::deserialize(deserializer).map(Some)
 }
 
 impl<'de> Deserialize<'de> for RpcResponse {
@@ -184,6 +190,7 @@ impl<'de> Deserialize<'de> for RpcResponse {
     {
         #[derive(Deserialize)]
         struct RawRpcResponse {
+            #[serde(deserialize_with = "deserialize_jsonrpc_version")]
             jsonrpc: String,
             #[serde(default)]
             id: Option<RequestId>,
@@ -194,17 +201,24 @@ impl<'de> Deserialize<'de> for RpcResponse {
         }
 
         let raw = RawRpcResponse::deserialize(deserializer)?;
-        if raw.jsonrpc != JSONRPC_VERSION {
-            return Err(de::Error::custom(format!(
-                "invalid JSON-RPC version: expected {JSONRPC_VERSION:?}, found {:?}",
-                raw.jsonrpc
-            )));
-        }
         match (raw.result.is_some(), raw.error.is_some()) {
-            (true, false) | (false, true) => Ok(Self {
+            (true, false) => {
+                if raw.id.is_none() {
+                    return Err(de::Error::custom(
+                        "success response must include a non-null id",
+                    ));
+                }
+                Ok(Self {
+                    jsonrpc: raw.jsonrpc,
+                    id: raw.id,
+                    result: raw.result,
+                    error: None,
+                })
+            }
+            (false, true) => Ok(Self {
                 jsonrpc: raw.jsonrpc,
                 id: raw.id,
-                result: raw.result,
+                result: None,
                 error: raw.error,
             }),
             (true, true) => Err(de::Error::custom(
@@ -260,6 +274,7 @@ impl RpcResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RpcNotification {
     /// Protocol version string (always `"2.0"`).
+    #[serde(deserialize_with = "deserialize_jsonrpc_version")]
     pub jsonrpc: String,
     /// Notification method name.
     pub method: String,
@@ -340,8 +355,18 @@ impl IncomingMessage {
                 "method field must be a string".to_owned(),
             ));
         };
+        if method.is_empty() {
+            return Err(ProtocolError::InvalidMessage(
+                "method field must not be empty".to_owned(),
+            ));
+        }
 
         let params = object.remove("params").unwrap_or(Value::Null);
+        if !matches!(params, Value::Null | Value::Object(_) | Value::Array(_)) {
+            return Err(ProtocolError::InvalidMessage(
+                "params field must be an object, array, or null".to_owned(),
+            ));
+        }
 
         match object.remove("id") {
             None => Ok(Self::Notification(RpcNotification {
@@ -438,16 +463,76 @@ mod tests {
             "[]",
             r#"{"method":"system/ping"}"#,
             r#"{"jsonrpc":"1.0","id":1,"method":"system/ping"}"#,
+            r#"{"jsonrpc":2,"method":"m"}"#,
             r#"{"jsonrpc":"2.0","id":1}"#,
+            r#"{"jsonrpc":"2.0","method":123}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":""}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"system/ping","params":"bad"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"system/ping","params":42}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"system/ping","params":true}"#,
             r#"{"jsonrpc":"2.0","id":null,"method":"system/ping"}"#,
             r#"{"jsonrpc":"2.0","id":1.5,"method":"system/ping"}"#,
+            r#"{"jsonrpc":"2.0","id":18446744073709551615,"method":"system/ping"}"#,
             r#"{"jsonrpc":"2.0","id":true,"method":"system/ping"}"#,
+            r#"{"jsonrpc":"2.0","id":[1],"method":"m"}"#,
         ] {
             assert!(
                 IncomingMessage::parse_line(invalid).is_err(),
                 "invalid envelope must be rejected: {invalid}"
             );
         }
+
+        let neg_req =
+            IncomingMessage::parse_line(r#"{"jsonrpc":"2.0","id":-5,"method":"system/ping"}"#)
+                .expect("negative integer id should parse");
+        assert_eq!(
+            neg_req,
+            IncomingMessage::Request(RpcRequest::new(
+                RequestId::Number(-5),
+                methods::SYSTEM_PING,
+                Value::Null,
+            )),
+            "negative i64 request ID preserved"
+        );
+        let arr_params = IncomingMessage::parse_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"system/ping","params":[1,2]}"#,
+        )
+        .expect("array params should parse");
+        assert!(
+            matches!(arr_params, IncomingMessage::Request(_)),
+            "array params accepted"
+        );
+
+        assert!(
+            matches!(
+                IncomingMessage::parse_line(r#"{"jsonrpc":"1.0","id":1,"method":"system/ping"}"#),
+                Err(ProtocolError::InvalidVersion { .. })
+            ),
+            "wrong jsonrpc version must return InvalidVersion"
+        );
+        assert!(
+            matches!(
+                IncomingMessage::parse_line(r#"{"jsonrpc":"2.0", invalid"#),
+                Err(ProtocolError::InvalidJson(_))
+            ),
+            "malformed JSON must return InvalidJson"
+        );
+    }
+
+    #[test]
+    fn rpc_request_and_notification_reject_wrong_jsonrpc_version() {
+        assert!(
+            serde_json::from_str::<RpcRequest>(
+                r#"{"jsonrpc":"1.0","id":1,"method":"system/ping"}"#
+            )
+            .is_err(),
+            "RpcRequest must reject jsonrpc != 2.0"
+        );
+        assert!(
+            serde_json::from_str::<RpcNotification>(r#"{"jsonrpc":"1.0","method":"doc/close"}"#)
+                .is_err(),
+            "RpcNotification must reject jsonrpc != 2.0"
+        );
     }
 
     #[test]
@@ -471,8 +556,16 @@ mod tests {
             "error code should round-trip"
         );
 
+        let err_null_id: RpcResponse = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse"}}"#,
+        )
+        .expect("error response may carry null id");
+        assert!(err_null_id.id.is_none(), "error response preserves null id");
+
         for invalid in [
             r#"{"jsonrpc":"2.0","id":1}"#,
+            r#"{"jsonrpc":"2.0","id":null,"result":{}}"#,
+            r#"{"jsonrpc":"2.0","result":{}}"#,
             r#"{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":-1,"message":"both"}}"#,
             r#"{"jsonrpc":"2.0","id":1,"error":null}"#,
             r#"{"jsonrpc":"1.0","id":1,"result":{}}"#,

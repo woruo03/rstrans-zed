@@ -71,14 +71,30 @@ mod tests {
     #[test]
     fn runtime_config_default_has_single_google_provider() {
         let cfg = RuntimeConfig::default();
-        assert_eq!(cfg.providers.len(), 1);
-        assert_eq!(cfg.providers[0].id, "google");
-        assert_eq!(cfg.providers[0].r#type, ProviderType::Google);
-        assert!(cfg.providers[0].enabled);
-        assert_eq!(cfg.languages.source, "auto");
-        assert_eq!(cfg.languages.target, "en");
-        assert_eq!(cfg.languages.secondary, "zh-CN");
-        assert_eq!(cfg.edit_assist.var_name_styles.len(), 5);
+        assert_eq!(cfg.providers.len(), 1, "one default provider");
+        assert_eq!(cfg.providers[0].id, "google", "default provider id");
+        assert_eq!(
+            cfg.providers[0].r#type,
+            ProviderType::Google,
+            "default provider type"
+        );
+        assert!(cfg.providers[0].enabled, "default provider enabled");
+        assert_eq!(cfg.languages.source, "auto", "default source language");
+        assert_eq!(cfg.languages.target, "en", "default target language");
+        assert_eq!(
+            cfg.languages.secondary, "zh-CN",
+            "default secondary language"
+        );
+        assert_eq!(
+            cfg.edit_assist.var_name_styles.len(),
+            5,
+            "five default naming styles"
+        );
+        assert_eq!(
+            NamingStyle::default_styles().as_slice(),
+            &NamingStyle::ALL,
+            "NamingStyle::ALL matches default_styles"
+        );
     }
 
     #[test]
@@ -86,13 +102,25 @@ mod tests {
         let mut cfg = ProviderConfig::default_google();
         cfg.api_key = Some("sk-super-secret-value".to_owned());
         let formatted = format!("{cfg:?}");
-        assert!(!formatted.contains("sk-super-secret-value"));
-        assert!(formatted.contains("[REDACTED]"));
+        assert!(
+            !formatted.contains("sk-super-secret-value"),
+            "Debug must not leak api_key"
+        );
+        assert!(
+            formatted.contains("[REDACTED]"),
+            "Debug must redact api_key"
+        );
 
         cfg.api_key = None;
         let formatted_none = format!("{cfg:?}");
-        assert!(formatted_none.contains("None"));
-        assert!(!formatted_none.contains("[REDACTED]"));
+        assert!(
+            formatted_none.contains("None"),
+            "None api_key shown as None"
+        );
+        assert!(
+            !formatted_none.contains("[REDACTED]"),
+            "None api_key must not show [REDACTED]"
+        );
     }
 
     #[test]
@@ -106,50 +134,12 @@ mod tests {
         ];
 
         for (style, expected) in cases {
-            let encoded = serde_json::to_string(&style).unwrap();
-            assert_eq!(encoded, expected);
-            let decoded: NamingStyle = serde_json::from_str(expected).unwrap();
-            assert_eq!(decoded, style);
+            let encoded = serde_json::to_string(&style).expect("serialize NamingStyle");
+            assert_eq!(encoded, expected, "serialized NamingStyle must match");
+            let decoded: NamingStyle =
+                serde_json::from_str(expected).expect("deserialize NamingStyle");
+            assert_eq!(decoded, style, "deserialized NamingStyle must match");
         }
-    }
-
-    #[test]
-    fn rpc_request_and_notification_parse_line() {
-        let req_line = r#"{"jsonrpc":"2.0","id":42,"method":"system/ping","params":{}}"#;
-        match IncomingMessage::parse_line(req_line).unwrap() {
-            IncomingMessage::Request(req) => {
-                assert_eq!(req.id, RequestId::Number(42));
-                assert_eq!(req.id.to_string(), "42");
-                assert_eq!(req.method, methods::SYSTEM_PING);
-            }
-            IncomingMessage::Notification(_) => panic!("expected request"),
-        }
-
-        let str_id_line =
-            r#"{"jsonrpc":"2.0","id":"abc","method":"doc/close","params":{"uri":"file:///a.rs"}}"#;
-        match IncomingMessage::parse_line(str_id_line).unwrap() {
-            IncomingMessage::Request(req) => {
-                assert_eq!(req.id, RequestId::String("abc".to_owned()));
-                assert_eq!(req.id.to_string(), "abc");
-            }
-            IncomingMessage::Notification(_) => panic!("expected request"),
-        }
-
-        let notif_line = r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":7}}"#;
-        match IncomingMessage::parse_line(notif_line).unwrap() {
-            IncomingMessage::Notification(notif) => {
-                assert_eq!(notif.method, methods::CANCEL_REQUEST);
-                let params: CancelParams = serde_json::from_value(notif.params).unwrap();
-                assert_eq!(params.id, RequestId::Number(7));
-            }
-            IncomingMessage::Request(_) => panic!("expected notification"),
-        }
-
-        let bad_version = r#"{"jsonrpc":"1.0","id":1,"method":"system/ping"}"#;
-        assert!(matches!(
-            IncomingMessage::parse_line(bad_version),
-            Err(ProtocolError::InvalidVersion { .. })
-        ));
     }
 
     #[test]
@@ -167,15 +157,26 @@ mod tests {
                 "contentMode": "appendBelow"
             }
         });
-        let cfg: RuntimeConfig = serde_json::from_value(cfg_json).unwrap();
-        assert_eq!(cfg.providers[0].r#type, ProviderType::OpenaiCompatible);
-        assert!(cfg.providers[0].enabled);
-        assert_eq!(cfg.hover.content_mode, HoverDisplayMode::AppendBelow);
-        assert!(cfg.hover.translate_comments);
+        let cfg: RuntimeConfig = serde_json::from_value(cfg_json).expect("deserialize config");
+        assert_eq!(
+            cfg.providers[0].r#type,
+            ProviderType::OpenaiCompatible,
+            "provider type decoded"
+        );
+        assert!(cfg.providers[0].enabled, "provider enabled defaults true");
+        assert_eq!(
+            cfg.hover.content_mode,
+            HoverDisplayMode::AppendBelow,
+            "hover contentMode decoded"
+        );
+        assert!(
+            cfg.hover.translate_comments,
+            "translate_comments defaults true"
+        );
 
-        let reencoded = serde_json::to_string(&cfg).unwrap();
-        let decoded: RuntimeConfig = serde_json::from_str(&reencoded).unwrap();
-        assert_eq!(decoded, cfg);
+        let reencoded = serde_json::to_string(&cfg).expect("serialize config");
+        let decoded: RuntimeConfig = serde_json::from_str(&reencoded).expect("re-deserialize");
+        assert_eq!(decoded, cfg, "RuntimeConfig round-trips");
 
         let response = RpcResponse::try_ok(
             RequestId::Number(1),
@@ -184,12 +185,16 @@ mod tests {
                 uptime_secs: 12,
             },
         )
-        .unwrap();
-        let resp_value = serde_json::to_value(&response).unwrap();
-        assert!(resp_value.get("error").is_none());
-        assert_eq!(resp_value["result"]["uptimeSecs"], 12);
-        let resp_decoded: RpcResponse = serde_json::from_value(resp_value).unwrap();
-        assert_eq!(resp_decoded, response);
+        .expect("build RpcResponse");
+        let resp_value = serde_json::to_value(&response).expect("serialize RpcResponse");
+        assert!(resp_value.get("error").is_none(), "error omitted on ok");
+        assert_eq!(
+            resp_value["result"]["uptimeSecs"], 12,
+            "camelCase uptimeSecs"
+        );
+        let resp_decoded: RpcResponse =
+            serde_json::from_value(resp_value).expect("deserialize RpcResponse");
+        assert_eq!(resp_decoded, response, "RpcResponse round-trips");
 
         let hover_resp = HoverResponse {
             target_kind: HoverTargetKind::StringLiteral,
@@ -211,86 +216,14 @@ mod tests {
             replacement_text: None,
             skipped: false,
         };
-        let encoded_hover = serde_json::to_string(&hover_resp).unwrap();
-        assert!(encoded_hover.contains("\"targetKind\":\"stringLiteral\""));
-        let decoded_hover: HoverResponse = serde_json::from_str(&encoded_hover).unwrap();
-        assert_eq!(decoded_hover, hover_resp);
-    }
-
-    #[test]
-    fn incoming_message_rejects_null_and_non_integer_ids() {
-        let null_id = r#"{"jsonrpc":"2.0","id":null,"method":"system/ping"}"#;
+        let encoded_hover = serde_json::to_string(&hover_resp).expect("serialize HoverResponse");
         assert!(
-            matches!(
-                IncomingMessage::parse_line(null_id),
-                Err(ProtocolError::InvalidMessage(_))
-            ),
-            "id:null must be rejected as InvalidMessage"
+            encoded_hover.contains("\"targetKind\":\"stringLiteral\""),
+            "targetKind camelCase"
         );
-
-        let float_id = r#"{"jsonrpc":"2.0","id":1.5,"method":"system/ping"}"#;
-        assert!(
-            matches!(
-                IncomingMessage::parse_line(float_id),
-                Err(ProtocolError::InvalidMessage(_))
-            ),
-            "float id must be rejected as InvalidMessage"
-        );
-
-        let overflow_id = r#"{"jsonrpc":"2.0","id":18446744073709551615,"method":"system/ping"}"#;
-        assert!(
-            matches!(
-                IncomingMessage::parse_line(overflow_id),
-                Err(ProtocolError::InvalidMessage(_))
-            ),
-            "u64 > i64::MAX id must be rejected as InvalidMessage"
-        );
-
-        let bad_syntax = r#"{"jsonrpc":"2.0", invalid"#;
-        assert!(
-            matches!(
-                IncomingMessage::parse_line(bad_syntax),
-                Err(ProtocolError::InvalidJson(_))
-            ),
-            "malformed JSON must return InvalidJson"
-        );
-    }
-
-    #[test]
-    fn rpc_response_enforces_result_error_exclusivity() {
-        let null_result = r#"{"jsonrpc":"2.0","id":1,"result":null}"#;
-        let parsed: RpcResponse =
-            serde_json::from_str(null_result).expect("explicit null result is valid JSON-RPC 2.0");
-        assert_eq!(
-            parsed.result,
-            Some(serde_json::Value::Null),
-            "null result preserved"
-        );
-        assert!(parsed.error.is_none(), "error must be None");
-
-        let both = r#"{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":-32600,"message":"x"}}"#;
-        assert!(
-            serde_json::from_str::<RpcResponse>(both).is_err(),
-            "response with both result and error must fail"
-        );
-
-        let neither = r#"{"jsonrpc":"2.0","id":1}"#;
-        assert!(
-            serde_json::from_str::<RpcResponse>(neither).is_err(),
-            "response with neither result nor error must fail"
-        );
-
-        let null_error = r#"{"jsonrpc":"2.0","id":1,"result":{},"error":null}"#;
-        assert!(
-            serde_json::from_str::<RpcResponse>(null_error).is_err(),
-            "response with explicit null error must fail"
-        );
-
-        let bad_version = r#"{"jsonrpc":"1.0","id":1,"result":{}}"#;
-        assert!(
-            serde_json::from_str::<RpcResponse>(bad_version).is_err(),
-            "response with wrong jsonrpc version must fail"
-        );
+        let decoded_hover: HoverResponse =
+            serde_json::from_str(&encoded_hover).expect("deserialize HoverResponse");
+        assert_eq!(decoded_hover, hover_resp, "HoverResponse round-trips");
     }
 
     #[test]
@@ -450,165 +383,23 @@ mod tests {
     }
 
     #[test]
-    fn runtime_config_validate_bounds_and_naming_style_all() {
-        assert_eq!(
-            NamingStyle::default_styles().as_slice(),
-            &NamingStyle::ALL,
-            "NamingStyle::ALL matches default_styles"
-        );
-        let base = RuntimeConfig::default();
-        assert!(base.validate().is_ok(), "default config must validate");
-
-        let mut dup = base.clone();
-        dup.providers.push(ProviderConfig::default_google());
-        assert!(
-            matches!(dup.validate(), Err(ProtocolError::InvalidConfig(_))),
-            "duplicate provider id rejected"
-        );
-
-        let mut empty_id = base.clone();
-        empty_id.providers[0].id = "  ".to_owned();
-        assert!(empty_id.validate().is_err(), "empty provider id rejected");
-
-        let mut zero_timeout = base.clone();
-        zero_timeout.providers[0].timeout_ms = Some(0);
-        assert!(
-            zero_timeout.validate().is_err(),
-            "provider timeoutMs=0 rejected"
-        );
-
-        let mut bad_rl = base.clone();
-        bad_rl.providers[0].rate_limit = Some(RateLimitConfig {
-            max_concurrency: 0,
-            requests_per_sec: 1.0,
-            burst: 1,
-        });
-        assert!(bad_rl.validate().is_err(), "max_concurrency=0 rejected");
-        bad_rl.providers[0].rate_limit = Some(RateLimitConfig {
-            max_concurrency: 1,
-            requests_per_sec: f64::NAN,
-            burst: 1,
-        });
-        assert!(bad_rl.validate().is_err(), "NaN requests_per_sec rejected");
-        bad_rl.providers[0].rate_limit = Some(RateLimitConfig {
-            max_concurrency: 1,
-            requests_per_sec: 0.0,
-            burst: 1,
-        });
-        assert!(bad_rl.validate().is_err(), "0 requests_per_sec rejected");
-        bad_rl.providers[0].rate_limit = Some(RateLimitConfig {
-            max_concurrency: 1,
-            requests_per_sec: 1.0,
-            burst: 0,
-        });
-        assert!(bad_rl.validate().is_err(), "burst=0 rejected");
-
-        let mut bad_batch = base.clone();
-        bad_batch.providers[0].batch = Some(BatchConfig {
-            max_items: 0,
-            max_chars: 100,
-        });
-        assert!(bad_batch.validate().is_err(), "batch max_items=0 rejected");
-        bad_batch.providers[0].batch = Some(BatchConfig {
-            max_items: 1,
-            max_chars: 0,
-        });
-        assert!(bad_batch.validate().is_err(), "batch max_chars=0 rejected");
-
-        let mut bad_cb = base.clone();
-        bad_cb.circuit_breaker.jitter_ratio = 0.6;
-        assert!(bad_cb.validate().is_err(), "jitter_ratio > 0.5 rejected");
-        bad_cb.circuit_breaker.jitter_ratio = f64::NAN;
-        assert!(bad_cb.validate().is_err(), "NaN jitter_ratio rejected");
-        bad_cb.circuit_breaker.jitter_ratio = 0.5;
-        assert!(bad_cb.validate().is_ok(), "jitter_ratio == 0.5 accepted");
-        bad_cb.circuit_breaker.max_cooldown_secs = bad_cb.circuit_breaker.base_cooldown_secs - 1;
-        assert!(
-            bad_cb.validate().is_err(),
-            "max_cooldown_secs < base_cooldown_secs rejected"
-        );
-        bad_cb.circuit_breaker.max_cooldown_secs =
-            bad_cb.circuit_breaker.captcha_base_cooldown_secs - 1;
-        assert!(
-            bad_cb.validate().is_err(),
-            "max_cooldown_secs < captcha_base_cooldown_secs rejected"
-        );
-        bad_cb.circuit_breaker.max_cooldown_secs = base.circuit_breaker.max_cooldown_secs;
-        bad_cb.circuit_breaker.jitter_ratio = 0.1;
-        bad_cb.circuit_breaker.failure_threshold = 0;
-        assert!(bad_cb.validate().is_err(), "failure_threshold=0 rejected");
-
-        let mut bad_misc = base;
-        bad_misc.cache.ttl_days = 0;
-        assert!(bad_misc.validate().is_err(), "ttl_days=0 rejected");
-        bad_misc.cache.ttl_days = 1;
-        bad_misc.extract.max_file_size_bytes = 1023;
-        assert!(
-            bad_misc.validate().is_err(),
-            "max_file_size_bytes < 1024 rejected"
-        );
-        bad_misc.extract.max_file_size_bytes = 1024;
-        bad_misc.browse.max_line_width = 19;
-        assert!(bad_misc.validate().is_err(), "max_line_width < 20 rejected");
-        bad_misc.browse.max_line_width = 20;
-        bad_misc.sidebar.max_history_entries = 0;
-        assert!(
-            bad_misc.validate().is_err(),
-            "max_history_entries=0 rejected"
-        );
-    }
-
-    #[test]
-    fn parse_line_direct_extraction_handles_missing_params_and_bad_types() {
-        let notif = IncomingMessage::parse_line(r#"{"jsonrpc":"2.0","method":"rstrans/ping"}"#)
-            .expect("notification without params should parse");
-        match notif {
-            IncomingMessage::Notification(n) => {
-                assert_eq!(n.method, "rstrans/ping", "method preserved");
-                assert!(n.params.is_null(), "missing params defaults to Value::Null");
-            }
-            IncomingMessage::Request(_) => panic!("expected Notification"),
-        }
-
-        let str_req = IncomingMessage::parse_line(
-            r#"{"jsonrpc":"2.0","id":"req-1","method":"rstrans/ping","params":{"ok":true}}"#,
-        )
-        .expect("string-id request should parse");
-        match str_req {
-            IncomingMessage::Request(r) => {
-                assert_eq!(
-                    r.id,
-                    RequestId::String("req-1".to_owned()),
-                    "string id preserved"
-                );
-                assert_eq!(r.params["ok"], serde_json::json!(true), "params preserved");
-            }
-            IncomingMessage::Notification(_) => panic!("expected Request"),
-        }
-
-        assert!(
-            IncomingMessage::parse_line(r#"{"jsonrpc":2,"method":"m"}"#).is_err(),
-            "non-string jsonrpc must be rejected"
-        );
-        assert!(
-            IncomingMessage::parse_line(r#"{"jsonrpc":"2.0","method":123}"#).is_err(),
-            "non-string method must be rejected"
-        );
-        assert!(
-            IncomingMessage::parse_line(r#"{"jsonrpc":"2.0","id":[1],"method":"m"}"#).is_err(),
-            "array id must be rejected"
-        );
-    }
-
-    #[test]
     fn hover_display_mode_supports_prepend_above_and_rejects_original_only() {
-        let prepend: HoverDisplayMode = serde_json::from_str(r#""prependAbove""#).unwrap();
-        assert_eq!(prepend, HoverDisplayMode::PrependAbove);
+        let prepend: HoverDisplayMode =
+            serde_json::from_str(r#""prependAbove""#).expect("prependAbove deserializes");
         assert_eq!(
-            serde_json::to_string(&prepend).unwrap(),
-            r#""prependAbove""#
+            prepend,
+            HoverDisplayMode::PrependAbove,
+            "prependAbove variant matches"
+        );
+        assert_eq!(
+            serde_json::to_string(&prepend).expect("serialize prependAbove"),
+            r#""prependAbove""#,
+            "prependAbove serializes camelCase"
         );
 
-        assert!(serde_json::from_str::<HoverDisplayMode>(r#""originalOnly""#).is_err());
+        assert!(
+            serde_json::from_str::<HoverDisplayMode>(r#""originalOnly""#).is_err(),
+            "removed originalOnly mode must be rejected"
+        );
     }
 }

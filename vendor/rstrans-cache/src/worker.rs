@@ -1,8 +1,8 @@
 //! Dedicated SQLite worker thread managing L2 cache and history persistence.
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
 use std::thread::{self, JoinHandle};
 
@@ -45,6 +45,8 @@ pub(crate) struct LookupHit {
     pub(crate) digest: String,
     pub(crate) translated: String,
     pub(crate) created_at: i64,
+    /// `true` for exactly one hit per unique key so L1 promotion never duplicates work.
+    pub(crate) promote: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -56,7 +58,7 @@ pub(crate) struct PutRecord {
     pub(crate) target_lang: String,
     pub(crate) mode: String,
     pub(crate) glossary_hash: String,
-    pub(crate) translated: String,
+    pub(crate) translated: Arc<str>,
 }
 
 #[derive(Debug, Clone)]
@@ -87,8 +89,7 @@ pub(crate) enum WorkerCommand {
     PutBatch {
         records: Vec<PutRecord>,
         now_secs: i64,
-        max_disk_entries: usize,
-        reply: oneshot::Sender<Result<(), CacheError>>,
+        reply: oneshot::Sender<Result<u64, CacheError>>,
     },
     Stats {
         reply: oneshot::Sender<Result<DiskStats, CacheError>>,
@@ -110,7 +111,7 @@ pub(crate) enum WorkerCommand {
     },
     EnforceMaxDisk {
         max_disk_entries: usize,
-        reply: oneshot::Sender<Result<(), CacheError>>,
+        reply: Option<oneshot::Sender<Result<(), CacheError>>>,
     },
     Shutdown {
         reply: Option<oneshot::Sender<Result<(), CacheError>>>,
@@ -119,6 +120,7 @@ pub(crate) enum WorkerCommand {
 
 pub(crate) fn spawn_worker(
     backend: CacheBackend,
+    initial_max_disk_entries: usize,
 ) -> Result<(mpsc::Sender<WorkerCommand>, JoinHandle<()>), CacheError> {
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<WorkerCommand>(COMMAND_QUEUE_CAPACITY);
     let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(), CacheError>>(1);
@@ -133,6 +135,8 @@ pub(crate) fn spawn_worker(
                         conn,
                         backend,
                         disk_known_empty: false,
+                        max_disk_entries: initial_max_disk_entries,
+                        commit_seq: 0,
                     }
                 }
                 Err(err) => {
@@ -165,11 +169,12 @@ pub(crate) fn is_expired(created_at: i64, now_secs: i64, ttl_days: u64) -> bool 
     if ttl_days == 0 {
         return false;
     }
-    if created_at.saturating_sub(now_secs) > MAX_FUTURE_CLOCK_SKEW_SECS {
+    if i128::from(created_at) - i128::from(now_secs) > i128::from(MAX_FUTURE_CLOCK_SKEW_SECS) {
         return true;
     }
-    let ttl_secs = i64::try_from(ttl_days.saturating_mul(SECS_PER_DAY)).unwrap_or(i64::MAX);
-    now_secs.saturating_sub(created_at) >= ttl_secs
+    let ttl_secs = u128::from(ttl_days).saturating_mul(u128::from(SECS_PER_DAY));
+    let age_secs = i128::from(now_secs) - i128::from(created_at);
+    u128::try_from(age_secs).unwrap_or(0) >= ttl_secs
 }
 
 fn open_database(backend: &CacheBackend) -> Result<Connection, CacheError> {
@@ -206,13 +211,20 @@ fn open_database(backend: &CacheBackend) -> Result<Connection, CacheError> {
 }
 
 fn init_schema(conn: &mut Connection) -> Result<(), CacheError> {
-    let mut version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version > SCHEMA_VERSION {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Re-read inside IMMEDIATE so concurrent first-openers never re-run migrations
+    // or miss an unsupported/negative schema version written before lock acquisition.
+    let mut version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if !(0..=SCHEMA_VERSION).contains(&version) {
         return Err(CacheError::UnsupportedSchemaVersion(version));
     }
 
     if version == 0 {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS translations (
                 cache_key TEXT PRIMARY KEY,
@@ -237,12 +249,10 @@ fn init_schema(conn: &mut Connection) -> Result<(), CacheError> {
                 ON history(created_at);
             PRAGMA user_version = 1;",
         )?;
-        tx.commit()?;
         version = 1;
     }
 
     if version == 1 {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !has_column(&tx, "translations", "provider_fingerprint")? {
             tx.execute_batch(
                 "ALTER TABLE translations ADD COLUMN provider_fingerprint TEXT NOT NULL DEFAULT '';",
@@ -259,9 +269,9 @@ fn init_schema(conn: &mut Connection) -> Result<(), CacheError> {
                  ON translations(last_accessed, created_at, cache_key);
              PRAGMA user_version = 2;",
         )?;
-        tx.commit()?;
     }
 
+    tx.commit()?;
     Ok(())
 }
 
@@ -282,6 +292,8 @@ struct DbWorker {
     conn: Connection,
     backend: CacheBackend,
     disk_known_empty: bool,
+    max_disk_entries: usize,
+    commit_seq: u64,
 }
 
 impl DbWorker {
@@ -299,10 +311,9 @@ impl DbWorker {
                 WorkerCommand::PutBatch {
                     records,
                     now_secs,
-                    max_disk_entries,
                     reply,
                 } => {
-                    let _ = reply.send(self.put_batch(&records, now_secs, max_disk_entries));
+                    let _ = reply.send(self.put_batch(&records, now_secs));
                 }
                 WorkerCommand::Stats { reply } => {
                     let _ = reply.send(self.stats());
@@ -327,14 +338,23 @@ impl DbWorker {
                     max_disk_entries,
                     reply,
                 } => {
-                    let _ = reply.send(self.enforce_max_disk_entries(max_disk_entries));
+                    let result = self.enforce_max_disk_entries(max_disk_entries);
+                    if let Some(tx) = reply {
+                        let _ = tx.send(result);
+                    } else if let Err(err) = result {
+                        tracing::warn!(
+                            error = %err,
+                            max_disk_entries,
+                            "background disk cache limit enforcement failed"
+                        );
+                    }
                 }
                 WorkerCommand::Shutdown { reply } => {
                     let result = self.checkpoint_wal();
                     if let Some(tx) = reply {
                         let _ = tx.send(result);
                     }
-                    break;
+                    return;
                 }
             }
         }
@@ -371,55 +391,80 @@ impl DbWorker {
         let mut hits = Vec::new();
         // Because `unique_keys` is deduplicated and `cache_key` is a PRIMARY KEY,
         // each key is returned at most once across all chunks.
-        let mut to_touch = Vec::new();
-        let mut expired_keys = Vec::new();
+        let mut to_touch: Vec<&str> = Vec::new();
+        let mut expired_rows: Vec<(String, i64)> = Vec::new();
 
         for chunk in unique_keys.chunks(GET_BATCH_CHUNK_SIZE) {
             let sql = format!(
                 "SELECT cache_key, translated, created_at, last_accessed \
                  FROM translations WHERE cache_key IN ({})",
-                build_numbered_placeholders(chunk.len())
+                build_placeholders(chunk.len())
             );
             let mut select_stmt = self.conn.prepare(&sql)?;
             let mut rows = select_stmt.query(params_from_iter(chunk.iter().copied()))?;
 
             while let Some(row) = rows.next()? {
-                let cache_key: String = row.get(0)?;
+                let cache_key = row.get_ref(0)?.as_str().map_err(|err| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(err),
+                    )
+                })?;
                 let translated: String = row.get(1)?;
                 let created_at: i64 = row.get(2)?;
                 let last_accessed: i64 = row.get(3)?;
                 if is_expired(created_at, now_secs, ttl_days) {
-                    expired_keys.push(cache_key);
-                } else {
+                    expired_rows.push((cache_key.to_owned(), created_at));
+                } else if let Some((&borrowed_key, indices)) =
+                    indices_by_key.get_key_value(cache_key)
+                {
                     if now_secs.saturating_sub(last_accessed) >= LAST_ACCESSED_TOUCH_INTERVAL_SECS {
-                        to_touch.push(cache_key.clone());
+                        to_touch.push(borrowed_key);
                     }
-                    if let Some(indices) = indices_by_key.get(cache_key.as_str())
-                        && let Some((&last_idx, rest)) = indices.split_last()
-                    {
+                    if let Some((&last_idx, rest)) = indices.split_last() {
                         for &idx in rest {
                             hits.push(LookupHit {
                                 index: idx,
-                                digest: cache_key.clone(),
+                                digest: String::new(),
                                 translated: translated.clone(),
                                 created_at,
+                                promote: false,
                             });
                         }
                         hits.push(LookupHit {
                             index: last_idx,
-                            digest: cache_key,
+                            digest: borrowed_key.to_owned(),
                             translated,
                             created_at,
+                            promote: true,
                         });
                     }
                 }
             }
         }
 
-        if to_touch.is_empty() && expired_keys.is_empty() {
-            return Ok(hits);
+        if !to_touch.is_empty() || !expired_rows.is_empty() {
+            // Best-effort maintenance: never discard already-fetched valid L2 hits.
+            if let Err(err) = self.apply_read_maintenance(&to_touch, &expired_rows, now_secs) {
+                tracing::warn!(
+                    error = %err,
+                    touch_count = to_touch.len(),
+                    expired_count = expired_rows.len(),
+                    "best-effort L2 read maintenance failed"
+                );
+            }
         }
 
+        Ok(hits)
+    }
+
+    fn apply_read_maintenance(
+        &mut self,
+        to_touch: &[&str],
+        expired_rows: &[(String, i64)],
+        now_secs: i64,
+    ) -> Result<(), CacheError> {
         // Use IMMEDIATE for writes so WAL contention waits on `busy_timeout`
         // instead of failing immediately on a DEFERRED reader->writer upgrade.
         let tx = self
@@ -427,37 +472,36 @@ impl DbWorker {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !to_touch.is_empty() {
             let mut touch_stmt = tx.prepare_cached(
-                "UPDATE translations SET last_accessed = ?1 WHERE cache_key = ?2",
+                "UPDATE translations SET last_accessed = ?1 WHERE cache_key = ?2 AND last_accessed < ?1",
             )?;
-            for key in &to_touch {
+            for &key in to_touch {
                 touch_stmt.execute(params![now_secs, key])?;
             }
         }
-        if !expired_keys.is_empty() {
-            let mut del_stmt =
-                tx.prepare_cached("DELETE FROM translations WHERE cache_key = ?1")?;
-            for key in &expired_keys {
-                del_stmt.execute(params![key])?;
+        if !expired_rows.is_empty() {
+            let mut del_stmt = tx.prepare_cached(
+                "DELETE FROM translations WHERE cache_key = ?1 AND created_at = ?2",
+            )?;
+            for (key, created_at) in expired_rows {
+                del_stmt.execute(params![key, created_at])?;
             }
         }
         tx.commit()?;
-
-        Ok(hits)
+        Ok(())
     }
 
-    fn put_batch(
-        &mut self,
-        records: &[PutRecord],
-        now_secs: i64,
-        max_disk_entries: usize,
-    ) -> Result<(), CacheError> {
-        if records.is_empty() {
-            return Ok(());
+    fn put_batch(&mut self, records: &[PutRecord], now_secs: i64) -> Result<u64, CacheError> {
+        if self.max_disk_entries == 0 {
+            self.enforce_max_disk_entries(0)?;
+            self.commit_seq = self.commit_seq.wrapping_add(1);
+            return Ok(self.commit_seq);
         }
-        if max_disk_entries == 0 {
-            return self.enforce_max_disk_entries(0);
+        if records.is_empty() {
+            self.commit_seq = self.commit_seq.wrapping_add(1);
+            return Ok(self.commit_seq);
         }
 
+        let max_disk_entries = self.max_disk_entries;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -488,19 +532,21 @@ impl DbWorker {
                     record.target_lang,
                     record.mode,
                     record.glossary_hash,
-                    record.translated,
+                    record.translated.as_ref(),
                     now_secs,
                 ])?;
             }
         }
 
-        evict_excess_translations(&tx, max_disk_entries)?;
+        let count = evict_excess_translations(&tx, max_disk_entries)?;
         tx.commit()?;
-        self.disk_known_empty = false;
-        Ok(())
+        self.disk_known_empty = count == 0;
+        self.commit_seq = self.commit_seq.wrapping_add(1);
+        Ok(self.commit_seq)
     }
 
     fn enforce_max_disk_entries(&mut self, max_disk_entries: usize) -> Result<(), CacheError> {
+        self.max_disk_entries = max_disk_entries;
         if max_disk_entries == 0
             && self.disk_known_empty
             && matches!(self.backend, CacheBackend::InMemory)
@@ -655,13 +701,16 @@ impl DbWorker {
     }
 }
 
-fn build_numbered_placeholders(count: usize) -> String {
-    let mut out = String::with_capacity(count.saturating_mul(3));
-    for i in 1..=count {
-        if i > 1 {
+fn build_placeholders(count: usize) -> String {
+    if count == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(count.saturating_mul(2).saturating_sub(1));
+    for i in 0..count {
+        if i > 0 {
             out.push(',');
         }
-        let _ = write!(out, "?{i}");
+        out.push('?');
     }
     out
 }
@@ -675,7 +724,10 @@ fn contains_case_insensitive(haystack: &str, lowercase_needle: &str) -> bool {
         let n = lowercase_needle.as_bytes();
         return h.windows(n.len()).any(|win| win.eq_ignore_ascii_case(n));
     }
-    if !haystack.chars().any(char::is_uppercase) {
+    if haystack.chars().all(|ch| {
+        let mut lower = ch.to_lowercase();
+        lower.next() == Some(ch) && lower.next().is_none()
+    }) {
         return haystack.contains(lowercase_needle);
     }
     haystack.to_lowercase().contains(lowercase_needle)
