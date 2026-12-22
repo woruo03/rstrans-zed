@@ -154,7 +154,7 @@ impl GoogleProvider {
         target_lang: &str,
         cancel: &CancellationToken,
     ) -> Result<String, EngineError> {
-        let mut form_body = String::with_capacity(text.len().saturating_add(2));
+        let mut form_body = String::with_capacity(percent_encoded_len(text).saturating_add(2));
         form_body.push_str("q=");
         push_form_component(&mut form_body, text);
         let req = self
@@ -202,37 +202,56 @@ impl GoogleProvider {
         target_lang: &str,
         cancel: &CancellationToken,
     ) -> Result<String, EngineError> {
+        if text.is_empty() {
+            return Ok(String::new());
+        }
         let src = if source_lang.trim().is_empty() {
             "auto"
         } else {
             source_lang.trim()
         };
+        let tgt = target_lang.trim();
 
-        let mut best_err = match self.translate_via_gtx(text, src, target_lang, cancel).await {
-            Ok(translated) => return Ok(translated),
-            Err(
-                err @ (EngineError::CaptchaDetected
-                | EngineError::RateLimited429 { .. }
-                | EngineError::QuotaForbidden403
-                | EngineError::HttpStatus { status: 414, .. }),
-            ) => err,
-            Err(err) => return Err(err),
-        };
+        let route_straight_to_at =
+            self.at_fallback == AtFallback::Enabled && percent_encoded_len(text) > 1800;
 
-        if self.at_fallback == AtFallback::Enabled {
-            tracing::debug!(
-                provider = %self.id,
-                error = %best_err,
-                "google gtx blocked; trying client=at POST fallback"
-            );
-            match self.translate_via_at(text, src, target_lang, cancel).await {
+        let mut best_err = if route_straight_to_at {
+            match self.translate_via_at(text, src, tgt, cancel).await {
                 Ok(translated) => return Ok(translated),
-                Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
-                Err(at_err) => {
-                    best_err = merge_fallback_error(best_err, at_err);
-                }
+                Err(
+                    err @ (EngineError::CaptchaDetected
+                    | EngineError::RateLimited429 { .. }
+                    | EngineError::QuotaForbidden403
+                    | EngineError::HttpStatus { status: 414, .. }),
+                ) => err,
+                Err(err) => return Err(err),
             }
-        }
+        } else {
+            let gtx_err = match self.translate_via_gtx(text, src, tgt, cancel).await {
+                Ok(translated) => return Ok(translated),
+                Err(
+                    err @ (EngineError::CaptchaDetected
+                    | EngineError::RateLimited429 { .. }
+                    | EngineError::QuotaForbidden403
+                    | EngineError::HttpStatus { status: 414, .. }),
+                ) => err,
+                Err(err) => return Err(err),
+            };
+            if self.at_fallback == AtFallback::Enabled {
+                tracing::debug!(
+                    provider = %self.id,
+                    error = %gtx_err,
+                    "google gtx blocked; trying client=at POST fallback"
+                );
+                match self.translate_via_at(text, src, tgt, cancel).await {
+                    Ok(translated) => return Ok(translated),
+                    Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+                    Err(at_err) => merge_fallback_error(gtx_err, at_err),
+                }
+            } else {
+                gtx_err
+            }
+        };
 
         if let Some(fallback_url) = self.fallback_endpoint.as_deref() {
             tracing::debug!(
@@ -241,12 +260,15 @@ impl GoogleProvider {
                 "google falling back to clients5 dict-chrome-ex"
             );
             match self
-                .translate_via_clients5(fallback_url, text, src, target_lang, cancel)
+                .translate_via_clients5(fallback_url, text, src, tgt, cancel)
                 .await
             {
                 Ok(translated) => Ok(translated),
                 Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
-                Err(fallback_err) => Err(merge_fallback_error(best_err, fallback_err)),
+                Err(fallback_err) => {
+                    best_err = merge_fallback_error(best_err, fallback_err);
+                    Err(best_err)
+                }
             }
         } else {
             Err(best_err)
@@ -274,6 +296,10 @@ impl TranslationProvider for GoogleProvider {
         }
     }
 
+    fn max_items_cap(&self) -> Option<usize> {
+        Some(1)
+    }
+
     fn batch_item_cost(&self, item: &str) -> usize {
         percent_encoded_len(item)
     }
@@ -288,7 +314,7 @@ impl TranslationProvider for GoogleProvider {
 
     fn translate_batch<'a>(
         &'a self,
-        items: &'a [String],
+        items: &'a [&'a str],
         source_lang: &'a str,
         target_lang: &'a str,
         _glossary_prompt: Option<&'a str>,
@@ -326,7 +352,7 @@ fn parse_google_response(body: &str) -> Result<String, EngineError> {
             out.push_str(piece);
         }
     }
-    if !segments.is_empty() && out.is_empty() {
+    if segments.is_empty() || out.is_empty() {
         return Err(EngineError::InvalidResponse(
             "google response contained no translatable string segments".to_owned(),
         ));
@@ -353,7 +379,7 @@ fn parse_google_dj_response(body: &str) -> Result<String, EngineError> {
             out.push_str(trans);
         }
     }
-    if !sentences.is_empty() && out.is_empty() {
+    if sentences.is_empty() || out.is_empty() {
         return Err(EngineError::InvalidResponse(
             "google dj response contained no translated sentences".to_owned(),
         ));
@@ -385,7 +411,7 @@ fn parse_clients5_response(body: &str) -> Result<String, EngineError> {
             out.push_str(s);
         }
     }
-    if !entries.is_empty() && out.is_empty() {
+    if entries.is_empty() || out.is_empty() {
         return Err(EngineError::InvalidResponse(
             "google clients5 response contained no translated text".to_owned(),
         ));
@@ -395,31 +421,26 @@ fn parse_clients5_response(body: &str) -> Result<String, EngineError> {
 
 /// Retain the most informative rate-limit/block error and longest `Retry-After` across fallbacks.
 fn merge_fallback_error(prev: EngineError, next: EngineError) -> EngineError {
-    let best_retry = prev
-        .retry_after()
-        .into_iter()
-        .chain(next.retry_after())
-        .max();
-
     let priority = |err: &EngineError| match err {
-        EngineError::RateLimited429 { .. } => 3_u8,
-        EngineError::CaptchaDetected => 2,
-        EngineError::QuotaForbidden403 => 1,
-        _ => 0,
+        EngineError::RateLimited429 {
+            retry_after: Some(_),
+        } => 5_u8,
+        EngineError::CaptchaDetected => 4,
+        EngineError::RateLimited429 { retry_after: None } => 3,
+        EngineError::QuotaForbidden403 => 2,
+        EngineError::HttpStatus { status: 414, .. } => 0,
+        _ => 1,
     };
 
-    if matches!(
-        (&prev, &next),
-        (EngineError::RateLimited429 { .. }, _) | (_, EngineError::RateLimited429 { .. })
-    ) {
-        return EngineError::RateLimited429 {
-            retry_after: best_retry,
-        };
-    }
-    if priority(&next) > priority(&prev) {
-        next
-    } else {
-        prev
+    match (&prev, &next) {
+        (
+            EngineError::RateLimited429 { retry_after: a },
+            EngineError::RateLimited429 { retry_after: b },
+        ) => EngineError::RateLimited429 {
+            retry_after: (*a).max(*b),
+        },
+        _ if priority(&next) > priority(&prev) => next,
+        _ => prev,
     }
 }
 
@@ -502,6 +523,30 @@ mod tests {
             matches!(captcha_wins, EngineError::CaptchaDetected),
             "captcha should outrank 403, got {captcha_wins:?}"
         );
+
+        let err_503_wins = merge_fallback_error(
+            EngineError::HttpStatus {
+                status: 414,
+                body: "too long".to_owned(),
+            },
+            EngineError::HttpStatus {
+                status: 503,
+                body: "down".to_owned(),
+            },
+        );
+        assert!(
+            matches!(err_503_wins, EngineError::HttpStatus { status: 503, .. }),
+            "503 should outrank 414, got {err_503_wins:?}"
+        );
+
+        let captcha_beats_bare_429 = merge_fallback_error(
+            EngineError::RateLimited429 { retry_after: None },
+            EngineError::CaptchaDetected,
+        );
+        assert!(
+            matches!(captcha_beats_bare_429, EngineError::CaptchaDetected),
+            "CaptchaDetected should outrank 429 without Retry-After, got {captcha_beats_bare_429:?}"
+        );
     }
 
     #[test]
@@ -559,6 +604,9 @@ mod tests {
             .translate_one("very long text", "auto", "zh-CN", &CancellationToken::new())
             .await
             .expect("POST client=at fallback should succeed on 414");
-        assert_eq!(translated, "超长文本通过 POST 回退成功");
+        assert_eq!(
+            translated, "超长文本通过 POST 回退成功",
+            "expected POST client=at fallback translation"
+        );
     }
 }

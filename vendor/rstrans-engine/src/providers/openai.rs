@@ -1,19 +1,19 @@
 //! OpenAI-compatible chat completions translation adapter.
 
 use std::fmt::{self, Write as _};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use reqwest::Client;
 use rstrans_protocol::config::{BatchConfig, ProviderConfig, ProviderType, RateLimitConfig};
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
-    ProviderFuture, TranslateMode, TranslationProvider, build_http_client_for_url,
-    is_localhost_url, normalize_base_url, resolve_endpoint, resolve_optional_api_key,
-    send_checked_text,
+    ProviderFuture, TranslateMode, TranslationProvider, append_path_segment,
+    build_http_client_for_url, contains_ascii_ci, find_ascii_ci, is_localhost_url,
+    resolve_endpoint, resolve_optional_api_key, send_checked_text,
 };
 
 /// Default base URL for OpenAI-compatible API calls (`DeepSeek`).
@@ -28,6 +28,7 @@ pub struct OpenAiProvider {
     model: String,
     api_key: Option<String>,
     client: Client,
+    force_minimal: AtomicBool,
 }
 
 impl fmt::Debug for OpenAiProvider {
@@ -38,6 +39,7 @@ impl fmt::Debug for OpenAiProvider {
             .field("endpoint", &self.endpoint)
             .field("model", &self.model)
             .field("api_key", &redacted)
+            .field("force_minimal", &self.force_minimal.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
@@ -45,6 +47,28 @@ impl fmt::Debug for OpenAiProvider {
 #[derive(Deserialize)]
 struct TranslationsEnvelope {
     translations: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ChatMessage<'a> {
+    role: &'static str,
+    content: &'a str,
+}
+
+#[derive(Serialize)]
+struct ResponseFormat {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+#[derive(Serialize)]
+struct ChatRequest<'a> {
+    model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<ResponseFormat>,
+    messages: [ChatMessage<'a>; 2],
 }
 
 impl OpenAiProvider {
@@ -75,7 +99,7 @@ impl OpenAiProvider {
             )));
         }
 
-        let endpoint = format!("{}/chat/completions", normalize_base_url(&base_url));
+        let endpoint = append_path_segment(&base_url, "/chat/completions");
         let client = build_http_client_for_url(&endpoint, proxy, timeout_ms)?;
         Ok(Self {
             id: cfg.id.clone(),
@@ -83,12 +107,13 @@ impl OpenAiProvider {
             model,
             api_key,
             client,
+            force_minimal: AtomicBool::new(false),
         })
     }
 
     async fn call_chat(
         &self,
-        items: &[String],
+        items: &[&str],
         source_lang: &str,
         target_lang: &str,
         glossary_prompt: Option<&str>,
@@ -101,25 +126,27 @@ impl OpenAiProvider {
             EngineError::InvalidResponse(format!("failed to serialize prompt items: {err}"))
         })?;
 
-        let mode = if is_reasoning_model(&self.model) {
+        let params = if is_reasoning_model(&self.model) || self.force_minimal.load(Ordering::Relaxed)
+        {
             OpenAiRequestParams::Minimal
         } else {
             OpenAiRequestParams::Standard
         };
 
         let resp_body = match self
-            .send_chat_request(&system_prompt, &user_payload, mode, cancel)
+            .send_chat_request(&system_prompt, &user_payload, params, cancel)
             .await
         {
             Ok(body) => body,
             Err(EngineError::HttpStatus { status: 400, body })
-                if mode == OpenAiRequestParams::Standard && is_unsupported_param_400(&body) =>
+                if params == OpenAiRequestParams::Standard && is_unsupported_param_400(&body) =>
             {
                 tracing::debug!(
                     provider = %self.id,
                     model = %self.model,
-                    "openai-compatible endpoint rejected optional params with HTTP 400; retrying minimal payload"
+                    "openai-compatible endpoint rejected optional params with HTTP 400; switching to minimal payload"
                 );
+                self.force_minimal.store(true, Ordering::Relaxed);
                 self.send_chat_request(
                     &system_prompt,
                     &user_payload,
@@ -140,7 +167,30 @@ impl OpenAiProvider {
         params: OpenAiRequestParams,
         cancel: &CancellationToken,
     ) -> Result<String, EngineError> {
-        let body = build_request_body(&self.model, system_prompt, user_payload, params);
+        let (temperature, response_format) = match params {
+            OpenAiRequestParams::Standard => (
+                Some(0.1_f32),
+                Some(ResponseFormat {
+                    kind: "json_object",
+                }),
+            ),
+            OpenAiRequestParams::Minimal => (None, None),
+        };
+        let body = ChatRequest {
+            model: &self.model,
+            temperature,
+            response_format,
+            messages: [
+                ChatMessage {
+                    role: "system",
+                    content: system_prompt,
+                },
+                ChatMessage {
+                    role: "user",
+                    content: user_payload,
+                },
+            ],
+        };
         let mut req = self.client.post(&self.endpoint).json(&body);
         if let Some(key) = &self.api_key {
             req = req.bearer_auth(key);
@@ -155,30 +205,6 @@ enum OpenAiRequestParams {
     Minimal,
 }
 
-fn build_request_body(
-    model: &str,
-    system_prompt: &str,
-    user_payload: &str,
-    params: OpenAiRequestParams,
-) -> serde_json::Value {
-    let messages = json!([
-        { "role": "system", "content": system_prompt },
-        { "role": "user", "content": user_payload }
-    ]);
-    match params {
-        OpenAiRequestParams::Standard => json!({
-            "model": model,
-            "temperature": 0.1,
-            "response_format": { "type": "json_object" },
-            "messages": messages,
-        }),
-        OpenAiRequestParams::Minimal => json!({
-            "model": model,
-            "messages": messages,
-        }),
-    }
-}
-
 fn is_reasoning_model(model: &str) -> bool {
     const EXACT: [&str; 7] = [
         "o1",
@@ -189,29 +215,24 @@ fn is_reasoning_model(model: &str) -> bool {
         "deepseek-r1",
         "qwq",
     ];
-    const PREFIXES: [&str; 6] = ["o1-", "o3-", "o4-", "gpt-5-", "deepseek-r1-", "qwq-"];
 
     let trimmed = model.trim();
     let bare = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    if EXACT.iter().any(|name| bare.eq_ignore_ascii_case(name)) {
-        return true;
-    }
-    PREFIXES.iter().any(|prefix| {
-        bare.get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    EXACT.iter().any(|name| {
+        bare.len() >= name.len()
+            && bare.as_bytes()[..name.len()].eq_ignore_ascii_case(name.as_bytes())
+            && bare
+                .as_bytes()
+                .get(name.len())
+                .is_none_or(|&b| b == b'-' || b == b':')
     })
 }
 
 fn is_unsupported_param_400(body: &str) -> bool {
-    let lower = body.to_ascii_lowercase();
-    [
-        "temperature",
-        "response_format",
-        "json_object",
-        "unsupported",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+    contains_ascii_ci(body, b"temperature")
+        || contains_ascii_ci(body, b"response_format")
+        || contains_ascii_ci(body, b"json_object")
+        || contains_ascii_ci(body, b"unsupported")
 }
 
 impl TranslationProvider for OpenAiProvider {
@@ -244,7 +265,7 @@ impl TranslationProvider for OpenAiProvider {
 
     fn translate_batch<'a>(
         &'a self,
-        items: &'a [String],
+        items: &'a [&'a str],
         source_lang: &'a str,
         target_lang: &'a str,
         glossary_prompt: Option<&'a str>,
@@ -270,17 +291,21 @@ impl TranslationProvider for OpenAiProvider {
             match parse_translations_json(&content, items.len()) {
                 Ok(parsed) => Ok(parsed),
                 Err(parse_err) if items.len() == 1 => {
-                    let plain = strip_code_fence(&content).trim().to_owned();
+                    let without_think = strip_leading_think_blocks(&content);
+                    let plain = strip_code_fence(without_think).trim();
                     if plain.is_empty() {
                         Err(EngineError::InvalidResponse(
                             "openai returned empty single-item response".to_owned(),
                         ))
-                    } else if plain.starts_with('{') || plain.starts_with('[') {
-                        // Never accept malformed JSON envelopes (e.g. {"error":"..."} or
-                        // wrong-length arrays) as literal translated text.
+                    } else if plain.starts_with('{')
+                        || plain.starts_with('[')
+                        || contains_ascii_ci(plain, b"<think>")
+                    {
+                        // Never accept malformed JSON envelopes or raw/unclosed <think> tags
+                        // as literal translated text.
                         Err(parse_err)
                     } else {
-                        Ok(vec![plain])
+                        Ok(vec![plain.to_owned()])
                     }
                 }
                 Err(parse_err) => Err(parse_err),
@@ -347,45 +372,146 @@ fn extract_assistant_content(body: &str) -> Result<String, EngineError> {
     let mut root: serde_json::Value = serde_json::from_str(body)
         .map_err(|err| EngineError::InvalidResponse(format!("invalid openai JSON: {err}")))?;
 
-    if let Some(serde_json::Value::String(content)) = root
+    let content = root
         .get_mut("choices")
         .and_then(serde_json::Value::as_array_mut)
         .and_then(|choices| choices.first_mut())
         .and_then(|first| first.get_mut("message"))
-        .and_then(|msg| msg.get_mut("content"))
-    {
-        return Ok(std::mem::take(content));
+        .and_then(|msg| msg.get_mut("content"));
+
+    match content {
+        Some(serde_json::Value::String(text)) => Ok(std::mem::take(text)),
+        Some(serde_json::Value::Array(parts)) => {
+            let mut out = String::new();
+            for part in parts {
+                let is_text = part
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|t| t == "text");
+                if is_text
+                    && let Some(text) = part.get("text").and_then(serde_json::Value::as_str)
+                {
+                    out.push_str(text);
+                }
+            }
+            if out.is_empty() {
+                Err(EngineError::InvalidResponse(
+                    "openai multimodal content contained no text parts".to_owned(),
+                ))
+            } else {
+                Ok(out)
+            }
+        }
+        _ => Err(EngineError::InvalidResponse(
+            "openai response missing choices[0].message.content".to_owned(),
+        )),
     }
-    Err(EngineError::InvalidResponse(
-        "openai response missing choices[0].message.content".to_owned(),
-    ))
+}
+
+/// Strip one or more leading `<think>...</think>` reasoning blocks (ASCII case-insensitive).
+fn strip_leading_think_blocks(raw: &str) -> &str {
+    let mut rest = raw.trim_start();
+    loop {
+        if rest.len() < 7 || !rest.as_bytes()[..7].eq_ignore_ascii_case(b"<think>") {
+            break;
+        }
+        let after_open = &rest[7..];
+        let Some(close_pos) = find_ascii_ci(after_open, b"</think>") else {
+            break;
+        };
+        rest = after_open[close_pos + 8..].trim_start();
+    }
+    rest
 }
 
 fn parse_translations_json(content: &str, expected_len: usize) -> Result<Vec<String>, EngineError> {
-    let cleaned = strip_code_fence(content).trim();
-    let envelope: TranslationsEnvelope = serde_json::from_str(cleaned).map_err(|err| {
-        EngineError::InvalidResponse(format!("invalid translations JSON envelope: {err}"))
-    })?;
+    let without_think = strip_leading_think_blocks(content);
+    let cleaned = strip_code_fence(without_think).trim();
 
-    if envelope.translations.len() != expected_len {
-        return Err(EngineError::InvalidResponse(format!(
-            "translations array length mismatch (expected {expected_len}, got {})",
-            envelope.translations.len()
-        )));
+    if let Ok(items) = try_parse_json_items(cleaned, expected_len) {
+        return Ok(items);
     }
-    Ok(envelope.translations)
+
+    // Try extracting a fenced code block embedded after prose preamble.
+    if let Some(fenced) = extract_embedded_fenced_block(without_think)
+        && let Ok(items) = try_parse_json_items(fenced, expected_len)
+    {
+        return Ok(items);
+    }
+
+    // Try extracting an embedded JSON object `{...}` (e.g. prose before/after envelope).
+    if let (Some(start), Some(end)) = (without_think.find('{'), without_think.rfind('}'))
+        && end > start
+        && let Ok(items) = try_parse_json_items(&without_think[start..=end], expected_len)
+    {
+        return Ok(items);
+    }
+
+    // Return the direct parse error for clear diagnostics.
+    try_parse_json_items(cleaned, expected_len)
 }
 
+fn try_parse_json_items(raw: &str, expected_len: usize) -> Result<Vec<String>, EngineError> {
+    let items = match serde_json::from_str::<TranslationsEnvelope>(raw) {
+        Ok(envelope) => envelope.translations,
+        Err(env_err) => match serde_json::from_str::<Vec<String>>(raw) {
+            Ok(bare) => bare,
+            Err(_) => {
+                return Err(EngineError::InvalidResponse(format!(
+                    "invalid translations JSON envelope: {env_err}"
+                )));
+            }
+        },
+    };
+
+    if items.len() != expected_len {
+        return Err(EngineError::InvalidResponse(format!(
+            "translations array length mismatch (expected {expected_len}, got {})",
+            items.len()
+        )));
+    }
+    Ok(items)
+}
+
+fn extract_embedded_fenced_block(raw: &str) -> Option<&str> {
+    let open = raw.find("```")?;
+    let after_open = &raw[open + 3..];
+    let close = after_open.find("```")?;
+    let inside = &after_open[..close];
+    Some(strip_fence_lang_header(inside))
+}
+
+fn strip_fence_lang_header(inside: &str) -> &str {
+    if let Some(nl) = inside.find('\n') {
+        let lang = inside[..nl].trim();
+        if lang
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return inside[nl + 1..].trim();
+        }
+        return inside.trim();
+    }
+    let trimmed = inside.trim();
+    if let Some(rest) = trimmed.get(4..)
+        && trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"json")
+        && rest.starts_with(|c: char| c.is_whitespace() || c == '{' || c == '[')
+    {
+        return rest.trim();
+    }
+    trimmed
+}
+
+/// Strip outer Markdown code fences ONLY when both opening and closing ```` ``` ```` exist.
+/// Supports both multi-line fences and single-line ```` ```json {...}``` ````.
 fn strip_code_fence(raw: &str) -> &str {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("```") {
-        let after_lang = rest
-            .find('\n')
-            .map_or(rest, |idx| rest.get(idx + 1..).unwrap_or_default());
-        after_lang.strip_suffix("```").map_or(after_lang, str::trim)
-    } else {
-        trimmed
+    if let Some(after_open) = trimmed.strip_prefix("```")
+        && let Some(inside) = after_open.strip_suffix("```")
+    {
+        return strip_fence_lang_header(inside);
     }
+    trimmed
 }
 
 #[cfg(test)]
@@ -393,23 +519,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn is_reasoning_model_matches_case_insensitively_including_deepseek_r1() {
+    fn is_reasoning_model_matches_case_insensitively_including_ollama_tags() {
         for model in [
             "o1",
             "O3-mini",
             "openai/o4-mini",
             "GPT-5-turbo",
+            "gpt-5:latest",
             "deepseek-reasoner",
             "deepseek/deepseek-r1",
+            "deepseek-r1:14b",
             "DeepSeek-R1-Distill-Qwen-32B",
             "QwQ-32B",
+            "qwq:32b",
         ] {
             assert!(
                 is_reasoning_model(model),
                 "expected reasoning model match for {model:?}"
             );
         }
-        for model in ["deepseek-chat", "gpt-4o-mini", "claude-3-7-sonnet", ""] {
+        for model in ["deepseek-chat", "gpt-4o-mini", "gpt-50", "claude-3-7-sonnet", ""] {
             assert!(
                 !is_reasoning_model(model),
                 "expected non-reasoning model for {model:?}"
@@ -440,6 +569,16 @@ mod tests {
             strip_code_fence("plain text"),
             "plain text",
             "unfenced text should pass through unchanged"
+        );
+        assert_eq!(
+            strip_code_fence("```json\n{\"translations\":[\"a\"]}"),
+            "```json\n{\"translations\":[\"a\"]}",
+            "unclosed code fence must not be stripped"
+        );
+        assert_eq!(
+            strip_code_fence("```json {\"translations\":[\"a\"]}```"),
+            "{\"translations\":[\"a\"]}",
+            "single-line closed json fence should be stripped"
         );
     }
 

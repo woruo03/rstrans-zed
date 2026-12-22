@@ -36,14 +36,8 @@ impl StoreKey {
         let mut hasher = blake3::Hasher::new();
         update_len_prefixed(&mut hasher, self.provider_id.as_bytes());
         update_len_prefixed(&mut hasher, self.provider_fingerprint.as_bytes());
-        update_len_prefixed(
-            &mut hasher,
-            normalize_lang_tag(&self.source_lang).as_bytes(),
-        );
-        update_len_prefixed(
-            &mut hasher,
-            normalize_lang_tag(&self.target_lang).as_bytes(),
-        );
+        update_len_prefixed_lang(&mut hasher, &self.source_lang);
+        update_len_prefixed_lang(&mut hasher, &self.target_lang);
         update_len_prefixed(&mut hasher, self.glossary_hash.as_bytes());
         update_len_prefixed(&mut hasher, self.mode.as_str().as_bytes());
         update_len_prefixed(&mut hasher, self.text.as_bytes());
@@ -58,9 +52,23 @@ pub(crate) fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-/// Normalize a BCP-47 language tag for cache/dedup key equivalence (`zh_CN` == `zh-cn`).
-pub(crate) fn normalize_lang_tag(lang: &str) -> String {
-    lang.trim().replace('_', "-").to_ascii_lowercase()
+/// Feed a length-prefixed normalized BCP-47 language tag (`zh_CN` == `zh-cn`) into a BLAKE3
+/// hasher without allocating.
+pub(crate) fn update_len_prefixed_lang(hasher: &mut blake3::Hasher, lang: &str) {
+    let trimmed = lang.trim();
+    let len = u64::try_from(trimmed.len()).unwrap_or(u64::MAX);
+    hasher.update(&len.to_le_bytes());
+    let mut buf = [0u8; 64];
+    for chunk in trimmed.as_bytes().chunks(buf.len()) {
+        for (dst, &src) in buf.iter_mut().zip(chunk) {
+            *dst = if src == b'_' {
+                b'-'
+            } else {
+                src.to_ascii_lowercase()
+            };
+        }
+        hasher.update(&buf[..chunk.len()]);
+    }
 }
 
 /// Entry persisted into a [`TranslationStore`].
@@ -70,8 +78,6 @@ pub struct StoreEntry {
     pub key: StoreKey,
     /// Translated output text (with placeholders restored).
     pub translation: String,
-    /// Provider instance ID that produced this translation.
-    pub provider_id: String,
 }
 
 /// Dyn-safe async persistence interface for caching translations.
@@ -84,9 +90,8 @@ pub trait TranslationStore: Send + Sync + fmt::Debug {
         keys: &'a [StoreKey],
     ) -> BoxFuture<'a, Result<Vec<Option<String>>, EngineError>>;
 
-    /// Persist a batch of translated entries.
-    fn put_batch<'a>(&'a self, entries: &'a [StoreEntry])
-    -> BoxFuture<'a, Result<(), EngineError>>;
+    /// Persist a batch of owned translated entries.
+    fn put_batch(&self, entries: Vec<StoreEntry>) -> BoxFuture<'_, Result<(), EngineError>>;
 }
 
 /// No-op [`TranslationStore`] implementation that always misses and discards writes.
@@ -102,10 +107,7 @@ impl TranslationStore for NoopStore {
         Box::pin(async move { Ok(vec![None; len]) })
     }
 
-    fn put_batch<'a>(
-        &'a self,
-        _entries: &'a [StoreEntry],
-    ) -> BoxFuture<'a, Result<(), EngineError>> {
+    fn put_batch(&self, _entries: Vec<StoreEntry>) -> BoxFuture<'_, Result<(), EngineError>> {
         Box::pin(async { Ok(()) })
     }
 }

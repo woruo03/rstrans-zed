@@ -21,13 +21,23 @@ pub fn reflow_translation(
     translated: &str,
     max_line_width: usize,
 ) -> Vec<RenderedCommentLine> {
+    if block.original_lines.is_empty() {
+        return Vec::new();
+    }
+    let width = max_line_width.max(1);
+    let wrapped = wrap_translated_lines(translated, width);
+    align_wrapped_lines(block, wrapped, width)
+}
+
+fn align_wrapped_lines(
+    block: &CommentBlock,
+    wrapped: Vec<String>,
+    width: usize,
+) -> Vec<RenderedCommentLine> {
     let target_count = block.original_lines.len();
     if target_count == 0 {
         return Vec::new();
     }
-    let width = max_line_width.max(1);
-
-    let wrapped = wrap_translated_lines(translated, width);
 
     let content_indices: Vec<usize> = block
         .original_lines
@@ -111,13 +121,10 @@ pub fn reflow_translation_for_viewport(
         if orig_max_content >= MIN_ORIGINAL_LINE_CAP && orig_max_content < available_width {
             let candidate = wrap_translated_lines(translated, orig_max_content);
             if candidate.len() <= content_count {
-                orig_max_content
-            } else {
-                available_width
+                return align_wrapped_lines(block, candidate, orig_max_content);
             }
-        } else {
-            available_width
         }
+        available_width
     } else {
         let orig_content = content_metas
             .first()
@@ -281,16 +288,13 @@ fn wrap_paragraph(paragraph: &str, max_width: usize) -> Vec<String> {
             TokenKind::WideChar => {
                 let tok_w = token.width();
                 let space_w = usize::from(pending_space && !current.is_empty());
+                pending_space = false;
                 if !current.is_empty() && current_width + space_w + tok_w > max_width {
                     lines.push(std::mem::take(&mut current));
                     current_width = 0;
-                    pending_space = false;
                 } else if space_w == 1 {
                     current.push(' ');
                     current_width += 1;
-                    pending_space = false;
-                } else {
-                    pending_space = false;
                 }
                 current.push_str(token);
                 current_width += tok_w;
@@ -298,6 +302,7 @@ fn wrap_paragraph(paragraph: &str, max_width: usize) -> Vec<String> {
             TokenKind::Word => {
                 let tok_w = token.width();
                 let space_w = usize::from(pending_space && !current.is_empty());
+                pending_space = false;
                 if !current.is_empty() && current_width + space_w + tok_w <= max_width {
                     if space_w == 1 {
                         current.push(' ');
@@ -305,21 +310,18 @@ fn wrap_paragraph(paragraph: &str, max_width: usize) -> Vec<String> {
                     }
                     current.push_str(token);
                     current_width += tok_w;
-                    pending_space = false;
                 } else if tok_w <= max_width {
                     if !current.is_empty() {
                         lines.push(std::mem::take(&mut current));
                     }
                     current.push_str(token);
                     current_width = tok_w;
-                    pending_space = false;
                 } else {
                     // Single word exceeds max_width: split by grapheme cluster so combining marks stay attached.
                     if !current.is_empty() {
                         lines.push(std::mem::take(&mut current));
                         current_width = 0;
                     }
-                    pending_space = false;
                     let mut pos = 0_usize;
                     while let Some(ch) = token[pos..].chars().next() {
                         let end = next_cluster_end(token, pos, ch);
@@ -398,10 +400,10 @@ fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
         used += cw;
         pos = end;
     }
-    let trimmed = out.trim_end();
-    let mut final_str = trimmed.to_owned();
-    final_str.push(ELLIPSIS);
-    final_str
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    out.push(ELLIPSIS);
+    out
 }
 
 fn needs_space_between(left: &str, right: &str) -> bool {
@@ -672,7 +674,7 @@ mod tests {
         let blocks = crate::merge::merge_comments(raw, &src, &idx);
         let translated = "永远不要将格式错误的JSON信封（例如 {\"error\":\"...\"} 或长度错误的数组）作为字面翻译文本。";
         let rendered = reflow_translation_for_viewport(&blocks[0], translated, 80);
-        assert_eq!(rendered.len(), 2);
+        assert_eq!(rendered.len(), 2, "preserves 2 lines");
         assert!(
             12 + 3 + rendered[0].text.width() <= line1.len(),
             "first translated line must not exceed original comment column: {:?}",
@@ -705,8 +707,11 @@ mod tests {
         let translated =
             "触发`reextract_all`，该序列化操作位于待处理的`doc/sync` / `doc/close`操作之后。";
         let rendered = reflow_translation_for_viewport(&blocks[0], translated, 80);
-        assert_eq!(rendered.len(), 1);
-        assert_eq!(rendered[0].text, translated);
+        assert_eq!(rendered.len(), 1, "preserves 1 line");
+        assert_eq!(
+            rendered[0].text, translated,
+            "single line shorter than original stays untruncated"
+        );
     }
 
     #[test]
@@ -739,7 +744,7 @@ mod tests {
         let translated =
             "这是一段比原来两行注释加起来更长的译文内容，应当回退到可用宽度以避免被提前截断。";
         let rendered = reflow_translation_for_viewport(&blocks[0], translated, 80);
-        assert_eq!(rendered.len(), 2);
+        assert_eq!(rendered.len(), 2, "preserves 2 lines on fallback width");
         assert!(
             !rendered[1].text.ends_with('…'),
             "fallback to available_width must avoid truncation: {rendered:?}"
@@ -779,7 +784,8 @@ mod tests {
         assert!(
             reflow_translation_for_viewport(&blocks[0], "   ", 80)
                 .iter()
-                .all(|l| l.text.is_empty())
+                .all(|l| l.text.is_empty()),
+            "whitespace-only translation renders empty lines"
         );
         let rendered = reflow_translation_for_viewport(&blocks[0], "第一行内容和第二行内容", 40);
         assert!(

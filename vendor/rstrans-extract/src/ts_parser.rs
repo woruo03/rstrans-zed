@@ -36,10 +36,22 @@ pub enum TsLanguage {
     Bash,
 }
 
+pub(crate) fn ascii_lower_stack<'a>(input: &str, buf: &'a mut [u8; 32]) -> Option<&'a str> {
+    let trimmed = input.trim();
+    if trimmed.len() > buf.len() {
+        return None;
+    }
+    for (dst, src) in buf.iter_mut().zip(trimmed.bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..trimmed.len()]).ok()
+}
+
 impl TsLanguage {
     /// Map a VS Code or common editor `language_id` to a bundled grammar.
     pub fn from_language_id(language_id: &str) -> Option<Self> {
-        match language_id.trim().to_ascii_lowercase().as_str() {
+        let mut buf = [0_u8; 32];
+        match ascii_lower_stack(language_id, &mut buf)? {
             "rust" | "rs" => Some(Self::Rust),
             "typescript" | "ts" => Some(Self::TypeScript),
             "typescriptreact" | "tsx" => Some(Self::Tsx),
@@ -159,27 +171,44 @@ pub fn extract_with_tree_sitter(
 
     let mut cursor = tree.walk();
     let mut reached_root = false;
+    let mut depth = 0_usize;
+    let mut comment_only_since: Option<usize> = None;
 
     while !reached_root {
         let node = cursor.node();
         let kind = node.kind();
         let mut descend = true;
+        let mut enter_comment_only = false;
 
-        if is_comment_node(language, kind) {
-            if let Some(raw) = build_raw_comment(kind, node.byte_range(), text, line_index) {
-                comments.push(raw);
+        if node.is_named() {
+            if is_comment_node(language, kind) {
+                if let Some(raw) = build_raw_comment(kind, node.byte_range(), text, line_index) {
+                    comments.push(raw);
+                }
+                descend = false;
+            } else if is_string_node(language, kind) {
+                if comment_only_since.is_none() {
+                    if !node.is_missing()
+                        && let Some(span) = build_string_span(node.byte_range(), text, line_index)
+                    {
+                        strings.push(span);
+                    }
+                    if string_may_have_interpolated_comments(language, kind) {
+                        enter_comment_only = true;
+                    } else {
+                        descend = false;
+                    }
+                } else {
+                    descend = string_may_have_interpolated_comments(language, kind);
+                }
             }
-            descend = false;
-        } else if is_string_node(language, kind) {
-            if !node.is_missing()
-                && let Some(span) = build_string_span(node.byte_range(), text, line_index)
-            {
-                strings.push(span);
-            }
-            descend = false;
         }
 
         if descend && cursor.goto_first_child() {
+            if enter_comment_only {
+                comment_only_since = Some(depth);
+            }
+            depth += 1;
             continue;
         }
         if cursor.goto_next_sibling() {
@@ -190,6 +219,10 @@ pub fn extract_with_tree_sitter(
                 reached_root = true;
                 break;
             }
+            depth = depth.saturating_sub(1);
+            if comment_only_since == Some(depth) {
+                comment_only_since = None;
+            }
             if cursor.goto_next_sibling() {
                 break;
             }
@@ -197,6 +230,16 @@ pub fn extract_with_tree_sitter(
     }
 
     Ok(ExtractedSpans { comments, strings })
+}
+
+fn string_may_have_interpolated_comments(language: TsLanguage, kind: &str) -> bool {
+    match language {
+        TsLanguage::TypeScript | TsLanguage::Tsx | TsLanguage::JavaScript => {
+            kind == "template_string"
+        }
+        TsLanguage::Python | TsLanguage::Bash => kind == "string",
+        _ => false,
+    }
 }
 
 fn is_comment_node(language: TsLanguage, kind: &str) -> bool {
@@ -452,6 +495,89 @@ mod tests {
             2,
             "bash ansi_c_string and translated_string extracted: {:?}",
             b_ext.strings
+        );
+    }
+
+    #[test]
+    fn skips_typescript_and_tsx_predefined_string_type_keyword() {
+        for (lang, src) in [
+            (
+                TsLanguage::TypeScript,
+                "function greet(x: string): Array<string> { return [x]; }\n",
+            ),
+            (
+                TsLanguage::Tsx,
+                "type Props = { label: string; items: Array<string> };\nconst el = <div />;\n",
+            ),
+        ] {
+            let idx = LineIndex::new(src);
+            let extracted = extract_with_tree_sitter(lang, src, &idx).expect("parse TS/TSX");
+            assert!(
+                extracted.strings.is_empty(),
+                "{lang:?}: predefined `string` keyword must not be extracted: {:?}",
+                extracted.strings
+            );
+        }
+    }
+
+    #[test]
+    fn collects_comments_inside_interpolated_strings_without_nested_strings() {
+        // JS/TS template string with comment and nested string inside interpolation.
+        let ts = "const s = `hello ${/* inner ts comment */ \"nested\"} world`;\n";
+        let ts_idx = LineIndex::new(ts);
+        let ts_ext =
+            extract_with_tree_sitter(TsLanguage::TypeScript, ts, &ts_idx).expect("parse ts");
+        assert_eq!(
+            ts_ext.strings.len(),
+            1,
+            "only outer template_string extracted: {:?}",
+            ts_ext.strings
+        );
+        assert!(
+            ts_ext
+                .comments
+                .iter()
+                .any(|c| c.text.contains("inner ts comment")),
+            "comment inside TS template_string collected: {:?}",
+            ts_ext.comments
+        );
+
+        // Python f-string with comment and nested string inside interpolation.
+        let py = "s = f\"hello {(\n    # inner py comment\n    'nested'\n)} world\"\n";
+        let py_idx = LineIndex::new(py);
+        let py_ext = extract_with_tree_sitter(TsLanguage::Python, py, &py_idx).expect("parse py");
+        assert_eq!(
+            py_ext.strings.len(),
+            1,
+            "only outer Python f-string extracted: {:?}",
+            py_ext.strings
+        );
+        assert!(
+            py_ext
+                .comments
+                .iter()
+                .any(|c| c.text.contains("inner py comment")),
+            "comment inside Python f-string interpolation collected: {:?}",
+            py_ext.comments
+        );
+
+        // Bash double-quoted string with command substitution containing comment and nested string.
+        let sh = "s=\"hello $(\n  # inner bash comment\n  echo \"nested\"\n) world\"\n";
+        let sh_idx = LineIndex::new(sh);
+        let sh_ext = extract_with_tree_sitter(TsLanguage::Bash, sh, &sh_idx).expect("parse bash");
+        assert_eq!(
+            sh_ext.strings.len(),
+            1,
+            "only outer Bash string extracted: {:?}",
+            sh_ext.strings
+        );
+        assert!(
+            sh_ext
+                .comments
+                .iter()
+                .any(|c| c.text.contains("inner bash comment")),
+            "comment inside Bash command substitution collected: {:?}",
+            sh_ext.comments
         );
     }
 }

@@ -1,5 +1,6 @@
 //! Trivial string literal filtering and quote stripping.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -75,7 +76,9 @@ pub fn format_string_replacement_for_language(
     let trailing = &raw_text[raw_text.len().saturating_sub(trail_len)..];
     let trimmed = raw_text.trim();
 
-    let formatted = if let Some(cpp_raw) = format_cpp_raw_string(trimmed, translated) {
+    let formatted = if !is_python_language(language_id)
+        && let Some(cpp_raw) = format_cpp_raw_string(trimmed, translated)
+    {
         cpp_raw
     } else if !is_python_language(language_id)
         && let Some(raw_replaced) = format_rust_raw_string(trimmed, translated)
@@ -119,20 +122,38 @@ fn parse_cpp_raw_string(trimmed: &str) -> Option<(&str, &str, &str)> {
         return None;
     }
     let body_and_close = &after_open[paren_idx + 1..];
-    let suffix = format!("){delim}\"");
-    let content = body_and_close.strip_suffix(&suffix)?;
+    let content = body_and_close
+        .strip_suffix('"')?
+        .strip_suffix(delim)?
+        .strip_suffix(')')?;
     Some((prefix_tag, delim, content))
+}
+
+fn contains_cpp_close_delim(text: &str, delim: &str) -> bool {
+    let bytes = text.as_bytes();
+    let delim_bytes = delim.as_bytes();
+    let mut start = 0_usize;
+    while let Some(rel) = text[start..].find(')') {
+        let after = start + rel + 1;
+        if bytes.get(after..after + delim_bytes.len()) == Some(delim_bytes)
+            && bytes.get(after + delim_bytes.len()) == Some(&b'"')
+        {
+            return true;
+        }
+        start = after;
+    }
+    false
 }
 
 fn format_cpp_raw_string(trimmed: &str, translated: &str) -> Option<String> {
     let (prefix_tag, orig_delim, _) = parse_cpp_raw_string(trimmed)?;
-    let mut delim = orig_delim.to_owned();
-    if translated.contains(&format!("){delim}\"")) {
+    let mut delim = Cow::Borrowed(orig_delim);
+    if contains_cpp_close_delim(translated, &delim) {
         let mut idx = 0_u32;
         loop {
             let candidate = format!("rs{idx}");
-            if !translated.contains(&format!("){candidate}\"")) {
-                delim = candidate;
+            if !contains_cpp_close_delim(translated, &candidate) {
+                delim = Cow::Owned(candidate);
                 break;
             }
             idx = idx.saturating_add(1);
@@ -158,8 +179,8 @@ fn parse_rust_raw_string(trimmed: &str) -> Option<(&str, usize, &str)> {
     };
     let hashes = rest.bytes().take_while(|&b| b == b'#').count();
     let after_hashes = &rest[hashes..];
-    // Leave Python raw triple-quoted strings (r"""...""" / r'''...''') to triple-quote handling.
-    if hashes == 0 && prefix_tag == "r" && is_python_raw_triple_quote(after_hashes) {
+    // Leave Python raw triple-quoted strings (r"""...""" / br"""...""" / r'''...''') to triple-quote handling.
+    if hashes == 0 && is_python_raw_triple_quote(after_hashes) {
         return None;
     }
     let inner = after_hashes.strip_prefix('"')?;
@@ -353,6 +374,7 @@ fn literal_prefix_len(s: &str) -> usize {
     let bytes = s.as_bytes();
     let candidate_len = if bytes.len() >= 2
         && ((bytes[0] == b'u' || bytes[0] == b'U') && bytes[1] == b'8'
+            || matches!(bytes[..2], [b'$', b'@'] | [b'@', b'$'])
             || matches!(
                 bytes[..2],
                 [
@@ -377,6 +399,7 @@ fn literal_prefix_len(s: &str) -> usize {
                     | b'u'
                     | b'U'
                     | b'$'
+                    | b'@'
             )
         }))
     };
@@ -392,13 +415,23 @@ fn strip_literal_prefix(s: &str) -> &str {
     &s[literal_prefix_len(s)..]
 }
 
-/// Return `true` if a string literal contains natural-language text worth translating.
+/// Return `true` if a string literal (raw with outer quotes/prefixes) contains
+/// natural-language text worth translating.
 ///
 /// Rejects empty strings, ASCII strings with fewer than two alphabetic characters,
 /// URLs, file paths, hex literals, UUIDs, pure numbers/symbols, and single
 /// identifiers without spaces or CJK prose.
 pub fn is_meaningful_string(text: &str) -> bool {
-    let content = strip_string_quotes(text).trim();
+    is_meaningful_content(strip_string_quotes(text))
+}
+
+/// Return `true` if already-unquoted string literal content contains
+/// natural-language text worth translating.
+///
+/// Unlike [`is_meaningful_string`], this does not strip outer quotes, avoiding
+/// double-stripping when callers already hold `StringSpan::content`.
+pub fn is_meaningful_content(content: &str) -> bool {
+    let content = content.trim();
     if content.is_empty() {
         return false;
     }
@@ -423,6 +456,12 @@ pub fn is_meaningful_string(text: &str) -> bool {
         return false;
     }
 
+    let script = if has_cjk {
+        ScriptKind::Cjk
+    } else {
+        ScriptKind::NonCjk
+    };
+
     if !has_whitespace {
         if URL_RE.is_match(content)
             || UUID_RE.is_match(content)
@@ -434,7 +473,7 @@ pub fn is_meaningful_string(text: &str) -> bool {
         }
         // Single tokens containing multiple path separators are treated as paths,
         // while preserving CJK enum labels like "成功/失败/未知".
-        if looks_like_multi_slash_path(content) {
+        if looks_like_multi_slash_path(content, script) {
             return false;
         }
     }
@@ -450,12 +489,18 @@ pub fn is_meaningful_string(text: &str) -> bool {
     true
 }
 
-fn looks_like_multi_slash_path(content: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptKind {
+    Cjk,
+    NonCjk,
+}
+
+fn looks_like_multi_slash_path(content: &str, script: ScriptKind) -> bool {
     let slashes = content.chars().filter(|&c| c == '/' || c == '\\').count();
     if slashes < 2 {
         return false;
     }
-    if !content.chars().any(is_cjk) || content.contains('\\') {
+    if script == ScriptKind::NonCjk || content.contains('\\') {
         return true;
     }
     if content.starts_with('/')
@@ -774,6 +819,50 @@ mod tests {
             format_string_replacement_for_language("'''hello'''", "包含 ''' 三引号", "python"),
             "'''包含 \\'\\'\\' 三引号'''",
             "Python triple single-quoted string escapes embedded delimiter"
+        );
+    }
+
+    #[test]
+    fn handles_python_br_triple_python_r_paren_csharp_prefixes_and_meaningful_content() {
+        assert_eq!(
+            strip_string_quotes("br\"\"\"hello\"\"\""),
+            "hello",
+            "Python br triple-quoted string stripped cleanly"
+        );
+        assert_eq!(
+            format_string_replacement_for_language("br\"\"\"hello\"\"\"", "world", "python"),
+            "br\"\"\"world\"\"\"",
+            "Python br triple-quoted string preserves delimiters"
+        );
+        assert_eq!(
+            format_string_replacement_for_language("R\"(hello)\"", "a)\"b", "python"),
+            "\"a)\\\"b\"",
+            "Python R\"(...)\" with )\" in translation escapes quote instead of C++ raw syntax"
+        );
+        assert_eq!(
+            strip_string_quotes(r#"@"C:\dir\""#),
+            r"C:\dir\",
+            "C# verbatim prefix stripped"
+        );
+        assert_eq!(
+            strip_string_quotes(r#"$@"hello {name}""#),
+            "hello {name}",
+            "C# $@ interpolated verbatim prefix stripped"
+        );
+        assert_eq!(
+            strip_string_quotes(r#"@$"hello {name}""#),
+            "hello {name}",
+            "C# @$ interpolated verbatim prefix stripped"
+        );
+        let stripped = strip_string_quotes("r#\"\"hello world\"\"#");
+        assert_eq!(stripped, "\"hello world\"", "inner quotes preserved once");
+        assert!(
+            is_meaningful_content(stripped),
+            "is_meaningful_content accepts already-unquoted content with inner quotes"
+        );
+        assert!(
+            !is_meaningful_content("plain_ident"),
+            "is_meaningful_content still filters identifiers"
         );
     }
 }

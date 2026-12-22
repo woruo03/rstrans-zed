@@ -174,58 +174,86 @@ mod tests {
 
     #[test]
     fn trip_reason_immediate_classification() {
-        assert!(TripReason::RateLimited429.trips_immediately());
-        assert!(TripReason::CaptchaDetected.trips_immediately());
-        assert!(TripReason::QuotaForbidden403.trips_immediately());
-        assert!(!TripReason::ConsecutiveFailures.trips_immediately());
+        assert!(
+            TripReason::RateLimited429.trips_immediately(),
+            "429 must trip immediately"
+        );
+        assert!(
+            TripReason::CaptchaDetected.trips_immediately(),
+            "CAPTCHA must trip immediately"
+        );
+        assert!(
+            TripReason::QuotaForbidden403.trips_immediately(),
+            "403 must trip immediately"
+        );
+        assert!(
+            !TripReason::ConsecutiveFailures.trips_immediately(),
+            "consecutive failures must respect threshold"
+        );
     }
 
     #[test]
     fn engine_error_retryable_and_circuit_classification() {
-        assert!(EngineError::Timeout.is_retryable());
-        assert!(EngineError::Network("reset".to_owned()).is_retryable());
+        assert!(EngineError::Timeout.is_retryable(), "timeout is retryable");
+        assert!(
+            EngineError::Network("reset".to_owned()).is_retryable(),
+            "network error is retryable"
+        );
         assert!(
             EngineError::HttpStatus {
                 status: 503,
                 body: String::new()
             }
-            .is_retryable()
+            .is_retryable(),
+            "503 is retryable"
         );
         assert!(
             !EngineError::HttpStatus {
                 status: 501,
                 body: String::new()
             }
-            .is_retryable()
+            .is_retryable(),
+            "501 is not retryable"
         );
         assert!(
             !EngineError::HttpStatus {
                 status: 505,
                 body: String::new()
             }
-            .is_retryable()
+            .is_retryable(),
+            "505 is not retryable"
         );
         assert!(
             !EngineError::HttpStatus {
                 status: 400,
                 body: String::new()
             }
-            .is_retryable()
+            .is_retryable(),
+            "400 is not retryable"
         );
-        assert!(!EngineError::RateLimited429 { retry_after: None }.is_retryable());
-        assert!(!EngineError::Cancelled.is_retryable());
+        assert!(
+            !EngineError::RateLimited429 { retry_after: None }.is_retryable(),
+            "429 is not retryable locally"
+        );
+        assert!(
+            !EngineError::Cancelled.is_retryable(),
+            "cancelled is not retryable"
+        );
 
         assert_eq!(
             EngineError::RateLimited429 { retry_after: None }.trips_circuit(),
-            Some(TripReason::RateLimited429)
+            Some(TripReason::RateLimited429),
+            "429 trips circuit as RateLimited429"
         );
         assert_eq!(
             EngineError::CaptchaDetected.trips_circuit(),
-            Some(TripReason::CaptchaDetected)
+            Some(TripReason::CaptchaDetected),
+            "CAPTCHA trips circuit as CaptchaDetected"
         );
         assert_eq!(
             EngineError::Unauthorized401.trips_circuit(),
-            Some(TripReason::QuotaForbidden403)
+            Some(TripReason::QuotaForbidden403),
+            "401 trips circuit as QuotaForbidden403"
         );
         assert_eq!(
             EngineError::HttpStatus {
@@ -233,7 +261,8 @@ mod tests {
                 body: String::new()
             }
             .trips_circuit(),
-            Some(TripReason::ConsecutiveFailures)
+            Some(TripReason::ConsecutiveFailures),
+            "408 counts toward consecutive failures"
         );
         assert_eq!(
             EngineError::HttpStatus {
@@ -241,31 +270,59 @@ mod tests {
                 body: String::new()
             }
             .trips_circuit(),
-            None
+            None,
+            "404 must not trip circuit"
         );
-        assert_eq!(EngineError::Cancelled.trips_circuit(), None);
-        assert_eq!(EngineError::Config("bad".to_owned()).trips_circuit(), None);
-        assert_eq!(EngineError::Store("io".to_owned()).trips_circuit(), None);
+        assert_eq!(
+            EngineError::Cancelled.trips_circuit(),
+            None,
+            "cancelled must not trip circuit"
+        );
+        assert_eq!(
+            EngineError::Config("bad".to_owned()).trips_circuit(),
+            None,
+            "config error must not trip circuit"
+        );
+        assert_eq!(
+            EngineError::Store("io".to_owned()).trips_circuit(),
+            None,
+            "store error must not trip circuit"
+        );
     }
 
     #[test]
     fn retry_after_and_ceil_secs_edge_cases() {
-        assert_eq!(ceil_secs(Duration::ZERO), 0);
-        assert_eq!(ceil_secs(Duration::from_millis(1)), 1);
-        assert_eq!(ceil_secs(Duration::from_secs(3)), 3);
-        assert_eq!(ceil_secs(Duration::from_millis(3001)), 4);
+        assert_eq!(ceil_secs(Duration::ZERO), 0, "zero duration -> 0s");
+        assert_eq!(ceil_secs(Duration::from_millis(1)), 1, "1ms -> 1s");
+        assert_eq!(ceil_secs(Duration::from_secs(3)), 3, "exact 3s -> 3s");
+        assert_eq!(ceil_secs(Duration::from_millis(3001)), 4, "3001ms -> 4s");
 
         let err_429 = EngineError::RateLimited429 {
             retry_after: Some(Duration::from_millis(1500)),
         };
-        assert_eq!(err_429.retry_after(), Some(Duration::from_millis(1500)));
-        assert!(err_429.to_string().contains("retry after 2s"));
+        assert_eq!(
+            err_429.retry_after(),
+            Some(Duration::from_millis(1500)),
+            "retry_after preserves exact duration"
+        );
+        assert!(
+            err_429.to_string().contains("retry after 2s"),
+            "display message should round up retry_after"
+        );
 
         let err_open = EngineError::CircuitOpen {
             provider_id: "google".to_owned(),
             retry_after_secs: 30,
         };
-        assert_eq!(err_open.retry_after(), Some(Duration::from_secs(30)));
-        assert_eq!(EngineError::Timeout.retry_after(), None);
+        assert_eq!(
+            err_open.retry_after(),
+            Some(Duration::from_secs(30)),
+            "CircuitOpen retry_after returns retry_after_secs"
+        );
+        assert_eq!(
+            EngineError::Timeout.retry_after(),
+            None,
+            "Timeout has no retry_after"
+        );
     }
 }
