@@ -1,0 +1,31 @@
+# Rust / Cargo build artifacts
+target/
+**/*.rs.bk
+*.pdb
+*.wasm
+
+# Local SQLite translation cache
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Local secrets & workspace-specific Zed overrides (may contain API keys)
+.env
+.env.*
+.zed/rstrans.json
+.zed/settings.json
+
+# Logs, archives & temporary files
+*.log
+*.tmp
+*.tar.gz
+*.zip
+*.swp
+*.swo
+*~
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

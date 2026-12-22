@@ -1,0 +1,295 @@
+//! Google Translate v2 (`translateHtml`) provider adapter.
+
+use std::fmt;
+
+use reqwest::Client;
+use rstrans_protocol::config::{BatchConfig, ProviderType, RateLimitConfig};
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::EngineError;
+use crate::protect::ProtectionStyle;
+use crate::providers::{
+    ProviderFuture, TRANSIENT_RETRY_DELAY, TranslateMode, TranslationProvider,
+    build_http_client_for_url, normalize_base_url, send_checked_text,
+};
+
+/// Default base URL for Google Translate v2.
+pub const DEFAULT_BASE_URL: &str = "https://translate-pa.googleapis.com";
+
+/// Google Translate mobile/web `v1/translateHtml` backend.
+pub struct Google2Provider {
+    id: String,
+    endpoint: String,
+    api_key: String,
+    client: Client,
+}
+
+impl fmt::Debug for Google2Provider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Google2Provider")
+            .field("id", &self.id)
+            .field("endpoint", &self.endpoint)
+            .field("api_key", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Google2Provider {
+    /// Construct a new [`Google2Provider`] targeting `{base_url}/v1/translateHtml`.
+    pub fn new(
+        id: String,
+        base_url: &str,
+        api_key: Option<String>,
+        proxy: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<Self, EngineError> {
+        let endpoint = format!("{}/v1/translateHtml", normalize_base_url(base_url));
+        let client = build_http_client_for_url(&endpoint, proxy, timeout_ms)?;
+        let resolved_key = api_key
+            .map(|k| k.trim().to_owned())
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| {
+                EngineError::Config(format!(
+                    "provider '{id}' (google2) requires an explicit API key via apiKey or apiKeyEnv"
+                ))
+            })?;
+        Ok(Self {
+            id,
+            endpoint,
+            api_key: resolved_key,
+            client,
+        })
+    }
+
+    async fn send_once(
+        &self,
+        items: &[String],
+        source_lang: &str,
+        target_lang: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<String>, EngineError> {
+        let src = if source_lang.trim().is_empty() {
+            "auto"
+        } else {
+            source_lang.trim()
+        };
+        let payload = json!([[items, src, target_lang], "wt_lib"]);
+        let serialized = serde_json::to_string(&payload).map_err(|err| {
+            EngineError::InvalidResponse(format!("failed to serialize google2 payload: {err}"))
+        })?;
+
+        let req = self
+            .client
+            .post(&self.endpoint)
+            .header(reqwest::header::CONTENT_TYPE, "application/json+protobuf")
+            .header("X-Goog-Api-Key", &self.api_key)
+            .body(serialized);
+
+        let body = send_checked_text(req, cancel).await?;
+        parse_google2_response(&body, items.len())
+    }
+}
+
+impl TranslationProvider for Google2Provider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::Google2
+    }
+
+    fn protection_style(&self) -> ProtectionStyle {
+        ProtectionStyle::HtmlSpan
+    }
+
+    fn default_batch(&self) -> BatchConfig {
+        BatchConfig {
+            max_items: 50,
+            max_chars: 5000,
+        }
+    }
+
+    fn default_rate_limit(&self) -> RateLimitConfig {
+        RateLimitConfig {
+            max_concurrency: 2,
+            requests_per_sec: 3.0,
+            burst: 6,
+        }
+    }
+
+    fn translate_batch<'a>(
+        &'a self,
+        items: &'a [String],
+        source_lang: &'a str,
+        target_lang: &'a str,
+        _glossary_prompt: Option<&'a str>,
+        _mode: TranslateMode,
+        cancel: CancellationToken,
+    ) -> ProviderFuture<'a, Result<Vec<String>, EngineError>> {
+        Box::pin(async move {
+            if items.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let first = self
+                .send_once(items, source_lang, target_lang, &cancel)
+                .await;
+            match first {
+                Ok(translations) => Ok(translations),
+                // Never retry 429, CAPTCHA, 403, 401, cancellation, or Timeout (which would
+                // double worst-case stall while holding ProbeGuard and RateLimitPermit).
+                Err(err) if matches!(err, EngineError::Timeout) || !err.is_retryable() => Err(err),
+                Err(_) => {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(EngineError::Cancelled),
+                        () = tokio::time::sleep(TRANSIENT_RETRY_DELAY) => {}
+                    }
+                    self.send_once(items, source_lang, target_lang, &cancel)
+                        .await
+                }
+            }
+        })
+    }
+}
+
+/// Parse Google `translateHtml` JSON response `[[["translated1", ...], ...]]` or `[["t1", ...]]`.
+fn parse_google2_response(body: &str, expected_len: usize) -> Result<Vec<String>, EngineError> {
+    let mut root: serde_json::Value = serde_json::from_str(body)
+        .map_err(|err| EngineError::InvalidResponse(format!("invalid google2 JSON: {err}")))?;
+
+    let outer = root
+        .get_mut(0)
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(|| {
+            EngineError::InvalidResponse("google2 response missing outer array at [0]".to_owned())
+        })?;
+
+    // Alternate nested shape: [[["t1", "s1"], ["t2", "s2"], ...]] (outer.len() == 1, inner.len() == expected_len)
+    if outer.len() == 1
+        && let Some(inner) = outer.first_mut().and_then(serde_json::Value::as_array_mut)
+        && inner.len() == expected_len
+        && let Some(results) = take_google2_entries(inner)
+    {
+        return Ok(results);
+    }
+
+    // Flat string array `[["t1", "t2"]]` or per-item array `[[["t1", ...], ["t2", ...]]]`
+    if outer.len() == expected_len
+        && let Some(results) = take_google2_entries(outer)
+    {
+        return Ok(results);
+    }
+
+    Err(EngineError::InvalidResponse(format!(
+        "google2 response item count mismatch (expected {expected_len})"
+    )))
+}
+
+fn take_google2_entries(entries: &mut [serde_json::Value]) -> Option<Vec<String>> {
+    if !entries.iter().all(is_valid_google2_entry) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry {
+            serde_json::Value::String(s) => out.push(std::mem::take(s)),
+            serde_json::Value::Array(arr) => {
+                if let Some(serde_json::Value::String(s)) = arr.first_mut() {
+                    out.push(std::mem::take(s));
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn is_valid_google2_entry(entry: &serde_json::Value) -> bool {
+    entry.is_string()
+        || entry
+            .as_array()
+            .and_then(|arr| arr.first())
+            .is_some_and(serde_json::Value::is_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_google2_response_supports_flat_nested_and_per_item_shapes() {
+        assert_eq!(
+            parse_google2_response(r#"[["你好", "世界"]]"#, 2).expect("flat shape"),
+            vec!["你好".to_owned(), "世界".to_owned()],
+            "flat string array should parse"
+        );
+        assert_eq!(
+            parse_google2_response(r#"[[[["你好", "en"], ["世界", "en"]]]]"#, 2)
+                .expect("alternate nested shape"),
+            vec!["你好".to_owned(), "世界".to_owned()],
+            "alternate nested array shape (outer.len() == 1) should parse"
+        );
+        assert_eq!(
+            parse_google2_response(r#"[[["你好", "en"], ["世界", "en"]]]"#, 2)
+                .expect("per-item array shape"),
+            vec!["你好".to_owned(), "世界".to_owned()],
+            "per-item array shape should extract first string of each item"
+        );
+        assert_eq!(
+            parse_google2_response(r#"[[["单一结果", "en"]]]"#, 1).expect("single nested"),
+            vec!["单一结果".to_owned()],
+            "single-element nested array should parse"
+        );
+    }
+
+    #[test]
+    fn parse_google2_response_rejects_malformed_and_mismatched_payloads() {
+        for (body, expected) in [
+            ("not json", 1),
+            ("{}", 1),
+            ("[[]]", 1),
+            (r#"[["only-one"]]"#, 2),
+            ("[[123]]", 1),
+        ] {
+            assert!(
+                parse_google2_response(body, expected).is_err(),
+                "invalid google2 payload should fail: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn google2_provider_requires_non_empty_api_key_and_redacts_debug() {
+        assert!(
+            Google2Provider::new("g2".to_owned(), DEFAULT_BASE_URL, None, None, 3000).is_err(),
+            "missing api key must fail"
+        );
+        assert!(
+            Google2Provider::new(
+                "g2".to_owned(),
+                DEFAULT_BASE_URL,
+                Some("   ".to_owned()),
+                None,
+                3000,
+            )
+            .is_err(),
+            "whitespace-only api key must fail"
+        );
+        let provider = Google2Provider::new(
+            "g2".to_owned(),
+            DEFAULT_BASE_URL,
+            Some("secret-key-123".to_owned()),
+            None,
+            3000,
+        )
+        .expect("valid provider");
+        let dbg = format!("{provider:?}");
+        assert!(
+            !dbg.contains("secret-key-123") && dbg.contains("[REDACTED]"),
+            "Debug output must redact API key: {dbg}"
+        );
+    }
+}

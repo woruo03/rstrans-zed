@@ -1,0 +1,298 @@
+//! `textDocument/hover` handler for comments and meaningful string literals.
+
+use lsp_types::{Hover, HoverContents, HoverParams, MarkupContent, MarkupKind};
+use rstrans_engine::TranslationEngine;
+use rstrans_engine::pipeline::SkipTargetLang;
+use rstrans_extract::is_meaningful_string;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::ZedConfig;
+use crate::doc::{DocumentManager, to_lsp_range, to_rstrans_pos};
+use crate::features::{
+    fix_cjk_markdown_emphasis, format_hover_markdown, unwrap_comment_soft_newlines,
+};
+
+/// Translate the comment block or meaningful string literal at the hover position.
+///
+/// Returns `Ok(None)` on ordinary code symbols so native language servers (`rust-analyzer`,
+/// `clangd`, `gopls`) remain completely unobstructed.
+pub async fn handle_hover(
+    params: &HoverParams,
+    docs: &DocumentManager,
+    engine: &TranslationEngine,
+    config: &ZedConfig,
+    cancel: CancellationToken,
+) -> Option<Hover> {
+    if !config.hover.enabled {
+        return None;
+    }
+
+    let uri = params
+        .text_document_position_params
+        .text_document
+        .uri
+        .as_str();
+    let pos = to_rstrans_pos(params.text_document_position_params.position);
+    let snapshot = docs.snapshot(uri)?;
+
+    let (source_text, span_range) = if config.hover.translate_comments
+        && let Some(comment) = snapshot.comment_at(pos)
+    {
+        (comment.clean_text, comment.range)
+    } else if config.hover.translate_strings
+        && let Some(string_span) = snapshot.string_at(pos)
+        && (!config.extract.filter_trivial_strings || is_meaningful_string(&string_span.content))
+    {
+        (string_span.content, string_span.range)
+    } else {
+        return None;
+    };
+
+    if source_text.trim().is_empty() {
+        return None;
+    }
+
+    let skip = SkipTargetLang::from(config.languages.skip_if_target_lang);
+    let normalized = unwrap_comment_soft_newlines(&source_text);
+    let item = match engine
+        .translate_single(&normalized, None, None, skip, cancel)
+        .await
+    {
+        Ok(item) => item,
+        Err(err) => {
+            tracing::debug!(error = %err, "hover translation skipped/failed");
+            return None;
+        }
+    };
+
+    if item.skipped || item.text.trim().is_empty() || item.text.trim() == normalized.trim() {
+        return None;
+    }
+
+    let cleaned_translation = fix_cjk_markdown_emphasis(&item.text);
+    let body = format_hover_markdown(&source_text, cleaned_translation, config.hover.content_mode);
+    Some(Hover {
+        contents: HoverContents::Markup(MarkupContent {
+            kind: MarkupKind::Markdown,
+            value: body,
+        }),
+        range: Some(to_lsp_range(span_range)),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+    use std::sync::Arc;
+
+    use lsp_types::{Position, TextDocumentIdentifier, TextDocumentPositionParams, Uri};
+    use rstrans_cache::{CacheBackend, TranslationCache};
+    use rstrans_protocol::config::{HoverDisplayMode, ProviderConfig, ProviderType};
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::store::CacheStoreAdapter;
+
+    fn make_engine(base_url: String) -> (TranslationEngine, ZedConfig) {
+        let cfg = ZedConfig {
+            providers: vec![ProviderConfig {
+                id: "mock".to_owned(),
+                r#type: ProviderType::OpenaiCompatible,
+                enabled: true,
+                mirror: None,
+                base_url: Some(base_url),
+                model: Some("test".to_owned()),
+                api_key_secret: None,
+                api_key_env: None,
+                api_key: Some("key".to_owned()),
+                rate_limit: None,
+                batch: None,
+                timeout_ms: Some(5_000),
+            }],
+            ..ZedConfig::default()
+        };
+        let mut cfg = cfg;
+        cfg.hover.enabled = true;
+        let rt_cfg = cfg.to_runtime_config().expect("rt cfg");
+        let cache =
+            TranslationCache::open(CacheBackend::InMemory, rt_cfg.cache.clone()).expect("cache");
+        let engine =
+            TranslationEngine::new(rt_cfg, Arc::new(CacheStoreAdapter::new(cache))).expect("eng");
+        (engine, cfg)
+    }
+
+    fn hover_params(uri: &str, line: u32, character: u32) -> HoverParams {
+        HoverParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier {
+                    uri: Uri::from_str(uri).expect("uri"),
+                },
+                position: Position::new(line, character),
+            },
+            work_done_progress_params: lsp_types::WorkDoneProgressParams::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn translates_comment_and_meaningful_string_while_ignoring_code_and_urls() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "连接数据库失败" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (engine, mut cfg) = make_engine(format!("{}/v1", mock.uri()));
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/hover.rs";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            concat!(
+                "// Failed to connect to database\n",
+                "fn connect() {\n",
+                "    let msg = \"Failed to connect to database\";\n",
+                "    let url = \"https://example.com\";\n",
+                "}\n",
+            )
+            .to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        // 1. Ordinary code symbol returns None (never obstructs rust-analyzer).
+        let on_code = handle_hover(
+            &hover_params(uri, 1, 4),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(on_code.is_none());
+
+        // 2. Non-meaningful URL string returns None when filter_trivial_strings is enabled.
+        let on_url = handle_hover(
+            &hover_params(uri, 3, 18),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(on_url.is_none());
+
+        // 3. Meaningful string literal returns translated hover.
+        cfg.hover.content_mode = HoverDisplayMode::AppendBelow;
+        let on_str = handle_hover(
+            &hover_params(uri, 2, 20),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("meaningful string hover");
+        match on_str.contents {
+            HoverContents::Markup(m) => {
+                assert!(m.value.contains("Failed to connect to database"));
+                assert!(m.value.contains("连接数据库失败"));
+            }
+            _ => panic!("expected markdown hover"),
+        }
+
+        // 4. Respects translate_comments = false and hover.enabled = false.
+        cfg.hover.translate_comments = false;
+        assert!(
+            handle_hover(
+                &hover_params(uri, 0, 5),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .is_none()
+        );
+
+        cfg.hover.translate_comments = true;
+        cfg.hover.enabled = false;
+        assert!(
+            handle_hover(
+                &hover_params(uri, 0, 5),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .is_none()
+        );
+
+        // 5. Pre-cancelled token returns None cleanly.
+        cfg.hover.enabled = true;
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(
+            handle_hover(&hover_params(uri, 0, 5), &docs, &engine, &cfg, cancelled)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn translates_trivial_string_when_filter_trivial_strings_disabled() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "示例链接" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (engine, mut cfg) = make_engine(format!("{}/v1", mock.uri()));
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/trivial.rs";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "let url = \"https://example.com\";\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        assert!(
+            handle_hover(
+                &hover_params(uri, 0, 14),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .is_none()
+        );
+
+        cfg.extract.filter_trivial_strings = false;
+        let hover = handle_hover(
+            &hover_params(uri, 0, 14),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("unfiltered trivial string should translate");
+        match hover.contents {
+            HoverContents::Markup(m) => assert_eq!(m.value, "示例链接"),
+            _ => panic!("expected markdown hover"),
+        }
+    }
+}

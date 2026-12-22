@@ -1,0 +1,10 @@
+# Rust / Wasm extension build artifacts
+target/
+*.wasm
+**/*.rs.bk
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*~

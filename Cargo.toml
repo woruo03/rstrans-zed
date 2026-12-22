@@ -1,0 +1,171 @@
+[workspace]
+resolver = "3"
+members = [
+    ".",
+    "vendor/rstrans-protocol",
+    "vendor/rstrans-cache",
+    "vendor/rstrans-engine",
+    "vendor/rstrans-extract",
+]
+exclude = ["zed-extension"]
+
+[workspace.package]
+version = "0.2.1"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+rstrans-protocol = { path = "vendor/rstrans-protocol" }
+rstrans-cache = { path = "vendor/rstrans-cache" }
+rstrans-engine = { path = "vendor/rstrans-engine" }
+rstrans-extract = { path = "vendor/rstrans-extract" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+anyhow = "1.0"
+tokio = { version = "1.54", features = [
+    "rt-multi-thread",
+    "macros",
+    "sync",
+    "time",
+    "io-std",
+    "io-util",
+    "process",
+    "signal",
+    "fs",
+] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+clap = { version = "4.6", features = ["derive"] }
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls",
+    "socks",
+    "json",
+    "gzip",
+    "brotli",
+    "deflate",
+    "query",
+    "system-proxy",
+] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+lru = "0.19"
+blake3 = "1.8"
+dashmap = "6.2"
+regex = "1.13"
+html-escape = "0.3"
+unicode-width = "0.2"
+wiremock = "0.6"
+rand = "0.10"
+
+tree-sitter = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+tree-sitter-javascript = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-go = "0.25"
+tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-java = "0.23"
+tree-sitter-bash = "0.25"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "allow"
+panic_in_result_fn = "warn"
+missing_assert_message = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+fn_params_excessive_bools = "warn"
+struct_excessive_bools = "warn"
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+rc_buffer = "warn"
+string_add = "warn"
+wildcard_imports = "warn"
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+as_conversions = "warn"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+module_inception = "allow"
+enum_glob_use = "allow"
+missing_errors_doc = "allow"
+
+[package]
+name = "rstrans-lsp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+description = "Linux-focused Zed LSP and transparent stdio proxy powered by RsTrans"
+
+[dependencies]
+rstrans-protocol = { workspace = true }
+rstrans-cache = { workspace = true }
+rstrans-engine = { workspace = true }
+rstrans-extract = { workspace = true }
+
+anyhow = { workspace = true }
+clap = { workspace = true }
+dashmap = { workspace = true }
+jsonc-parser = { version = "0.26", features = ["serde"] }
+libc = "0.2"
+lsp-server = "0.7"
+lsp-types = "0.97"
+ropey = "1.6"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+unicode-width = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3.19"
+wiremock = { workspace = true }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+panic_in_result_fn = "warn"
+dbg_macro = "warn"
+todo = "warn"
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+rc_buffer = "warn"
+string_add = "warn"
+wildcard_imports = "warn"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"

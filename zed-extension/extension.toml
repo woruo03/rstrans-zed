@@ -1,0 +1,42 @@
+id = "rstrans"
+name = "RsTrans"
+version = "0.1.0"
+schema_version = 1
+description = "Linux-focused Rust comment and string translation LSP for Zed."
+authors = ["woruo03"]
+repository = "https://github.com/woruo03/rstrans-zed"
+
+[language_servers.rstrans]
+name = "RsTrans"
+languages = [
+  "Rust",
+  "C",
+  "C++",
+  "Go",
+  "CMake",
+  "Make",
+  "TOML",
+  "Shell Script",
+  "YAML",
+  "JSONC",
+  "Dockerfile",
+  "Python",
+  "SQL",
+  "Lua",
+]
+
+[language_servers.rstrans.language_ids]
+Rust = "rust"
+C = "c"
+"C++" = "cpp"
+Go = "go"
+CMake = "cmake"
+Make = "makefile"
+TOML = "toml"
+"Shell Script" = "shellscript"
+YAML = "yaml"
+JSONC = "jsonc"
+Dockerfile = "dockerfile"
+Python = "python"
+SQL = "sql"
+Lua = "lua"

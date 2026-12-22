@@ -1,0 +1,564 @@
+//! Google Translate legacy v1 (`translate_a/single`) provider adapter with
+//! automatic `client=at` (POST) and `clients5.google.com/translate_a/t` fallbacks on CAPTCHA/429.
+
+use reqwest::Client;
+use rstrans_protocol::config::{BatchConfig, ProviderType, RateLimitConfig};
+use tokio_util::sync::CancellationToken;
+
+use crate::error::EngineError;
+use crate::protect::ProtectionStyle;
+use crate::providers::{
+    ProviderFuture, TranslateMode, TranslationProvider, build_http_client_for_url,
+    normalize_base_url, push_form_component, send_checked_text,
+};
+
+/// Default base URL for Google Translate.
+pub const DEFAULT_BASE_URL: &str = "https://translate.googleapis.com";
+
+/// Fallback base URL (`dict-chrome-ex`) used when `gtx` and `at` hit CAPTCHA/429.
+pub const DEFAULT_FALLBACK_BASE_URL: &str = "https://clients5.google.com";
+
+const ANDROID_TRANSLATE_UA: &str =
+    "AndroidTranslate/5.3.0.RC02.130475354-53000263 5.1 phone TRANSLATE_OPM5_TEST_1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtFallback {
+    Enabled,
+    Disabled,
+}
+
+/// Google Translate `GET /translate_a/single` backend.
+#[derive(Debug)]
+pub struct GoogleProvider {
+    id: String,
+    endpoint: String,
+    fallback_endpoint: Option<String>,
+    at_fallback: AtFallback,
+    client: Client,
+}
+
+impl GoogleProvider {
+    /// Construct a new [`GoogleProvider`] targeting `{base_url}/translate_a/single`.
+    ///
+    /// When `base_url` matches [`DEFAULT_BASE_URL`], automatic fallbacks to
+    /// `POST /translate_a/single?client=at&dt=t&dj=1` and
+    /// `https://clients5.google.com/translate_a/t?client=dict-chrome-ex` are enabled
+    /// in case the primary `gtx` endpoint returns a CAPTCHA or 429 on shared/proxy IPs.
+    pub fn new(
+        id: String,
+        base_url: &str,
+        proxy: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<Self, EngineError> {
+        let normalized = normalize_base_url(base_url);
+        let is_default = normalized.eq_ignore_ascii_case(DEFAULT_BASE_URL);
+        let fallback_base = is_default.then_some(DEFAULT_FALLBACK_BASE_URL);
+        let at_fallback = if is_default {
+            AtFallback::Enabled
+        } else {
+            AtFallback::Disabled
+        };
+        Self::with_options(
+            id,
+            &normalized,
+            fallback_base,
+            at_fallback,
+            proxy,
+            timeout_ms,
+        )
+    }
+
+    /// Construct a [`GoogleProvider`] with an explicit optional `clients5` fallback base URL.
+    #[cfg(feature = "test-util")]
+    pub fn with_fallback(
+        id: String,
+        base_url: &str,
+        fallback_base_url: Option<&str>,
+        proxy: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<Self, EngineError> {
+        Self::with_options(
+            id,
+            base_url,
+            fallback_base_url,
+            AtFallback::Disabled,
+            proxy,
+            timeout_ms,
+        )
+    }
+
+    /// Construct a [`GoogleProvider`] with both `client=at` and `clients5` fallbacks enabled.
+    #[cfg(feature = "test-util")]
+    pub fn with_at_and_fallback(
+        id: String,
+        base_url: &str,
+        fallback_base_url: Option<&str>,
+        proxy: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<Self, EngineError> {
+        Self::with_options(
+            id,
+            base_url,
+            fallback_base_url,
+            AtFallback::Enabled,
+            proxy,
+            timeout_ms,
+        )
+    }
+
+    fn with_options(
+        id: String,
+        base_url: &str,
+        fallback_base_url: Option<&str>,
+        at_fallback: AtFallback,
+        proxy: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<Self, EngineError> {
+        let endpoint = format!("{}/translate_a/single", normalize_base_url(base_url));
+        let fallback_endpoint = fallback_base_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|b| format!("{}/translate_a/t", normalize_base_url(b)));
+        let client = build_http_client_for_url(&endpoint, proxy, timeout_ms)?;
+        Ok(Self {
+            id,
+            endpoint,
+            fallback_endpoint,
+            at_fallback,
+            client,
+        })
+    }
+
+    async fn translate_via_gtx(
+        &self,
+        text: &str,
+        src: &str,
+        target_lang: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String, EngineError> {
+        let req = self.client.get(&self.endpoint).query(&[
+            ("client", "gtx"),
+            ("sl", src),
+            ("tl", target_lang),
+            ("dt", "t"),
+            ("q", text),
+        ]);
+        let body = send_checked_text(req, cancel).await?;
+        parse_google_response(&body)
+    }
+
+    async fn translate_via_at(
+        &self,
+        text: &str,
+        src: &str,
+        target_lang: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String, EngineError> {
+        let mut form_body = String::with_capacity(text.len().saturating_add(2));
+        form_body.push_str("q=");
+        push_form_component(&mut form_body, text);
+        let req = self
+            .client
+            .post(&self.endpoint)
+            .query(&[
+                ("client", "at"),
+                ("sl", src),
+                ("tl", target_lang),
+                ("dt", "t"),
+                ("dj", "1"),
+            ])
+            .header(reqwest::header::USER_AGENT, ANDROID_TRANSLATE_UA)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(form_body);
+        let body = send_checked_text(req, cancel).await?;
+        parse_google_dj_response(&body)
+    }
+
+    async fn translate_via_clients5(
+        &self,
+        fallback_url: &str,
+        text: &str,
+        src: &str,
+        target_lang: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String, EngineError> {
+        let req = self.client.get(fallback_url).query(&[
+            ("client", "dict-chrome-ex"),
+            ("sl", src),
+            ("tl", target_lang),
+            ("q", text),
+        ]);
+        let body = send_checked_text(req, cancel).await?;
+        parse_clients5_response(&body)
+    }
+
+    async fn translate_one(
+        &self,
+        text: &str,
+        source_lang: &str,
+        target_lang: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String, EngineError> {
+        let src = if source_lang.trim().is_empty() {
+            "auto"
+        } else {
+            source_lang.trim()
+        };
+
+        let mut best_err = match self.translate_via_gtx(text, src, target_lang, cancel).await {
+            Ok(translated) => return Ok(translated),
+            Err(
+                err @ (EngineError::CaptchaDetected
+                | EngineError::RateLimited429 { .. }
+                | EngineError::QuotaForbidden403
+                | EngineError::HttpStatus { status: 414, .. }),
+            ) => err,
+            Err(err) => return Err(err),
+        };
+
+        if self.at_fallback == AtFallback::Enabled {
+            tracing::debug!(
+                provider = %self.id,
+                error = %best_err,
+                "google gtx blocked; trying client=at POST fallback"
+            );
+            match self.translate_via_at(text, src, target_lang, cancel).await {
+                Ok(translated) => return Ok(translated),
+                Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+                Err(at_err) => {
+                    best_err = merge_fallback_error(best_err, at_err);
+                }
+            }
+        }
+
+        if let Some(fallback_url) = self.fallback_endpoint.as_deref() {
+            tracing::debug!(
+                provider = %self.id,
+                error = %best_err,
+                "google falling back to clients5 dict-chrome-ex"
+            );
+            match self
+                .translate_via_clients5(fallback_url, text, src, target_lang, cancel)
+                .await
+            {
+                Ok(translated) => Ok(translated),
+                Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
+                Err(fallback_err) => Err(merge_fallback_error(best_err, fallback_err)),
+            }
+        } else {
+            Err(best_err)
+        }
+    }
+}
+
+impl TranslationProvider for GoogleProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::Google
+    }
+
+    fn protection_style(&self) -> ProtectionStyle {
+        ProtectionStyle::OpaqueToken
+    }
+
+    fn default_batch(&self) -> BatchConfig {
+        BatchConfig {
+            max_items: 1,
+            max_chars: 1800,
+        }
+    }
+
+    fn batch_item_cost(&self, item: &str) -> usize {
+        percent_encoded_len(item)
+    }
+
+    fn default_rate_limit(&self) -> RateLimitConfig {
+        RateLimitConfig {
+            max_concurrency: 1,
+            requests_per_sec: 2.0,
+            burst: 4,
+        }
+    }
+
+    fn translate_batch<'a>(
+        &'a self,
+        items: &'a [String],
+        source_lang: &'a str,
+        target_lang: &'a str,
+        _glossary_prompt: Option<&'a str>,
+        _mode: TranslateMode,
+        cancel: CancellationToken,
+    ) -> ProviderFuture<'a, Result<Vec<String>, EngineError>> {
+        Box::pin(async move {
+            let mut results = Vec::with_capacity(items.len());
+            for item in items {
+                // Zero retries on 429/CAPTCHA/403; abort batch immediately on any error.
+                let translated = self
+                    .translate_one(item, source_lang, target_lang, &cancel)
+                    .await?;
+                results.push(translated);
+            }
+            Ok(results)
+        })
+    }
+}
+
+fn parse_google_response(body: &str) -> Result<String, EngineError> {
+    let root: serde_json::Value = serde_json::from_str(body)
+        .map_err(|err| EngineError::InvalidResponse(format!("invalid google JSON: {err}")))?;
+
+    let segments = root
+        .get(0)
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            EngineError::InvalidResponse("google response missing segment array at [0]".to_owned())
+        })?;
+
+    let mut out = String::new();
+    for seg in segments {
+        if let Some(piece) = seg.get(0).and_then(serde_json::Value::as_str) {
+            out.push_str(piece);
+        }
+    }
+    if !segments.is_empty() && out.is_empty() {
+        return Err(EngineError::InvalidResponse(
+            "google response contained no translatable string segments".to_owned(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Parse `POST /translate_a/single?client=at&dt=t&dj=1` JSON object responses:
+/// `{"sentences":[{"trans":"你好世界","orig":"Hello world"}]}`.
+fn parse_google_dj_response(body: &str) -> Result<String, EngineError> {
+    let root: serde_json::Value = serde_json::from_str(body)
+        .map_err(|err| EngineError::InvalidResponse(format!("invalid google dj JSON: {err}")))?;
+
+    let sentences = root
+        .get("sentences")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            EngineError::InvalidResponse("google dj response missing sentences array".to_owned())
+        })?;
+
+    let mut out = String::new();
+    for sentence in sentences {
+        if let Some(trans) = sentence.get("trans").and_then(serde_json::Value::as_str) {
+            out.push_str(trans);
+        }
+    }
+    if !sentences.is_empty() && out.is_empty() {
+        return Err(EngineError::InvalidResponse(
+            "google dj response contained no translated sentences".to_owned(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Parse `clients5.google.com/translate_a/t?client=dict-chrome-ex` responses:
+/// - explicit `sl`: `["translated"]`
+/// - `sl=auto`: `[["translated", "detected_lang"]]`
+fn parse_clients5_response(body: &str) -> Result<String, EngineError> {
+    let root: serde_json::Value = serde_json::from_str(body).map_err(|err| {
+        EngineError::InvalidResponse(format!("invalid google clients5 JSON: {err}"))
+    })?;
+
+    let entries = root.as_array().ok_or_else(|| {
+        EngineError::InvalidResponse("google clients5 response root is not an array".to_owned())
+    })?;
+
+    let mut out = String::new();
+    for entry in entries {
+        if let Some(s) = entry.as_str() {
+            out.push_str(s);
+        } else if let Some(s) = entry
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(serde_json::Value::as_str)
+        {
+            out.push_str(s);
+        }
+    }
+    if !entries.is_empty() && out.is_empty() {
+        return Err(EngineError::InvalidResponse(
+            "google clients5 response contained no translated text".to_owned(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Retain the most informative rate-limit/block error and longest `Retry-After` across fallbacks.
+fn merge_fallback_error(prev: EngineError, next: EngineError) -> EngineError {
+    let best_retry = prev
+        .retry_after()
+        .into_iter()
+        .chain(next.retry_after())
+        .max();
+
+    let priority = |err: &EngineError| match err {
+        EngineError::RateLimited429 { .. } => 3_u8,
+        EngineError::CaptchaDetected => 2,
+        EngineError::QuotaForbidden403 => 1,
+        _ => 0,
+    };
+
+    if matches!(
+        (&prev, &next),
+        (EngineError::RateLimited429 { .. }, _) | (_, EngineError::RateLimited429 { .. })
+    ) {
+        return EngineError::RateLimited429 {
+            retry_after: best_retry,
+        };
+    }
+    if priority(&next) > priority(&prev) {
+        next
+    } else {
+        prev
+    }
+}
+
+/// Compute the percent-encoded byte length of `text` as sent in an HTTP GET query string.
+pub(crate) fn percent_encoded_len(text: &str) -> usize {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                1
+            } else {
+                3
+            }
+        })
+        .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn parse_google_gtx_dj_and_clients5_responses() {
+        assert_eq!(
+            parse_google_response(r#"[[["你好","Hello",null,null,1],["世界"," world"]]]"#)
+                .expect("gtx response"),
+            "你好世界",
+            "gtx parser should concatenate all segment translations"
+        );
+        assert_eq!(
+            parse_google_dj_response(r#"{"sentences":[{"trans":"第一句"},{"trans":"第二句"}]}"#)
+                .expect("dj response"),
+            "第一句第二句",
+            "dj parser should concatenate sentence trans fields"
+        );
+        assert_eq!(
+            parse_clients5_response(r#"["直接结果"]"#).expect("clients5 explicit sl"),
+            "直接结果",
+            "clients5 flat string array should parse"
+        );
+        assert_eq!(
+            parse_clients5_response(r#"[["自动检测结果","en"]]"#).expect("clients5 auto sl"),
+            "自动检测结果",
+            "clients5 nested [text, lang] array should parse"
+        );
+
+        assert!(
+            parse_google_response("[[[null]]]").is_err(),
+            "gtx with no string segments must fail"
+        );
+        assert!(
+            parse_google_dj_response(r#"{"sentences":[{}]}"#).is_err(),
+            "dj with no trans fields must fail"
+        );
+        assert!(
+            parse_clients5_response("[123]").is_err(),
+            "clients5 with non-string entries must fail"
+        );
+    }
+
+    #[test]
+    fn merge_fallback_error_prefers_highest_severity_and_longest_retry_after() {
+        let merged = merge_fallback_error(
+            EngineError::RateLimited429 {
+                retry_after: Some(Duration::from_secs(10)),
+            },
+            EngineError::RateLimited429 {
+                retry_after: Some(Duration::from_secs(25)),
+            },
+        );
+        assert_eq!(
+            merged.retry_after(),
+            Some(Duration::from_secs(25)),
+            "should keep longest Retry-After across 429 fallbacks"
+        );
+
+        let captcha_wins =
+            merge_fallback_error(EngineError::QuotaForbidden403, EngineError::CaptchaDetected);
+        assert!(
+            matches!(captcha_wins, EngineError::CaptchaDetected),
+            "captcha should outrank 403, got {captcha_wins:?}"
+        );
+    }
+
+    #[test]
+    fn percent_encoded_len_counts_unreserved_as_1_and_encoded_bytes_as_3() {
+        assert_eq!(
+            percent_encoded_len("abc-_.~09"),
+            9,
+            "unreserved ASCII characters stay 1 byte each"
+        );
+        assert_eq!(
+            percent_encoded_len("a b"),
+            5,
+            "space encodes to %20 (3 bytes)"
+        );
+        assert_eq!(
+            percent_encoded_len("中"),
+            9,
+            "3-byte UTF-8 character encodes to 9 bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn gtx_414_uri_too_long_falls_back_to_post_client_at() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/translate_a/single"))
+            .and(query_param("client", "gtx"))
+            .respond_with(ResponseTemplate::new(414).set_body_string("URI Too Long"))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/translate_a/single"))
+            .and(query_param("client", "at"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sentences": [{ "trans": "超长文本通过 POST 回退成功" }]
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        let provider = GoogleProvider::with_options(
+            "google".to_owned(),
+            &mock.uri(),
+            None,
+            AtFallback::Enabled,
+            None,
+            5_000,
+        )
+        .expect("provider");
+        let translated = provider
+            .translate_one("very long text", "auto", "zh-CN", &CancellationToken::new())
+            .await
+            .expect("POST client=at fallback should succeed on 414");
+        assert_eq!(translated, "超长文本通过 POST 回退成功");
+    }
+}
