@@ -281,7 +281,7 @@ Controls `rstrans-lsp` hover behavior on source comments and string literals (do
 | Key | Type | Allowed Values | Default | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
 | `mode` | `string` | `"off"` \| `"inlayHint"` \| `"codeLens"` \| `"both"` | `"codeLens"` | Global contrast display mode |
-| `maxLineWidth` | `usize` | `0` (no truncation) or positive integer | `80` | Max terminal column width for summaries (CJK counts as 2 columns; `0` disables truncation) |
+| `maxLineWidth` | `usize` | `0` (unlimited) or positive integer | `80` | Max terminal column width for `inlayHint` truncation and `codeLensLayout: "perLine"` wrapping (CJK counts as 2 columns). `CodeLens` always displays the full translation without `…` truncation |
 | `inlineCommentLens` | `bool` | `true` \| `false` | `false` | Also emit `CodeLens` for trailing inline comments (`let x = 1; // note`) |
 | `codeLensPosition` | `string` | `"above"` \| `"below"` | `"below"` | Place `CodeLens` directly below the comment block (`"below"`, anchored to `end.line + 1` with last-line fallback) or above it (`"above"`) |
 | `codeLensLayout` | `string` | `"block"` \| `"perLine"` | `"block"` | Multi-line comment layout: `"block"` emits one `CodeLens` per block; `"perLine"` wraps translations across each comment line |

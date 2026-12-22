@@ -119,14 +119,32 @@ fn standalone_lsp_e2e_hover_inlay_hint_and_code_lens() {
         InlayHintLabel::LabelParts(_) => panic!("expected string inlay hint label"),
     }
 
-    // CodeLens returns populated lenses directly (no resolve step).
-    let cl_resp = client.request("textDocument/codeLens", code_lens_params(&uri));
+    verify_code_lens_resolve_and_exec(&mut client, &uri);
+    client.shutdown();
+}
+
+fn verify_code_lens_resolve_and_exec(client: &mut TestLspClient, uri: &Uri) {
+    // CodeLens returns populated lenses directly, and codeLens/resolve passes them through intact.
+    let cl_resp = client.request("textDocument/codeLens", code_lens_params(uri));
     let lenses: Vec<CodeLens> =
         serde_json::from_value(cl_resp.result.expect("lenses")).expect("parse lenses");
     assert_eq!(lenses.len(), 1, "expected one code lens");
-    let cmd = lenses[0].command.clone().expect("lens command");
-    assert_eq!(cmd.title, "初始化连接池");
-    assert_eq!(cmd.command, SHOW_TRANSLATION_COMMAND);
+    let resolve_resp = client.request(
+        "codeLens/resolve",
+        serde_json::to_value(&lenses[0]).expect("serialize lens"),
+    );
+    let resolved: CodeLens =
+        serde_json::from_value(resolve_resp.result.expect("resolved lens")).expect("parse lens");
+    assert_eq!(
+        resolved, lenses[0],
+        "codeLens/resolve must pass lens through intact"
+    );
+    let cmd = resolved.command.expect("lens command");
+    assert_eq!(cmd.title, "初始化连接池", "expected translated title");
+    assert_eq!(
+        cmd.command, SHOW_TRANSLATION_COMMAND,
+        "expected showTranslation command"
+    );
 
     // executeCommand -> window/showMessageRequest card.
     let exec_id = client.send_request(
@@ -148,8 +166,6 @@ fn standalone_lsp_e2e_hover_inlay_hint_and_code_lens() {
         matches!(exec_resp, Message::Response(ref r) if r.id == exec_id && r.error.is_none()),
         "expected ok exec response, got: {exec_resp:?}"
     );
-
-    client.shutdown();
 }
 
 #[test]

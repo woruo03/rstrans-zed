@@ -91,12 +91,12 @@ pub fn truncate_single_line(text: &str, max_cols: usize) -> String {
                 out.push('…');
                 return out;
             }
-            if width <= ellipsis_limit {
-                last_ellipsis_end = out.len();
-            }
             out.push(' ');
             width += 1;
             prev_was_zwj = false;
+            if width <= ellipsis_limit {
+                last_ellipsis_end = out.len();
+            }
         }
         for ch in line.chars() {
             let normalized_ch = if ch == '\t' { ' ' } else { ch };
@@ -114,12 +114,12 @@ pub fn truncate_single_line(text: &str, max_cols: usize) -> String {
                 out.push('…');
                 return out;
             }
-            if !extends && width <= ellipsis_limit {
-                last_ellipsis_end = out.len();
-            }
             out.push(normalized_ch);
             width += ch_width;
             prev_was_zwj = normalized_ch == '\u{200D}';
+            if !prev_was_zwj && width <= ellipsis_limit {
+                last_ellipsis_end = out.len();
+            }
         }
         need_space = true;
     }
@@ -132,6 +132,12 @@ fn trim_trailing_ascii_space(buf: &mut String) {
     buf.truncate(trimmed);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverflowBehavior {
+    Truncate,
+    KeepFull,
+}
+
 /// Wrap translated text into at most `max_lines` display lines, each fitting within `max_cols`
 /// terminal columns (defaulting to `80` when `max_cols == 0`).
 ///
@@ -139,11 +145,31 @@ fn trim_trailing_ascii_space(buf: &mut String) {
 /// final available line, streams the remainder directly and appends `…` (or keeps the full
 /// remainder when `max_cols == 0`).
 pub fn wrap_to_lines(text: &str, max_cols: usize, max_lines: usize) -> Vec<String> {
+    wrap_to_lines_with_overflow(text, max_cols, max_lines, OverflowBehavior::Truncate)
+}
+
+/// Wrap translated text into at most `max_lines` lines using `max_cols` as the wrap width
+/// (defaulting to `80` when `max_cols == 0`), keeping the complete remaining text on the final
+/// line without appending `…`.
+pub fn wrap_to_lines_full(text: &str, max_cols: usize, max_lines: usize) -> Vec<String> {
+    wrap_to_lines_with_overflow(text, max_cols, max_lines, OverflowBehavior::KeepFull)
+}
+
+fn wrap_to_lines_with_overflow(
+    text: &str,
+    max_cols: usize,
+    max_lines: usize,
+    overflow: OverflowBehavior,
+) -> Vec<String> {
     if max_lines == 0 {
         return Vec::new();
     }
     if max_lines == 1 {
-        let single = truncate_single_line(text, max_cols);
+        let single_limit = match overflow {
+            OverflowBehavior::Truncate => max_cols,
+            OverflowBehavior::KeepFull => 0,
+        };
+        let single = truncate_single_line(text, single_limit);
         return if single.is_empty() {
             Vec::new()
         } else {
@@ -151,8 +177,9 @@ pub fn wrap_to_lines(text: &str, max_cols: usize, max_lines: usize) -> Vec<Strin
         };
     }
 
-    let unlimited = max_cols == 0;
-    let wrap_width = if unlimited { 80 } else { max_cols.max(12) };
+    let unlimited = max_cols == 0 || overflow == OverflowBehavior::KeepFull;
+    let wrap_width = if max_cols == 0 { 80 } else { max_cols.max(12) };
+    let ellipsis_limit = wrap_width.saturating_sub(1);
     let mut lines: Vec<String> = Vec::with_capacity(max_lines);
     let mut current = String::new();
     let mut current_width = 0_usize;
@@ -182,12 +209,12 @@ pub fn wrap_to_lines(text: &str, max_cols: usize, max_lines: usize) -> Vec<Strin
                 lines.push(current);
                 return lines;
             }
-            if current_width <= wrap_width.saturating_sub(1) {
-                overflow_ellipsis_end = current.len();
-            }
             current.push(' ');
             current_width += 1;
             overflow_prev_zwj = false;
+            if current_width <= ellipsis_limit {
+                overflow_ellipsis_end = current.len();
+            }
         }
 
         for ch in trimmed.chars() {
@@ -205,26 +232,28 @@ pub fn wrap_to_lines(text: &str, max_cols: usize, max_lines: usize) -> Vec<Strin
                 current_width = 0;
                 if lines.len() + 1 >= max_lines {
                     overflow_started = true;
+                    overflow_ellipsis_end = 0;
+                    overflow_prev_zwj = false;
                 }
                 if normalized_ch.is_whitespace() {
                     continue;
                 }
             }
-            if overflow_started {
-                if !unlimited && !extends && current_width + ch_width > wrap_width {
-                    current.truncate(overflow_ellipsis_end);
-                    trim_trailing_ascii_space(&mut current);
-                    current.push('…');
-                    lines.push(current);
-                    return lines;
-                }
-                if !extends && current_width <= wrap_width.saturating_sub(1) {
-                    overflow_ellipsis_end = current.len();
-                }
-                overflow_prev_zwj = normalized_ch == '\u{200D}';
+            if overflow_started && !unlimited && !extends && current_width + ch_width > wrap_width {
+                current.truncate(overflow_ellipsis_end);
+                trim_trailing_ascii_space(&mut current);
+                current.push('…');
+                lines.push(current);
+                return lines;
             }
             current.push(normalized_ch);
             current_width += ch_width;
+            if overflow_started {
+                overflow_prev_zwj = normalized_ch == '\u{200D}';
+                if !overflow_prev_zwj && current_width <= ellipsis_limit {
+                    overflow_ellipsis_end = current.len();
+                }
+            }
         }
     }
     if !current.is_empty() {
@@ -1137,5 +1166,48 @@ mod tests {
 
         assert_eq!(wrap_to_lines("hello", 0, 3), vec!["hello"]);
         assert_eq!(wrap_to_lines("hello", 10, 0), Vec::<String>::new());
+    }
+
+    #[test]
+    fn truncate_single_line_fills_exact_budget_before_ellipsis() {
+        assert_eq!(
+            truncate_single_line("1234567890", 8),
+            "1234567…",
+            "ASCII truncation must use all 7 columns before ellipsis"
+        );
+        assert_eq!(
+            truncate_single_line("一二三四五", 8),
+            "一二三…",
+            "CJK truncation must keep 3 wide chars (6 cols) before ellipsis (7 cols <= 8)"
+        );
+        let mixed = format!("{}文不", "a".repeat(77));
+        let expected = format!("{}文…", "a".repeat(77));
+        assert_eq!(
+            truncate_single_line(&mixed, 80),
+            expected,
+            "mixed line at max_cols=80 must include '文' (col 79) before ellipsis (col 80)"
+        );
+    }
+
+    #[test]
+    fn wrap_to_lines_full_wraps_without_truncating_final_line() {
+        let wrapped = wrap_to_lines_full(
+            "一二三四五六七八九十\n\n第二段非常非常非常长的中文内容",
+            16,
+            2,
+        );
+        assert_eq!(wrapped.len(), 2, "must cap line count at max_lines=2");
+        assert_eq!(wrapped[0], "一二三四五六七八");
+        assert!(
+            !wrapped[1].ends_with('…'),
+            "KeepFull must not append ellipsis: {:?}",
+            wrapped[1]
+        );
+        assert_eq!(wrapped[1], "九十 第二段非常非常非常长的中文内容");
+        assert_eq!(
+            wrap_to_lines_full("第一段非常长的内容\n第二段非常长的内容", 12, 1),
+            vec!["第一段非常长的内容 第二段非常长的内容"],
+            "single-line KeepFull must return complete collapsed line"
+        );
     }
 }

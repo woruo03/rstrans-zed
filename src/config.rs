@@ -98,7 +98,9 @@ pub enum CodeLensLayout {
 pub struct ZedBrowseConfig {
     /// Active contrast display mode (`off` | `inlayHint` | `codeLens` | `both`).
     pub mode: BrowseMode,
-    /// Maximum display width (in terminal columns) for summaries (`0` = no truncation).
+    /// Maximum display width (in terminal columns) for `inlayHint` truncation and
+    /// `codeLensLayout: "perLine"` wrapping (`0` = unlimited). `CodeLens` always shows the full
+    /// translation without `…` truncation.
     pub max_line_width: usize,
     /// Show `CodeLens` on comments that share a line with code.
     pub inline_comment_lens: bool,

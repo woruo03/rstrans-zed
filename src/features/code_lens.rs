@@ -11,7 +11,8 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{CodeLensLayout, CodeLensPosition, ZedConfig};
 use crate::doc::{DocumentManager, to_lsp_range};
 use crate::features::{
-    fix_cjk_markdown_emphasis, truncate_single_line, unwrap_comment_soft_newlines, wrap_to_lines,
+    fix_cjk_markdown_emphasis, truncate_single_line, unwrap_comment_soft_newlines,
+    wrap_to_lines_full,
 };
 
 /// LSP `workspace/executeCommand` name triggered when clicking a translated `CodeLens` in Zed.
@@ -114,7 +115,7 @@ fn push_block_lenses(
     );
 
     if config.browse.code_lens_layout == CodeLensLayout::PerLine && span_lines > 1 {
-        let wrapped = wrap_to_lines(&cleaned, max_width, span_lines);
+        let wrapped = wrap_to_lines_full(&cleaned, max_width, span_lines);
         if wrapped.len() > 1 {
             let wrapped_len = wrapped.len();
             let can_shift_below = config.browse.code_lens_position == CodeLensPosition::Below
@@ -168,7 +169,7 @@ fn push_block_lenses(
             }
         }
     };
-    let title = truncate_single_line(&cleaned, max_width);
+    let title = truncate_single_line(&cleaned, 0);
     lenses.push(CodeLens {
         range: anchor_range,
         command: Some(Command {
@@ -411,6 +412,124 @@ mod tests {
         assert!(
             lenses.iter().all(|l| l.range.start.line < total_lines),
             "EOF CodeLens anchors must stay within total_lines={total_lines}: {lenses:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn block_layout_keeps_full_translation_without_truncating_at_max_line_width() {
+        let long_translation = "占位符、代码、URL、格式说明符和术语表保护。 使用基于段的掩码管道，因此早期的规则（围栏代码、行内代码、URL）永远不会被后来的规则（格式说明符、术语表）双重掩码。";
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": long_translation } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        cfg.browse.max_line_width = 80;
+        cfg.browse.code_lens_position = CodeLensPosition::Below;
+        cfg.browse.inline_comment_lens = true;
+        cfg.browse.code_lens_layout = CodeLensLayout::Block;
+
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/full_block_lens.rs";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            concat!(
+                "//! Placeholder, code, URL, format-specifier, and glossary term protection.\n",
+                "//!\n",
+                "//! Uses a segment-based masking pipeline so earlier rules (fenced code, inline code, URLs)\n",
+                "//! are never double-masked by later rules (format specifiers, glossary terms).\n",
+                "\n",
+                "use std::borrow::Cow;\n",
+            )
+            .to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let lenses = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(lenses.len(), 1, "expected one block lens");
+        assert_eq!(
+            lenses[0].range.start.line, 4,
+            "anchored directly below block"
+        );
+        let title = lenses[0]
+            .command
+            .as_ref()
+            .map(|c| c.title.as_str())
+            .expect("command title");
+        assert!(
+            !title.ends_with('…'),
+            "CodeLens must never truncate translation with ellipsis: {title}"
+        );
+        assert_eq!(
+            title, long_translation,
+            "must preserve complete translation"
+        );
+    }
+
+    #[tokio::test]
+    async fn per_line_layout_overflow_preserves_full_translation_without_ellipsis() {
+        let long_translation = "第一行说明了非常非常长的完整语义，包含大量需要完整展示的中文细节，不能因为超过行宽就被截断。第二行补充更多关键行为和约束说明，同样必须完整展示。";
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": long_translation } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        cfg.browse.max_line_width = 80;
+        cfg.browse.code_lens_position = CodeLensPosition::Below;
+        cfg.browse.code_lens_layout = CodeLensLayout::PerLine;
+
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/full_per_line_lens.rs";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "// First very long comment line explaining details.\n// Second very long comment line adding constraints.\nfn demo() {}\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let lenses = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(lenses.len(), 2, "must wrap across the 2 comment lines");
+        let combined: String = lenses
+            .iter()
+            .map(|l| l.command.as_ref().expect("cmd").title.as_str())
+            .collect();
+        assert!(
+            !combined.contains('…'),
+            "perLine CodeLens must not truncate with ellipsis: {combined}"
+        );
+        assert_eq!(
+            combined, long_translation,
+            "wrapped lenses must preserve the entire translation"
         );
     }
 }

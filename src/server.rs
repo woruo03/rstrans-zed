@@ -14,8 +14,8 @@ use lsp_types::notification::{
     DidOpenTextDocument, Notification as _, ShowMessage,
 };
 use lsp_types::request::{
-    CodeLensRefresh, CodeLensRequest, ExecuteCommand, HoverRequest, InlayHintRefreshRequest,
-    InlayHintRequest, Request as _, ShowMessageRequest,
+    CodeLensRefresh, CodeLensRequest, CodeLensResolve, ExecuteCommand, HoverRequest,
+    InlayHintRefreshRequest, InlayHintRequest, Request as _, ShowMessageRequest,
 };
 use lsp_types::{
     CodeLensOptions, ExecuteCommandOptions, HoverProviderCapability, InitializeParams,
@@ -262,7 +262,7 @@ pub fn server_capabilities() -> ServerCapabilities {
         hover_provider: Some(HoverProviderCapability::Simple(true)),
         inlay_hint_provider: Some(OneOf::Left(true)),
         code_lens_provider: Some(CodeLensOptions {
-            resolve_provider: None,
+            resolve_provider: Some(true),
         }),
         execute_command_provider: Some(ExecuteCommandOptions {
             commands: vec![
@@ -568,6 +568,17 @@ fn dispatch_request(req: Request, state: &Arc<ServerState>, connection: &Connect
                 },
             );
         }
+        CodeLensResolve::METHOD => {
+            spawn_cancellable_request::<lsp_types::CodeLens, _, _, _>(
+                id,
+                CodeLensResolve::METHOD,
+                params,
+                state,
+                connection,
+                rt,
+                |lens, _st, _cfg, _cancel| async move { lens },
+            );
+        }
         ExecuteCommand::METHOD => {
             handle_execute_command(params, id, state, connection, rt);
         }
@@ -814,9 +825,9 @@ mod tests {
         assert_eq!(
             caps.code_lens_provider,
             Some(CodeLensOptions {
-                resolve_provider: None,
+                resolve_provider: Some(true),
             }),
-            "must advertise code lens without resolveProvider"
+            "must advertise code lens with pass-through resolveProvider for Zed click activation"
         );
         let cmd = caps.execute_command_provider.expect("executeCommand");
         assert_eq!(

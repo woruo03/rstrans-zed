@@ -283,7 +283,7 @@ rstrans-lsp check-config
 | 字段 | 类型 | 可选值 | 默认值 | 作用 |
 | :--- | :--- | :--- | :--- | :--- |
 | `mode` | `string` | `"off"` \| `"inlayHint"` \| `"codeLens"` \| `"both"` | `"codeLens"` | 全局对照模式：独立行 CodeLens（默认）、行尾 Inlay Hint、同时开启或关闭 |
-| `maxLineWidth` | `usize` | `0`（不截断）或正整数 | `80` | 摘要按终端显示列宽（CJK 字符按 2 列计）截断或换行的上限；设为 `0` 时不截断 |
+| `maxLineWidth` | `usize` | `0`（不限制）或正整数 | `80` | `inlayHint` 截断和 `codeLensLayout: "perLine"` 折行使用的终端显示列宽（CJK 字符按 2 列计）；`CodeLens` 始终完整显示译文，不添加 `…` 截断 |
 | `inlineCommentLens` | `bool` | `true` \| `false` | `false` | 是否为与代码同行的行尾注释（如 `let x = 1; // note`）生成 `CodeLens` |
 | `codeLensPosition` | `string` | `"above"` \| `"below"` | `"below"` | `CodeLens` 相对注释块的位置：`"below"`（默认）锚定到下一行紧贴注释正下方显示（文件最后一行自动回退）；`"above"` 显示在注释上方 |
 | `codeLensLayout` | `string` | `"block"` \| `"perLine"` | `"block"` | 多行注释排版策略：`"block"`（默认）整块生成一条 `CodeLens`；`"perLine"` 将译文按行宽折行后逐行显示 |
