@@ -11,7 +11,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::header::HeaderMap;
 use reqwest::{Client, StatusCode};
 use rstrans_protocol::config::{
     BatchConfig, NetworkConfig, ProviderConfig, ProviderType, RateLimitConfig,
@@ -65,6 +64,11 @@ pub trait TranslationProvider: Send + Sync + fmt::Debug {
     /// Default batch sizing limits when not overridden in config.
     fn default_batch(&self) -> BatchConfig;
 
+    /// Optional hard upper bound on items per batch request (e.g. `Some(1)` for single-item APIs).
+    fn max_items_cap(&self) -> Option<usize> {
+        None
+    }
+
     /// Default bulkhead/token-bucket settings when not overridden in config.
     fn default_rate_limit(&self) -> RateLimitConfig;
 
@@ -77,7 +81,7 @@ pub trait TranslationProvider: Send + Sync + fmt::Debug {
     /// Translate a batch of already-protected strings from `source_lang` to `target_lang`.
     fn translate_batch<'a>(
         &'a self,
-        items: &'a [String],
+        items: &'a [&'a str],
         source_lang: &'a str,
         target_lang: &'a str,
         glossary_prompt: Option<&'a str>,
@@ -122,12 +126,13 @@ fn build_http_client_inner(
         .connect_timeout(connect_timeout)
         .timeout(total_timeout);
 
-    if let Some(proxy_url) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
+    // Always bypass proxy for loopback endpoints so local Ollama/vLLM works with a global proxy.
+    if matches!(policy, ProxyPolicy::BypassForLocalhost) {
+        builder = builder.no_proxy();
+    } else if let Some(proxy_url) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
         let reqwest_proxy = reqwest::Proxy::all(proxy_url)
             .map_err(|err| EngineError::Config(format!("invalid proxy URL: {err}")))?;
         builder = builder.proxy(reqwest_proxy);
-    } else if matches!(policy, ProxyPolicy::BypassForLocalhost) {
-        builder = builder.no_proxy();
     }
 
     builder
@@ -192,27 +197,20 @@ pub fn build_provider(
             Ok(Arc::new(provider))
         }
         ProviderType::Bing => {
-            let provider = match cfg
-                .base_url
-                .as_deref()
-                .or(cfg.mirror.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(raw) => {
-                    let base = normalize_base_url(raw);
+            let provider = match resolve_optional_endpoint(cfg) {
+                Some(base) => {
                     if is_bing_web_host(&base) {
                         bing::BingProvider::with_web_url(
                             cfg.id.clone(),
-                            format!("{base}/translator"),
+                            append_path_segment(&base, "/translator"),
                             proxy,
                             timeout_ms,
                         )?
                     } else {
                         bing::BingProvider::with_urls(
                             cfg.id.clone(),
-                            format!("{base}/translate/auth"),
-                            format!("{base}/translate"),
+                            append_path_segment(&base, "/translate/auth"),
+                            append_path_segment(&base, "/translate"),
                             proxy,
                             timeout_ms,
                         )?
@@ -318,14 +316,25 @@ pub(crate) fn resolve_optional_api_key(cfg: &ProviderConfig) -> Option<String> {
     None
 }
 
-/// Resolve base URL preference: `base_url` -> `mirror` -> `default`.
-pub(crate) fn resolve_endpoint(cfg: &ProviderConfig, default: &str) -> String {
+/// Resolve optional base URL preference (`base_url` -> `mirror`), trimming and filtering
+/// whitespace-only entries before falling back.
+pub(crate) fn resolve_optional_endpoint(cfg: &ProviderConfig) -> Option<String> {
     cfg.base_url
         .as_deref()
-        .or(cfg.mirror.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map_or_else(|| default.to_owned(), normalize_base_url)
+        .or_else(|| {
+            cfg.mirror
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(normalize_base_url)
+}
+
+/// Resolve base URL preference: `base_url` -> `mirror` -> `default`.
+pub(crate) fn resolve_endpoint(cfg: &ProviderConfig, default: &str) -> String {
+    resolve_optional_endpoint(cfg).unwrap_or_else(|| default.to_owned())
 }
 
 /// Normalize a base URL or bare mirror hostname, ensuring a scheme and removing trailing `/`.
@@ -344,14 +353,44 @@ pub(crate) fn normalize_base_url(raw: &str) -> String {
     }
 }
 
+/// Append `segment` (e.g. `"/chat/completions"` or `"/translator"`) to `base` without
+/// duplicating it if already present, while preserving any query string (`?...`).
+pub(crate) fn append_path_segment(base: &str, segment: &str) -> String {
+    let (path_part, query_part) = match base.split_once('?') {
+        Some((p, q)) => (p.trim_end_matches('/'), Some(q)),
+        None => (base.trim_end_matches('/'), None),
+    };
+    let already_has = path_part.len() >= segment.len()
+        && path_part.as_bytes()[path_part.len() - segment.len()..]
+            .eq_ignore_ascii_case(segment.as_bytes());
+    let mut out = String::with_capacity(
+        path_part.len() + segment.len() + query_part.map_or(0, |q| q.len() + 1),
+    );
+    out.push_str(path_part);
+    if !already_has {
+        out.push_str(segment);
+    }
+    if let Some(q) = query_part {
+        out.push('?');
+        out.push_str(q);
+    }
+    out
+}
+
 /// Return whether `haystack` contains `lower_needle` (which must be lowercase ASCII)
 /// using ASCII case-insensitive comparison without heap allocation.
-fn contains_ascii_ci(haystack: &str, lower_needle: &[u8]) -> bool {
+pub(crate) fn contains_ascii_ci(haystack: &str, lower_needle: &[u8]) -> bool {
+    find_ascii_ci(haystack, lower_needle).is_some()
+}
+
+/// Return the starting byte index of `lower_needle` (lowercase ASCII) in `haystack`,
+/// matched ASCII case-insensitively without heap allocation.
+pub(crate) fn find_ascii_ci(haystack: &str, lower_needle: &[u8]) -> Option<usize> {
     if lower_needle.is_empty() {
-        return true;
+        return Some(0);
     }
     let hay = haystack.as_bytes();
-    hay.windows(lower_needle.len()).any(|window| {
+    hay.windows(lower_needle.len()).position(|window| {
         window
             .iter()
             .zip(lower_needle)
@@ -359,60 +398,86 @@ fn contains_ascii_ci(haystack: &str, lower_needle: &[u8]) -> bool {
     })
 }
 
-/// Send an HTTP request and read its text body while honoring `cancel`.
-pub(crate) async fn send_cancellable_text(
-    req: reqwest::RequestBuilder,
-    cancel: &CancellationToken,
-) -> Result<(StatusCode, HeaderMap, reqwest::Url, String), EngineError> {
-    let response = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(EngineError::Cancelled),
-        res = req.send() => res.map_err(|err| map_reqwest_error(&err))?,
-    };
+struct ResponseMeta {
+    status: StatusCode,
+    is_json: bool,
+    retry_after: Option<Duration>,
+}
 
+fn extract_response_meta(response: &reqwest::Response) -> ResponseMeta {
     let status = response.status();
-    let headers = response.headers().clone();
-    let final_url = response.url().clone();
-    let body = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(EngineError::Cancelled),
-        res = response.text() => res.map_err(|err| map_reqwest_error(&err))?,
-    };
-
-    Ok((status, headers, final_url, body))
-}
-
-/// Send an HTTP request, read its body cancellably, classify non-2xx statuses,
-/// and detect HTTP 200 CAPTCHA challenge pages.
-pub(crate) async fn send_checked_text(
-    req: reqwest::RequestBuilder,
-    cancel: &CancellationToken,
-) -> Result<String, EngineError> {
-    let (status, headers, _url, body) = send_cancellable_text(req, cancel).await?;
-    if !status.is_success() {
-        return Err(classify_http_error(status, &headers, &body));
-    }
-    if is_captcha_response(&headers, &body) {
-        return Err(EngineError::CaptchaDetected);
-    }
-    Ok(body)
-}
-
-/// Check whether an HTTP response is a CAPTCHA/unusual-traffic challenge page.
-///
-/// Returns `false` when the `Content-Type` header indicates JSON (preventing legitimate
-/// translated text mentioning `<div>` and `captcha` from falsely tripping the circuit breaker).
-pub(crate) fn is_captcha_response(headers: &HeaderMap, body: &str) -> bool {
+    let headers = response.headers();
     let is_json = headers
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| {
             contains_ascii_ci(ct, b"application/json") || contains_ascii_ci(ct, b"+json")
         });
-    if is_json {
-        return false;
+    let retry_after = (status == StatusCode::TOO_MANY_REQUESTS)
+        .then(|| {
+            headers
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_retry_after)
+        })
+        .flatten();
+    ResponseMeta {
+        status,
+        is_json,
+        retry_after,
     }
-    detect_captcha_html(body)
+}
+
+/// Send an HTTP request, read its body cancellably, classify non-2xx statuses,
+/// and detect HTTP 200 CAPTCHA challenge pages (without cloning headers or URL).
+pub(crate) async fn send_checked_text(
+    req: reqwest::RequestBuilder,
+    cancel: &CancellationToken,
+) -> Result<String, EngineError> {
+    let response = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(EngineError::Cancelled),
+        res = req.send() => res.map_err(|err| map_reqwest_error(&err))?,
+    };
+    let meta = extract_response_meta(&response);
+    let body = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(EngineError::Cancelled),
+        res = response.text() => res.map_err(|err| map_reqwest_error(&err))?,
+    };
+    check_response(&meta, body)
+}
+
+/// Variant of [`send_checked_text`] that also returns the final post-redirect URL
+/// (used by Bing Web Translator auth to preserve the regional origin).
+pub(crate) async fn send_checked_text_with_url(
+    req: reqwest::RequestBuilder,
+    cancel: &CancellationToken,
+) -> Result<(reqwest::Url, String), EngineError> {
+    let response = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(EngineError::Cancelled),
+        res = req.send() => res.map_err(|err| map_reqwest_error(&err))?,
+    };
+    let meta = extract_response_meta(&response);
+    let final_url = response.url().clone();
+    let body = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(EngineError::Cancelled),
+        res = response.text() => res.map_err(|err| map_reqwest_error(&err))?,
+    };
+    let body = check_response(&meta, body)?;
+    Ok((final_url, body))
+}
+
+fn check_response(meta: &ResponseMeta, body: String) -> Result<String, EngineError> {
+    if !meta.status.is_success() {
+        return Err(classify_http_error(meta, &body));
+    }
+    if !meta.is_json && detect_captcha_html(&body) {
+        return Err(EngineError::CaptchaDetected);
+    }
+    Ok(body)
 }
 
 /// Detect Google/Bing CAPTCHA or unusual-traffic challenge HTML pages, even on HTTP 200.
@@ -437,30 +502,24 @@ pub fn detect_captcha_html(body: &str) -> bool {
 
     contains_ascii_ci(trimmed, b"/sorry/")
         || contains_ascii_ci(trimmed, b"unusual traffic")
-        || contains_ascii_ci(trimmed, b"recaptcha")
-        || contains_ascii_ci(trimmed, b"g-recaptcha")
-        || contains_ascii_ci(trimmed, b"captcha-form")
         || contains_ascii_ci(trimmed, b"captcha")
         || contains_ascii_ci(trimmed, b"our systems have detected")
 }
 
 /// Classify a non-success HTTP response into the appropriate [`EngineError`].
-pub(crate) fn classify_http_error(
-    status: StatusCode,
-    headers: &HeaderMap,
-    body: &str,
-) -> EngineError {
-    if is_captcha_response(headers, body) {
+///
+/// Checks `429 Too Many Requests` before HTML CAPTCHA heuristics so `Retry-After` is never
+/// discarded when a 429 body also contains an HTML challenge page.
+fn classify_http_error(meta: &ResponseMeta, body: &str) -> EngineError {
+    if meta.status == StatusCode::TOO_MANY_REQUESTS {
+        return EngineError::RateLimited429 {
+            retry_after: meta.retry_after,
+        };
+    }
+    if !meta.is_json && detect_captcha_html(body) {
         return EngineError::CaptchaDetected;
     }
-    match status {
-        StatusCode::TOO_MANY_REQUESTS => {
-            let retry_after = headers
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_retry_after);
-            EngineError::RateLimited429 { retry_after }
-        }
+    match meta.status {
         StatusCode::FORBIDDEN => EngineError::QuotaForbidden403,
         StatusCode::UNAUTHORIZED => EngineError::Unauthorized401,
         other => EngineError::HttpStatus {
@@ -490,21 +549,78 @@ pub(crate) fn truncate_body(body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{push_form_component, truncate_body};
+    use super::{
+        append_path_segment, push_form_component, resolve_optional_endpoint, truncate_body,
+    };
+    use rstrans_protocol::config::ProviderConfig;
 
     #[test]
     fn push_form_component_appends_and_encodes_utf8_and_spaces() {
         let mut buf = String::from("q=");
         push_form_component(&mut buf, "hello world & 你好_1.0~");
-        assert_eq!(buf, "q=hello+world+%26+%E4%BD%A0%E5%A5%BD_1.0%7E");
+        assert_eq!(
+            buf, "q=hello+world+%26+%E4%BD%A0%E5%A5%BD_1.0%7E",
+            "form encoding should encode spaces as + and UTF-8 bytes as percent-hex"
+        );
     }
 
     #[test]
     fn truncate_body_preserves_short_text_and_handles_multibyte_boundaries() {
-        assert_eq!(truncate_body("ok"), "ok");
+        assert_eq!(truncate_body("ok"), "ok", "short body stays unchanged");
         let long_cjk = "测".repeat(400);
         let truncated = truncate_body(&long_cjk);
-        assert!(truncated.ends_with("..."));
-        assert!(truncated.chars().count() < long_cjk.chars().count());
+        assert!(
+            truncated.ends_with("..."),
+            "long body should end with ellipsis"
+        );
+        assert!(
+            truncated.chars().count() < long_cjk.chars().count(),
+            "long CJK body must be truncated by scalar count"
+        );
+    }
+
+    #[test]
+    fn resolve_optional_endpoint_falls_back_past_whitespace_base_url() {
+        let cfg = ProviderConfig {
+            id: "test".to_owned(),
+            r#type: rstrans_protocol::config::ProviderType::Google,
+            enabled: true,
+            mirror: Some("mirror.example.com".to_owned()),
+            base_url: Some("   ".to_owned()),
+            model: None,
+            api_key_secret: None,
+            api_key_env: None,
+            api_key: None,
+            rate_limit: None,
+            batch: None,
+            timeout_ms: None,
+        };
+        assert_eq!(
+            resolve_optional_endpoint(&cfg).as_deref(),
+            Some("https://mirror.example.com"),
+            "whitespace-only base_url must fall back to mirror"
+        );
+    }
+
+    #[test]
+    fn append_path_segment_deduplicates_and_preserves_query() {
+        assert_eq!(
+            append_path_segment("https://www.bing.com/translator", "/translator"),
+            "https://www.bing.com/translator",
+            "should not double-append /translator"
+        );
+        assert_eq!(
+            append_path_segment("https://api.example.com/v1?api-version=2024", "/chat/completions"),
+            "https://api.example.com/v1/chat/completions?api-version=2024",
+            "should preserve query string when appending path segment"
+        );
+        assert_eq!(
+            append_path_segment(
+                "https://api.example.com/v1/chat/completions?api-version=2024",
+                "/chat/completions"
+            ),
+            "https://api.example.com/v1/chat/completions?api-version=2024",
+            "should not duplicate /chat/completions when query string is present"
+        );
     }
 }

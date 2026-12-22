@@ -14,35 +14,36 @@ struct ScriptCounts {
     hebrew: usize,
 }
 
+const IDENT_ARG_TAGS: &[&str] = &[
+    "param",
+    "tparam",
+    "retval",
+    "throws",
+    "throw",
+    "exception",
+    "arg",
+    "var",
+    "fn",
+    "class",
+    "struct",
+    "enum",
+    "typedef",
+    "property",
+    "prop",
+    "memberof",
+    "type",
+    "ingroup",
+    "def",
+    "ref",
+    "copydoc",
+    "copybrief",
+    "copydetails",
+];
+
 /// Doxygen / `JSDoc` / Javadoc tags whose immediately following ASCII token (plus optional
 /// `[dir]` or `{Type}` modifier) names a code symbol rather than natural-language prose.
 fn tag_takes_identifier_arg(tag: &str) -> bool {
-    matches!(
-        tag,
-        "param"
-            | "tparam"
-            | "retval"
-            | "throws"
-            | "throw"
-            | "exception"
-            | "arg"
-            | "var"
-            | "fn"
-            | "class"
-            | "struct"
-            | "enum"
-            | "typedef"
-            | "property"
-            | "prop"
-            | "memberof"
-            | "type"
-            | "ingroup"
-            | "def"
-            | "ref"
-            | "copydoc"
-            | "copybrief"
-            | "copydetails"
-    )
+    IDENT_ARG_TAGS.iter().any(|t| t.eq_ignore_ascii_case(tag))
 }
 
 fn is_url_terminator(b: u8) -> bool {
@@ -117,7 +118,7 @@ fn try_skip_doc_tag(text: &str, start: usize) -> Option<usize> {
         cursor = skip_horizontal_spaces(bytes, after_type);
     }
 
-    if !tag_takes_identifier_arg(&tag_name.to_ascii_lowercase()) {
+    if !tag_takes_identifier_arg(tag_name) {
         return Some(i);
     }
 
@@ -142,26 +143,122 @@ fn try_skip_doc_tag(text: &str, start: usize) -> Option<usize> {
     Some(i)
 }
 
-/// Strip non-prose code markup (Doxygen/JSDoc tags, inline backtick code spans, and URLs)
-/// so ASCII markup tokens do not skew script ratios on CJK/non-Latin comments.
+fn try_skip_fenced_code_block(bytes: &[u8], start: usize) -> Option<usize> {
+    let ch = *bytes.get(start)?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let fence_len = bytes[start..].iter().take_while(|&&b| b == ch).count();
+    if fence_len < 3 {
+        return None;
+    }
+    let after_fence = start + fence_len;
+    let line_end = bytes[after_fence..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(bytes.len(), |rel| after_fence + rel);
+    if ch == b'`' && bytes[after_fence..line_end].contains(&b'`') {
+        return None;
+    }
+    if line_end == bytes.len() {
+        return Some(bytes.len());
+    }
+
+    let mut scan = line_end + 1;
+    while scan < bytes.len() {
+        let lp = skip_horizontal_spaces(bytes, scan);
+        let close_len = bytes[lp..].iter().take_while(|&&b| b == ch).count();
+        let close_after = lp + close_len;
+        let close_line_end = bytes[close_after..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |rel| close_after + rel);
+        if close_len >= fence_len
+            && bytes[close_after..close_line_end]
+                .iter()
+                .all(|&b| matches!(b, b' ' | b'\t' | b'\r'))
+        {
+            return Some(if close_line_end < bytes.len() {
+                close_line_end + 1
+            } else {
+                close_line_end
+            });
+        }
+        scan = if close_line_end < bytes.len() {
+            close_line_end + 1
+        } else {
+            bytes.len()
+        };
+    }
+    // Unclosed fenced block extends to end of comment text.
+    Some(bytes.len())
+}
+
+fn try_skip_inline_code_span(bytes: &[u8], start: usize) -> Option<usize> {
+    if *bytes.get(start)? != b'`' {
+        return None;
+    }
+    let open_ticks = bytes[start..].iter().take_while(|&&b| b == b'`').count();
+    let mut j = start + open_ticks;
+    while j < bytes.len() {
+        if matches!(bytes[j], b'\n' | b'\r') {
+            return None;
+        }
+        if bytes[j] == b'`' {
+            let close_ticks = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+            if close_ticks == open_ticks {
+                return (j > start + open_ticks).then_some(j + close_ticks);
+            }
+            j += close_ticks;
+            continue;
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Strip non-prose code markup (fenced code blocks, Doxygen/JSDoc tags, inline backtick code
+/// spans, and URLs) so ASCII markup tokens do not skew script ratios on CJK/non-Latin comments.
 fn strip_non_prose_markup(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
+    let mut at_line_start = true;
     let mut at_token_boundary = true;
     let mut at_url_boundary = true;
 
     while i < bytes.len() {
         let rest = &text[i..];
 
-        // 1. Inline code span on a single line: `foo_bar`
-        if bytes[i] == b'`'
-            && let Some(rel_end) = rest[1..].find(['`', '\n', '\r'])
-            && rest.as_bytes()[1 + rel_end] == b'`'
-        {
-            i += rel_end + 2;
-            out.push(' ');
-            at_token_boundary = true;
+        // 0. Fenced code block (3+ backticks or tildes) at start of line (ignoring indent).
+        if at_line_start {
+            let indented = skip_horizontal_spaces(bytes, i);
+            if let Some(after_fence) = try_skip_fenced_code_block(bytes, indented) {
+                i = after_fence;
+                out.push(' ');
+                at_line_start = true;
+                at_token_boundary = true;
+                at_url_boundary = true;
+                continue;
+            }
+        }
+
+        // 1. Inline code span on a single line (CommonMark single- or multi-backtick).
+        if bytes[i] == b'`' {
+            if let Some(after_code) = try_skip_inline_code_span(bytes, i) {
+                i = after_code;
+                out.push(' ');
+                at_line_start = false;
+                at_token_boundary = true;
+                at_url_boundary = true;
+                continue;
+            }
+            // Skip unmatched backtick run so inner ticks don't falsely open a shorter span.
+            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            out.push_str(&text[i..i + run]);
+            i += run;
+            at_line_start = false;
+            at_token_boundary = false;
             at_url_boundary = true;
             continue;
         }
@@ -176,15 +273,19 @@ fn strip_non_prose_markup(text: &str) -> String {
                 i += 1;
             }
             out.push(' ');
+            at_line_start = false;
             at_token_boundary = true;
             at_url_boundary = true;
             continue;
         }
 
         // 3. Doxygen / JSDoc / Javadoc tag at token boundary: @brief, @param item, \return, ...
-        if at_token_boundary && let Some(after_tag) = try_skip_doc_tag(text, i) {
+        if at_token_boundary
+            && let Some(after_tag) = try_skip_doc_tag(text, i)
+        {
             i = after_tag;
             out.push(' ');
+            at_line_start = false;
             at_token_boundary = true;
             at_url_boundary = true;
             continue;
@@ -193,6 +294,11 @@ fn strip_non_prose_markup(text: &str) -> String {
         if let Some(ch) = rest.chars().next() {
             out.push(ch);
             i += ch.len_utf8();
+            if ch == '\n' {
+                at_line_start = true;
+            } else if !matches!(ch, ' ' | '\t' | '\r') {
+                at_line_start = false;
+            }
             at_token_boundary = ch.is_whitespace() || matches!(ch, '(' | '[' | '<' | '"' | '\'');
             at_url_boundary = !ch.is_ascii_alphanumeric();
         } else {
@@ -235,6 +341,12 @@ impl ScriptCounts {
     }
 
     fn from_text(text: &str) -> Self {
+        let has_markup_trigger = text
+            .bytes()
+            .any(|b| matches!(b, b'`' | b'~' | b'@' | b'\\' | b':'));
+        if !has_markup_trigger {
+            return Self::from_raw(text);
+        }
         let cleaned = strip_non_prose_markup(text);
         let counts = Self::from_raw(&cleaned);
         if counts.total_letters() > 0 {
@@ -257,12 +369,7 @@ impl ScriptCounts {
     }
 }
 
-/// Detect the dominant script/language of `text` locally with zero network calls.
-///
-/// Returns one of `"zh"`, `"ja"`, `"ko"`, `"en"`, `"ru"`, `"ar"`, `"el"`, `"th"`, `"he"`,
-/// or `"und"` when no alphabetic or ideographic characters are present.
-pub fn detect_language(text: &str) -> &'static str {
-    let counts = ScriptCounts::from_text(text);
+fn detect_language_from_counts(counts: &ScriptCounts) -> &'static str {
     let total = counts.total_letters();
     if total == 0 {
         return "und";
@@ -300,6 +407,14 @@ pub fn detect_language(text: &str) -> &'static str {
         .max_by_key(|(count, _)| *count)
         .filter(|(count, _)| *count > 0)
         .map_or("und", |(_, code)| code)
+}
+
+/// Detect the dominant script/language of `text` locally with zero network calls.
+///
+/// Returns one of `"zh"`, `"ja"`, `"ko"`, `"en"`, `"ru"`, `"ar"`, `"el"`, `"th"`, `"he"`,
+/// or `"und"` when no alphabetic or ideographic characters are present.
+pub fn detect_language(text: &str) -> &'static str {
+    detect_language_from_counts(&ScriptCounts::from_text(text))
 }
 
 /// Return the lowercase base language subtag (e.g. `"zh-CN"` -> `"zh"`).
@@ -346,7 +461,7 @@ pub fn is_target_language(text: &str, target: &str) -> bool {
                 && counts.latin > 0
                 && counts.latin * 10 >= total * 7
         }
-        _ => detect_language(text) == target_base,
+        _ => detect_language_from_counts(&counts) == target_base,
     }
 }
 
@@ -361,7 +476,7 @@ pub fn resolve_bidirectional_target(text: &str, target: &str, secondary: &str) -
     }
 }
 
-/// Return `true` when `text` contains no meaningful letters or digits to translate.
+/// Return `true` when `text` contains no alphabetic letters to translate.
 pub fn is_noise_text(text: &str) -> bool {
     !text.chars().any(char::is_alphabetic)
 }
@@ -374,89 +489,137 @@ mod tests {
 
     #[test]
     fn base_lang_normalizes_case_and_delimiters() {
-        assert_eq!(base_lang("zh-CN"), "zh");
-        assert_eq!(base_lang("  ZH_Hant "), "zh");
-        assert_eq!(base_lang("en-US"), "en");
-        assert_eq!(base_lang("ja"), "ja");
-        assert_eq!(base_lang(""), "");
+        assert_eq!(base_lang("zh-CN"), "zh", "zh-CN -> zh");
+        assert_eq!(base_lang("  ZH_Hant "), "zh", "trimmed ZH_Hant -> zh");
+        assert_eq!(base_lang("en-US"), "en", "en-US -> en");
+        assert_eq!(base_lang("ja"), "ja", "ja -> ja");
+        assert_eq!(base_lang(""), "", "empty stays empty");
     }
 
     #[test]
     fn detects_and_matches_all_supported_script_families() {
-        assert_eq!(detect_language("这是中文注释"), "zh");
-        assert!(is_target_language("这是中文注释", "zh-CN"));
-        assert!(is_target_language("這是繁體中文", "zh-TW"));
+        assert_eq!(detect_language("这是中文注释"), "zh", "detect zh");
+        assert!(is_target_language("这是中文注释", "zh-CN"), "match zh-CN");
+        assert!(is_target_language("這是繁體中文", "zh-TW"), "match zh-TW");
 
-        assert_eq!(detect_language("これは日本語のコメントです"), "ja");
-        assert!(is_target_language("これは日本語のコメントです", "ja"));
-        assert!(!is_target_language("これは日本語のコメントです", "zh-CN"));
+        assert_eq!(
+            detect_language("これは日本語のコメントです"),
+            "ja",
+            "detect ja"
+        );
+        assert!(
+            is_target_language("これは日本語のコメントです", "ja"),
+            "match ja"
+        );
+        assert!(
+            !is_target_language("これは日本語のコメントです", "zh-CN"),
+            "ja must not match zh-CN"
+        );
 
-        assert_eq!(detect_language("이것은 한국어 주석입니다"), "ko");
-        assert!(is_target_language("이것은 한국어 주석입니다", "ko"));
+        assert_eq!(detect_language("이것은 한국어 주석입니다"), "ko", "detect ko");
+        assert!(is_target_language("이것은 한국어 주석입니다", "ko"), "match ko");
 
-        assert_eq!(detect_language("Привет мир"), "ru");
-        assert!(is_target_language("Привет мир", "ru"));
-        assert!(is_target_language("Привіт світ", "uk"));
-        assert!(is_target_language("Здравей свят", "bg"));
+        assert_eq!(detect_language("Привет мир"), "ru", "detect ru");
+        assert!(is_target_language("Привет мир", "ru"), "match ru");
+        assert!(is_target_language("Привіт світ", "uk"), "match uk");
+        assert!(is_target_language("Здравей свят", "bg"), "match bg");
 
-        assert_eq!(detect_language("مرحبا بالعالم"), "ar");
-        assert!(is_target_language("مرحبا بالعالم", "ar"));
-        assert!(is_target_language("سلام دنیا", "fa"));
+        assert_eq!(detect_language("مرحبا بالعالم"), "ar", "detect ar");
+        assert!(is_target_language("مرحبا بالعالم", "ar"), "match ar");
+        assert!(is_target_language("سلام دنیا", "fa"), "match fa");
 
-        assert_eq!(detect_language("Καλημέρα κόσμε"), "el");
-        assert!(is_target_language("Καλημέρα κόσμε", "el"));
+        assert_eq!(detect_language("Καλημέρα κόσμε"), "el", "detect el");
+        assert!(is_target_language("Καλημέρα κόσμε", "el"), "match el");
 
-        assert_eq!(detect_language("สวัสดีชาวโลก"), "th");
-        assert!(is_target_language("สวัสดีชาวโลก", "th"));
+        assert_eq!(detect_language("สวัสดีชาวโลก"), "th", "detect th");
+        assert!(is_target_language("สวัสดีชาวโลก", "th"), "match th");
 
-        assert_eq!(detect_language("שלום עולם"), "he");
-        assert!(is_target_language("שלום עולם", "he"));
+        assert_eq!(detect_language("שלום עולם"), "he", "detect he");
+        assert!(is_target_language("שלום עולם", "he"), "match he");
 
-        assert_eq!(detect_language("Hello world"), "en");
-        assert!(is_target_language("Hello world", "en-US"));
-        assert!(!is_target_language("Hello 中文", "en"));
+        assert_eq!(detect_language("Hello world"), "en", "detect en");
+        assert!(is_target_language("Hello world", "en-US"), "match en-US");
+        assert!(
+            !is_target_language("Hello 中文", "en"),
+            "mixed CJK must not match en"
+        );
     }
 
     #[test]
     fn noise_and_empty_inputs_return_und_and_false() {
-        assert!(is_noise_text(""));
-        assert!(is_noise_text("   12345 --- === ()[]{}   "));
-        assert!(!is_noise_text("123a"));
-        assert_eq!(detect_language("12345 --- ==="), "und");
-        assert!(!is_target_language("12345 --- ===", "zh-CN"));
-        assert!(!is_target_language("", "en"));
+        assert!(is_noise_text(""), "empty is noise");
+        assert!(
+            is_noise_text("   12345 --- === ()[]{}   "),
+            "digits and punctuation are noise"
+        );
+        assert!(!is_noise_text("123a"), "contains alphabetic char");
+        assert_eq!(detect_language("12345 --- ==="), "und", "noise is und");
+        assert!(
+            !is_target_language("12345 --- ===", "zh-CN"),
+            "noise never matches zh-CN"
+        );
+        assert!(
+            !is_target_language("", "en"),
+            "empty never matches en"
+        );
     }
 
     #[test]
     fn backslash_doxygen_nested_jsdoc_and_emails_handled_safely() {
         let backslash_doc =
             "\\brief 初始化连接池\n\\param[out] pool_ptr 输出连接池指针\n\\return 是否成功";
-        assert!(is_target_language(backslash_doc, "zh-CN"));
-        assert_eq!(detect_language(backslash_doc), "zh");
+        assert!(
+            is_target_language(backslash_doc, "zh-CN"),
+            "backslash doxygen doc should match zh-CN"
+        );
+        assert_eq!(
+            detect_language(backslash_doc),
+            "zh",
+            "backslash doxygen doc should detect as zh"
+        );
 
         let nested_jsdoc = "@param {Map<string, Array<number>>} indexMap 索引映射\n@returns {Promise<void>} 异步完成";
-        assert!(is_target_language(nested_jsdoc, "zh-CN"));
+        assert!(
+            is_target_language(nested_jsdoc, "zh-CN"),
+            "nested jsdoc should match zh-CN"
+        );
 
         let unclosed_backtick = "don`t skip this English comment";
-        assert_eq!(detect_language(unclosed_backtick), "en");
-        assert!(!is_target_language(unclosed_backtick, "zh-CN"));
+        assert_eq!(
+            detect_language(unclosed_backtick),
+            "en",
+            "unclosed backtick should still detect en"
+        );
+        assert!(
+            !is_target_language(unclosed_backtick, "zh-CN"),
+            "unclosed backtick English must not match zh-CN"
+        );
 
         let email_en = "Contact dev@example.com for support";
-        assert_eq!(detect_language(email_en), "en");
+        assert_eq!(
+            detect_language(email_en),
+            "en",
+            "email in English comment should detect en"
+        );
 
         let url_in_parens = "详见 (https://example.com/a/b/c) 和 <https://example.org/x/y/z>";
-        assert!(is_target_language(url_in_parens, "zh-CN"));
+        assert!(
+            is_target_language(url_in_parens, "zh-CN"),
+            "Chinese comment with URLs should match zh-CN"
+        );
     }
 
     #[test]
     fn bidirectional_target_flips_when_already_in_target() {
         assert_eq!(
             resolve_bidirectional_target("@brief 获取物品数量", "zh-CN", "en"),
-            "en"
+            "en",
+            "Chinese comment flips to secondary language"
         );
         assert_eq!(
             resolve_bidirectional_target("@brief Get item count", "zh-CN", "en"),
-            "zh-CN"
+            "zh-CN",
+            "English comment flips to primary target language"
         );
     }
 }

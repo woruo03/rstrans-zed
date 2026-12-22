@@ -4,7 +4,6 @@ use std::fmt;
 
 use reqwest::Client;
 use rstrans_protocol::config::{BatchConfig, ProviderType, RateLimitConfig};
-use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::EngineError;
@@ -64,30 +63,19 @@ impl Google2Provider {
 
     async fn send_once(
         &self,
-        items: &[String],
-        source_lang: &str,
-        target_lang: &str,
+        serialized: &str,
+        expected_len: usize,
         cancel: &CancellationToken,
     ) -> Result<Vec<String>, EngineError> {
-        let src = if source_lang.trim().is_empty() {
-            "auto"
-        } else {
-            source_lang.trim()
-        };
-        let payload = json!([[items, src, target_lang], "wt_lib"]);
-        let serialized = serde_json::to_string(&payload).map_err(|err| {
-            EngineError::InvalidResponse(format!("failed to serialize google2 payload: {err}"))
-        })?;
-
         let req = self
             .client
             .post(&self.endpoint)
             .header(reqwest::header::CONTENT_TYPE, "application/json+protobuf")
             .header("X-Goog-Api-Key", &self.api_key)
-            .body(serialized);
+            .body(serialized.to_owned());
 
         let body = send_checked_text(req, cancel).await?;
-        parse_google2_response(&body, items.len())
+        parse_google2_response(&body, expected_len)
     }
 }
 
@@ -121,7 +109,7 @@ impl TranslationProvider for Google2Provider {
 
     fn translate_batch<'a>(
         &'a self,
-        items: &'a [String],
+        items: &'a [&'a str],
         source_lang: &'a str,
         target_lang: &'a str,
         _glossary_prompt: Option<&'a str>,
@@ -133,9 +121,22 @@ impl TranslationProvider for Google2Provider {
                 return Ok(Vec::new());
             }
 
-            let first = self
-                .send_once(items, source_lang, target_lang, &cancel)
-                .await;
+            let src = if source_lang.trim().is_empty() {
+                "auto"
+            } else {
+                source_lang.trim()
+            };
+            let tgt = target_lang.trim();
+            // Serialize directly from borrowed tuple once before any retry (zero json! DOM alloc).
+            let serialized = serde_json::to_string(&((items, src, tgt), "wt_lib")).map_err(
+                |err| {
+                    EngineError::InvalidResponse(format!(
+                        "failed to serialize google2 payload: {err}"
+                    ))
+                },
+            )?;
+
+            let first = self.send_once(&serialized, items.len(), &cancel).await;
             match first {
                 Ok(translations) => Ok(translations),
                 // Never retry 429, CAPTCHA, 403, 401, cancellation, or Timeout (which would
@@ -147,8 +148,7 @@ impl TranslationProvider for Google2Provider {
                         () = cancel.cancelled() => return Err(EngineError::Cancelled),
                         () = tokio::time::sleep(TRANSIENT_RETRY_DELAY) => {}
                     }
-                    self.send_once(items, source_lang, target_lang, &cancel)
-                        .await
+                    self.send_once(&serialized, items.len(), &cancel).await
                 }
             }
         })
@@ -168,9 +168,12 @@ fn parse_google2_response(body: &str, expected_len: usize) -> Result<Vec<String>
         })?;
 
     // Alternate nested shape: [[["t1", "s1"], ["t2", "s2"], ...]] (outer.len() == 1, inner.len() == expected_len)
+    // Require all inner elements to be arrays so 1-item [[["你好", "en"]]] is never misparsed
+    // as 2 translations ["你好", "en"].
     if outer.len() == 1
         && let Some(inner) = outer.first_mut().and_then(serde_json::Value::as_array_mut)
         && inner.len() == expected_len
+        && inner.iter().all(serde_json::Value::is_array)
         && let Some(results) = take_google2_entries(inner)
     {
         return Ok(results);

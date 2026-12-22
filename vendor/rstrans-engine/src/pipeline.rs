@@ -16,10 +16,10 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::circuit::{CircuitBreaker, Clock, ProviderEnabled, SystemClock, Transition};
-use crate::dedup::SingleFlight;
+use crate::dedup::{FlightKey, SingleFlight};
 use crate::error::{EngineError, ceil_secs};
 use crate::glossary::Glossary;
-use crate::lang::{is_noise_text, is_target_language};
+use crate::lang::{base_lang, is_noise_text, is_target_language};
 use crate::naming::generate_candidates;
 use crate::protect::{ProtectedText, protect, restore};
 use crate::providers::{
@@ -27,7 +27,7 @@ use crate::providers::{
 };
 use crate::rate_limit::RateLimiter;
 use crate::store::{
-    StoreEntry, StoreKey, TranslationStore, normalize_lang_tag, update_len_prefixed,
+    StoreEntry, StoreKey, TranslationStore, update_len_prefixed, update_len_prefixed_lang,
 };
 
 const STATUS_CHANNEL_CAPACITY: usize = 64;
@@ -54,11 +54,34 @@ impl From<bool> for SkipTargetLang {
     }
 }
 
-struct DispatchContext<'a> {
+struct DispatchContext {
+    source_lang: String,
+    target_lang: String,
+    glossary: Glossary,
+    mode: TranslateMode,
+}
+
+struct CacheLookupContext<'a> {
+    enabled_slots: &'a [ProviderSlot],
     source_lang: &'a str,
     target_lang: &'a str,
-    glossary: &'a Glossary,
+    glossary_hash: &'a str,
     mode: TranslateMode,
+}
+
+struct ChunkExecContext<'a> {
+    slot: &'a ProviderSlot,
+    provider: &'a dyn TranslationProvider,
+    texts: &'a [String],
+    protected_all: &'a [ProtectedText],
+    dispatch: &'a DispatchContext,
+    cancel: &'a CancellationToken,
+}
+
+#[derive(Debug)]
+struct FlightOutput {
+    provider_id: Arc<str>,
+    translations: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,7 +194,7 @@ struct EngineInner {
     state: RwLock<EngineState>,
     store: Arc<dyn TranslationStore>,
     clock: Arc<dyn Clock>,
-    dedup: SingleFlight<Vec<(String, String)>>,
+    dedup: SingleFlight<Arc<FlightOutput>>,
     status_tx: broadcast::Sender<StatusNotification>,
 }
 
@@ -330,12 +353,17 @@ impl TranslationEngine {
         text: &str,
         cancel: CancellationToken,
     ) -> Result<VarNameResponse, EngineError> {
-        let (styles, source_lang) = {
+        let (styles, raw_source) = {
             let state = read_state(&self.inner.state);
             (
                 state.config.edit_assist.var_name_styles.clone(),
                 state.config.languages.source.clone(),
             )
+        };
+        let source_lang = if base_lang(&raw_source) == "en" {
+            "auto".to_owned()
+        } else {
+            raw_source
         };
 
         let mut res = self
@@ -368,7 +396,7 @@ impl TranslationEngine {
     /// Translate a batch of items, returning any Layer-2 cache hits if all providers are cooling down.
     pub async fn translate_batch_partial(
         &self,
-        req: BatchTranslateRequest,
+        mut req: BatchTranslateRequest,
         cancel: CancellationToken,
     ) -> Result<PartialBatchOutcome, EngineError> {
         if cancel.is_cancelled() {
@@ -378,65 +406,64 @@ impl TranslationEngine {
             return Ok(empty_batch_outcome());
         }
 
-        let (source_lang, target_lang, glossary, enabled_slots) = self.snapshot_batch_params(&req);
+        let (source_lang, target_lang, glossary, enabled_slots) =
+            self.snapshot_batch_params(&mut req);
+        let mode = req.mode;
+        let skip_target_lang = req.skip_target_lang;
+        let total_len = req.items.len();
 
-        let mut results: Vec<Option<BatchTranslateItem>> = vec![None; req.items.len()];
-        // Layer 1: Noise & target-language skip.
-        let (unresolved, skipped_count) = filter_skippable(&req, &target_lang, &mut results);
+        let mut raw_items: Vec<Option<String>> = req.items.into_iter().map(Some).collect();
+        let mut results: Vec<Option<BatchTranslateItem>> = vec![None; total_len];
+
+        // Layer 1: Noise & target-language skip (moves skipped strings with zero clone).
+        let (unresolved, skipped_count) =
+            filter_skippable(&mut raw_items, &target_lang, skip_target_lang, &mut results);
 
         if unresolved.is_empty() {
-            return Ok(complete_batch_outcome(
-                results,
-                &req.items,
-                0,
-                0,
-                skipped_count,
-            ));
+            return Ok(complete_batch_outcome(results, 0, 0, skipped_count));
         }
 
         if enabled_slots.is_empty() {
             return Err(EngineError::NoProvidersConfigured);
         }
 
-        // Layer 2: Cache-Before-Circuit with per-provider isolation.
-        let (cache_hits, miss_positions) = self
-            .lookup_cached_items(
-                &enabled_slots,
-                unresolved,
-                &req.items,
-                &source_lang,
-                &target_lang,
-                glossary.hash(),
-                req.mode,
-                &mut results,
-            )
-            .await;
+        // Deduplicate BEFORE Layer-2 cache lookup so duplicate inputs only query store once.
+        let (unique_texts, unresolved_slots, mut unique_counts) =
+            deduplicate_unresolved(&unresolved, &mut raw_items);
 
-        if miss_positions.is_empty() {
-            return Ok(complete_batch_outcome(
-                results,
-                &req.items,
-                cache_hits,
-                0,
-                skipped_count,
-            ));
-        }
-
-        let (unique_texts, miss_slots, mut unique_remaining) =
-            deduplicate_misses(&miss_positions, &req.items);
-        let ctx = DispatchContext {
+        let cache_ctx = CacheLookupContext {
+            enabled_slots: &enabled_slots,
             source_lang: &source_lang,
             target_lang: &target_lang,
-            glossary: &glossary,
-            mode: req.mode,
+            glossary_hash: glossary.hash(),
+            mode,
+        };
+        let mut unique_cached = self.lookup_cached_unique(&cache_ctx, &unique_texts).await;
+        let (miss_texts, miss_slots, cache_hits) = scatter_cache_hits(
+            unique_texts,
+            &mut unique_cached,
+            unresolved_slots,
+            &mut unique_counts,
+            &mut results,
+        );
+
+        if miss_texts.is_empty() {
+            return Ok(complete_batch_outcome(results, cache_hits, 0, skipped_count));
+        }
+
+        let ctx = DispatchContext {
+            source_lang,
+            target_lang,
+            glossary,
+            mode,
         };
 
-        // Layer 3-6: Single-flight (for single unique miss) or chunked ordered failover.
-        let translated_unique = match self
-            .translate_misses(&enabled_slots, unique_texts, &ctx, &cancel)
+        // Layers 3-6: Single-flight deduplication and chunked ordered failover.
+        let flight_out = match self
+            .translate_misses(enabled_slots, miss_texts, ctx, &cancel)
             .await
         {
-            Ok(items) => items,
+            Ok(out) => out,
             Err(EngineError::AllProvidersRateLimited {
                 next_retry_after_secs,
             }) => {
@@ -450,30 +477,11 @@ impl TranslationEngine {
             Err(err) => return Err(err),
         };
 
-        let network_translated = miss_slots.len();
-        let mut translated_slots: Vec<Option<(String, String)>> =
-            translated_unique.into_iter().map(Some).collect();
-        for (idx, u_idx) in miss_slots {
-            let rem = &mut unique_remaining[u_idx];
-            *rem = rem.saturating_sub(1);
-            let pair = if *rem == 0 {
-                translated_slots[u_idx].take()
-            } else {
-                translated_slots[u_idx].clone()
-            };
-            if let Some((text, provider_id)) = pair {
-                results[idx] = Some(BatchTranslateItem {
-                    text,
-                    provider_id,
-                    from_cache: false,
-                    skipped: false,
-                });
-            }
-        }
+        let network_translated =
+            scatter_flight_output(flight_out, &miss_slots, &mut unique_counts, &mut results);
 
         Ok(complete_batch_outcome(
             results,
-            &req.items,
             cache_hits,
             network_translated,
             skipped_count,
@@ -482,16 +490,16 @@ impl TranslationEngine {
 
     fn snapshot_batch_params(
         &self,
-        req: &BatchTranslateRequest,
+        req: &mut BatchTranslateRequest,
     ) -> (String, String, Glossary, Vec<ProviderSlot>) {
         let state = read_state(&self.inner.state);
         let src = req
             .source_lang
-            .clone()
+            .take()
             .unwrap_or_else(|| state.config.languages.source.clone());
         let tgt = req
             .target_lang
-            .clone()
+            .take()
             .unwrap_or_else(|| state.config.languages.target.clone());
         let enabled: Vec<ProviderSlot> = state
             .slots
@@ -521,48 +529,36 @@ impl TranslationEngine {
 
     async fn translate_misses(
         &self,
-        enabled_slots: &[ProviderSlot],
+        enabled_slots: Vec<ProviderSlot>,
         unique_texts: Vec<String>,
-        ctx: &DispatchContext<'_>,
+        ctx: DispatchContext,
         cancel: &CancellationToken,
-    ) -> Result<Vec<(String, String)>, EngineError> {
+    ) -> Result<Arc<FlightOutput>, EngineError> {
         let flight_key = make_flight_key(
-            enabled_slots,
+            &enabled_slots,
             &unique_texts,
-            ctx.source_lang,
-            ctx.target_lang,
+            &ctx.source_lang,
+            &ctx.target_lang,
             ctx.glossary.hash(),
             ctx.mode,
         );
         let engine = self.clone();
-        let src = ctx.source_lang.to_owned();
-        let tgt = ctx.target_lang.to_owned();
-        let glos = ctx.glossary.clone();
-        let mode = ctx.mode;
-        let slots = enabled_slots.to_vec();
-        let texts_owned = unique_texts;
         self.inner
             .dedup
             .execute(flight_key, cancel, move |upstream_cancel| async move {
-                let owned_ctx = DispatchContext {
-                    source_lang: &src,
-                    target_lang: &tgt,
-                    glossary: &glos,
-                    mode,
-                };
                 // `try_provider_chunks` persists each succeeded chunk immediately,
                 // even if all waiters cancel right after the upstream response arrives.
                 let out = engine
-                    .translate_via_providers(&slots, &texts_owned, &owned_ctx, &upstream_cancel)
+                    .translate_via_providers(&enabled_slots, &unique_texts, &ctx, &upstream_cancel)
                     .await?;
-                if out.len() != texts_owned.len() {
+                if out.translations.len() != unique_texts.len() {
                     return Err(EngineError::InvalidResponse(format!(
                         "provider returned {} items for {} unique texts",
-                        out.len(),
-                        texts_owned.len()
+                        out.translations.len(),
+                        unique_texts.len()
                     )));
                 }
-                Ok(out)
+                Ok(Arc::new(out))
             })
             .await
     }
@@ -579,7 +575,7 @@ impl TranslationEngine {
             return Err(EngineError::Cancelled);
         }
 
-        let (target_lang, slots) = {
+        let (raw_target, secondary, slots) = {
             let state = read_state(&self.inner.state);
             let enabled: Vec<ProviderSlot> = state
                 .slots
@@ -587,11 +583,16 @@ impl TranslationEngine {
                 .filter(|slot| slot.enabled == ProviderEnabled::Enabled)
                 .cloned()
                 .collect();
-            (state.config.languages.target.clone(), enabled)
+            (
+                state.config.languages.target.clone(),
+                state.config.languages.secondary.clone(),
+                enabled,
+            )
         };
+        let target_lang = resolve_probe_target_lang(&raw_target, &secondary);
 
         let mut results = Vec::with_capacity(slots.len());
-        let sample = [TEST_PROBE_TEXT.to_owned()];
+        let sample = [TEST_PROBE_TEXT];
 
         for slot in slots {
             if cancel.is_cancelled() {
@@ -626,58 +627,77 @@ impl TranslationEngine {
                 )
                 .await;
             let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-            match outcome {
-                Ok(mut items) => {
-                    if slot.circuit.record_success() != Transition::Unchanged {
-                        self.emit_status();
-                    }
-                    results.push(ProviderTestResult {
-                        id: slot.id.to_string(),
-                        ok: true,
-                        latency_ms,
-                        sample_translation: items.pop(),
-                        error: None,
-                    });
-                }
-                Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
-                Err(err) => {
-                    if let Some(reason) = err.trips_circuit()
-                        && reason.trips_immediately()
-                    {
-                        let transition = slot.circuit.record_failure_with_message(
-                            reason,
-                            err.retry_after(),
-                            err.to_string(),
-                        );
-                        if transition != Transition::Unchanged {
-                            self.emit_status();
-                        }
-                    }
-                    results.push(ProviderTestResult {
-                        id: slot.id.to_string(),
-                        ok: false,
-                        latency_ms,
-                        sample_translation: None,
-                        error: Some(err.to_string()),
-                    });
-                }
-            }
+            results.push(self.record_probe_outcome(&slot, outcome, latency_ms)?);
         }
 
         Ok(ProviderTestResponse { results })
+    }
+
+    fn record_probe_outcome(
+        &self,
+        slot: &ProviderSlot,
+        outcome: Result<Vec<String>, EngineError>,
+        latency_ms: u64,
+    ) -> Result<ProviderTestResult, EngineError> {
+        let normalized = match outcome {
+            Ok(items) if items.is_empty() => Err(EngineError::InvalidResponse(
+                "provider returned empty test response".to_owned(),
+            )),
+            other => other,
+        };
+        match normalized {
+            Ok(mut items) => {
+                if slot.circuit.record_success() != Transition::Unchanged {
+                    self.emit_status();
+                }
+                Ok(ProviderTestResult {
+                    id: slot.id.to_string(),
+                    ok: true,
+                    latency_ms,
+                    sample_translation: items.pop(),
+                    error: None,
+                })
+            }
+            Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
+            Err(err) => {
+                if let Some(reason) = err.trips_circuit()
+                    && reason.trips_immediately()
+                {
+                    let transition = slot.circuit.record_failure_with_message(
+                        reason,
+                        err.retry_after(),
+                        err.to_string(),
+                    );
+                    if transition != Transition::Unchanged {
+                        self.emit_status();
+                    }
+                }
+                Ok(ProviderTestResult {
+                    id: slot.id.to_string(),
+                    ok: false,
+                    latency_ms,
+                    sample_translation: None,
+                    error: Some(err.to_string()),
+                })
+            }
+        }
     }
 
     async fn translate_via_providers(
         &self,
         enabled_slots: &[ProviderSlot],
         texts: &[String],
-        ctx: &DispatchContext<'_>,
+        ctx: &DispatchContext,
         cancel: &CancellationToken,
-    ) -> Result<Vec<(String, String)>, EngineError> {
+    ) -> Result<FlightOutput, EngineError> {
         let mut min_retry_after: Option<u64> = None;
         let mut saw_rate_limit_or_open = false;
         let mut saw_non_rate_limit_err: Option<EngineError> = None;
+
+        // Preserve already-completed chunks across multi-chunk failover so a later provider
+        // only translates the remaining unresolved items.
+        let mut completed: Vec<Option<String>> = vec![None; texts.len()];
+        let mut pending: Vec<usize> = (0..texts.len()).collect();
 
         for slot in enabled_slots {
             if cancel.is_cancelled() {
@@ -685,27 +705,39 @@ impl TranslationEngine {
             }
 
             let Some(provider) = slot.provider.as_ref() else {
-                let err = EngineError::Config(
-                    slot.init_error
-                        .clone()
-                        .unwrap_or_else(|| format!("provider {:?} unavailable", slot.id)),
-                );
-                saw_non_rate_limit_err = Some(err);
+                if saw_non_rate_limit_err.is_none() {
+                    saw_non_rate_limit_err = Some(EngineError::Config(
+                        slot.init_error
+                            .clone()
+                            .unwrap_or_else(|| format!("provider {:?} unavailable", slot.id)),
+                    ));
+                }
                 continue;
             };
 
+            let mut state_batch = PendingBatch {
+                texts,
+                pending: &pending,
+                completed: &mut completed,
+            };
             match self
-                .try_provider_chunks(slot, provider.as_ref(), texts, ctx, cancel)
+                .try_provider_chunks(slot, provider.as_ref(), &mut state_batch, ctx, cancel)
                 .await
             {
-                Ok(items) => {
-                    return Ok(items
+                Ok(()) => {
+                    let translations = completed
                         .into_iter()
-                        .map(|text| (text, slot.id.to_string()))
-                        .collect());
+                        .enumerate()
+                        .map(|(i, opt)| opt.unwrap_or_else(|| texts[i].clone()))
+                        .collect();
+                    return Ok(FlightOutput {
+                        provider_id: Arc::clone(&slot.id),
+                        translations,
+                    });
                 }
                 Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
                 Err(err) => {
+                    pending.retain(|&idx| completed[idx].is_none());
                     if matches!(
                         err,
                         EngineError::RateLimited429 { .. }
@@ -742,14 +774,23 @@ impl TranslationEngine {
         &self,
         slot: &ProviderSlot,
         provider: &dyn TranslationProvider,
-        texts: &[String],
-        ctx: &DispatchContext<'_>,
+        batch: &mut PendingBatch<'_>,
+        ctx: &DispatchContext,
         cancel: &CancellationToken,
-    ) -> Result<Vec<String>, EngineError> {
+    ) -> Result<(), EngineError> {
+        // Fast-check circuit state BEFORE spending CPU on protect().
+        if let Some(retry_after_secs) = slot.circuit.retry_after_secs() {
+            return Err(EngineError::CircuitOpen {
+                provider_id: slot.id.to_string(),
+                retry_after_secs,
+            });
+        }
+
         let style = provider.protection_style();
-        let protected_all: Vec<ProtectedText> = texts
+        let protected_all: Vec<ProtectedText> = batch
+            .pending
             .iter()
-            .map(|text| protect(text, style, ctx.glossary))
+            .map(|&idx| protect(&batch.texts[idx], style, &ctx.glossary))
             .collect();
         let costs: Vec<usize> = protected_all
             .iter()
@@ -757,49 +798,58 @@ impl TranslationEngine {
             .collect();
         let chunks = chunk_indices(&costs, &slot.batch);
 
-        let mut all_restored = Vec::with_capacity(texts.len());
+        let chunk_ctx = ChunkExecContext {
+            slot,
+            provider,
+            texts: batch.texts,
+            protected_all: &protected_all,
+            dispatch: ctx,
+            cancel,
+        };
+
         for chunk in chunks {
+            let chunk_pending_pairs: Vec<(usize, usize)> = chunk
+                .iter()
+                .map(|&pos| (pos, batch.pending[pos]))
+                .collect();
             let chunk_restored = self
-                .execute_and_cache_chunk(slot, provider, &chunk, texts, &protected_all, ctx, cancel)
+                .execute_and_cache_chunk(&chunk_ctx, &chunk_pending_pairs)
                 .await?;
-            all_restored.extend(chunk_restored);
+            for ((_, orig_idx), restored) in chunk_pending_pairs.into_iter().zip(chunk_restored) {
+                batch.completed[orig_idx] = Some(restored);
+            }
         }
 
-        Ok(all_restored)
+        Ok(())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper avoids heap-allocating an argument struct on the hot batch path"
-    )]
-    async fn lookup_cached_items(
+    async fn lookup_cached_unique(
         &self,
-        enabled_slots: &[ProviderSlot],
-        mut unresolved: Vec<usize>,
-        items: &[String],
-        source_lang: &str,
-        target_lang: &str,
-        glossary_hash: &str,
-        mode: TranslateMode,
-        results: &mut [Option<BatchTranslateItem>],
-    ) -> (usize, Vec<usize>) {
-        // Probe enabled providers in priority order; hits ALWAYS return even when all breakers are Open.
-        let mut cache_hits = 0usize;
-        for slot in enabled_slots {
+        ctx: &CacheLookupContext<'_>,
+        unique_texts: &[String],
+    ) -> Vec<Option<(String, Arc<str>)>> {
+        let mut resolved: Vec<Option<(String, Arc<str>)>> = vec![None; unique_texts.len()];
+        let mut unresolved: Vec<usize> = (0..unique_texts.len()).collect();
+
+        // Probe runnable enabled providers in priority order; hits ALWAYS return even when Open.
+        for slot in ctx.enabled_slots {
             if unresolved.is_empty() {
                 break;
             }
+            if slot.provider.is_none() {
+                continue;
+            }
             let keys: Vec<StoreKey> = unresolved
                 .iter()
-                .map(|&idx| {
+                .map(|&u_idx| {
                     make_store_key(
                         &slot.id,
                         &slot.fingerprint,
-                        &items[idx],
-                        source_lang,
-                        target_lang,
-                        glossary_hash,
-                        mode,
+                        &unique_texts[u_idx],
+                        ctx.source_lang,
+                        ctx.target_lang,
+                        ctx.glossary_hash,
+                        ctx.mode,
                     )
                 })
                 .collect();
@@ -816,150 +866,105 @@ impl TranslationEngine {
             };
             let mut cached_iter = cached.into_iter();
             let mut still_missing = Vec::with_capacity(unresolved.len());
-            for idx in unresolved {
+            for u_idx in unresolved {
                 if let Some(hit) = cached_iter.next().flatten() {
-                    results[idx] = Some(BatchTranslateItem {
-                        text: hit,
-                        provider_id: slot.id.to_string(),
-                        from_cache: true,
-                        skipped: false,
-                    });
-                    cache_hits += 1;
+                    resolved[u_idx] = Some((hit, Arc::clone(&slot.id)));
                 } else {
-                    still_missing.push(idx);
+                    still_missing.push(u_idx);
                 }
             }
             unresolved = still_missing;
         }
-        (cache_hits, unresolved)
+        resolved
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper avoids cloning per-chunk slices on the hot translation path"
-    )]
     async fn execute_and_cache_chunk(
         &self,
-        slot: &ProviderSlot,
-        provider: &dyn TranslationProvider,
-        chunk: &[usize],
-        texts: &[String],
-        protected_all: &[ProtectedText],
-        ctx: &DispatchContext<'_>,
-        cancel: &CancellationToken,
+        ctx: &ChunkExecContext<'_>,
+        chunk_pairs: &[(usize, usize)],
     ) -> Result<Vec<String>, EngineError> {
         match self
-            .execute_chunk_once(
-                slot,
-                provider,
-                chunk,
-                texts,
-                protected_all,
-                ctx,
-                cancel,
-                OpenAiBatchPolicy::AllowSingleFallback,
-            )
+            .execute_chunk_once(ctx, chunk_pairs, OpenAiBatchPolicy::AllowSingleFallback)
             .await
         {
             Ok(restored) => Ok(restored),
             Err(ChunkFailure::RetrySingleItems(msg)) => {
-                self.fallback_openai_chunk(
-                    slot,
-                    provider,
-                    chunk,
-                    texts,
-                    protected_all,
-                    ctx,
-                    cancel,
-                    &msg,
-                )
-                .await
+                self.fallback_openai_chunk(ctx, chunk_pairs, &msg).await
             }
             Err(ChunkFailure::Fatal(err)) => Err(err),
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper shares circuit/limiter/cache logic between batch and single-item fallback"
-    )]
     async fn execute_chunk_once(
         &self,
-        slot: &ProviderSlot,
-        provider: &dyn TranslationProvider,
-        chunk: &[usize],
-        texts: &[String],
-        protected_all: &[ProtectedText],
-        ctx: &DispatchContext<'_>,
-        cancel: &CancellationToken,
+        ctx: &ChunkExecContext<'_>,
+        chunk_pairs: &[(usize, usize)],
         openai_policy: OpenAiBatchPolicy,
     ) -> Result<Vec<String>, ChunkFailure> {
-        let permit = slot.circuit.acquire().map_err(|retry_after_secs| {
+        let permit = ctx.slot.circuit.acquire().map_err(|retry_after_secs| {
             ChunkFailure::Fatal(EngineError::CircuitOpen {
-                provider_id: slot.id.to_string(),
+                provider_id: ctx.slot.id.to_string(),
                 retry_after_secs,
             })
         })?;
 
         // Keep the circuit permit alive across the rate-limit wait and HTTP request.
         // Dropping on cancellation automatically releases HalfOpen probe_in_flight.
-        let rl_permit = slot
+        let rl_permit = ctx
+            .slot
             .limiter
-            .acquire(cancel)
+            .acquire(ctx.cancel)
             .await
             .map_err(ChunkFailure::Fatal)?;
 
-        let chunk_masked: Vec<String> = chunk
+        let chunk_masked: Vec<&str> = chunk_pairs
             .iter()
-            .map(|&i| protected_all[i].masked.clone())
+            .map(|&(pos, _)| ctx.protected_all[pos].masked.as_str())
             .collect();
-        let chunk_raw_refs: Vec<&str> = chunk.iter().map(|&i| texts[i].as_str()).collect();
-        let glossary_prompt = if provider.provider_type() == ProviderType::OpenaiCompatible {
-            ctx.glossary.format_prompt_fragment(&chunk_raw_refs)
+        let glossary_prompt = if ctx.provider.provider_type() == ProviderType::OpenaiCompatible {
+            let chunk_raw_refs: Vec<&str> = chunk_pairs
+                .iter()
+                .map(|&(_, orig_idx)| ctx.texts[orig_idx].as_str())
+                .collect();
+            ctx.dispatch.glossary.format_prompt_fragment(&chunk_raw_refs)
         } else {
             None
         };
 
-        let outcome = provider
+        let outcome = ctx
+            .provider
             .translate_batch(
                 &chunk_masked,
-                ctx.source_lang,
-                ctx.target_lang,
+                &ctx.dispatch.source_lang,
+                &ctx.dispatch.target_lang,
                 glossary_prompt.as_deref(),
-                ctx.mode,
-                cancel.clone(),
+                ctx.dispatch.mode,
+                ctx.cancel.clone(),
             )
             .await;
 
         match outcome {
             Ok(translated_chunk) => {
-                if translated_chunk.len() != chunk.len() {
+                if translated_chunk.len() != chunk_pairs.len() {
                     let err = EngineError::InvalidResponse(format!(
                         "provider {:?} returned {} items for chunk of {}",
-                        slot.id,
+                        ctx.slot.id,
                         translated_chunk.len(),
-                        chunk.len()
+                        chunk_pairs.len()
                     ));
-                    self.record_permit_failure(slot, permit, &err);
+                    self.record_permit_failure(ctx.slot, permit, &err);
                     return Err(ChunkFailure::Fatal(err));
                 }
 
-                self.record_permit_success(slot, permit);
+                self.record_permit_success(ctx.slot, permit);
                 Ok(self
-                    .restore_and_cache_chunk(
-                        slot,
-                        chunk,
-                        translated_chunk,
-                        texts,
-                        protected_all,
-                        ctx,
-                    )
+                    .restore_and_cache_chunk(ctx, chunk_pairs, translated_chunk)
                     .await)
             }
             Err(EngineError::InvalidResponse(msg))
                 if openai_policy == OpenAiBatchPolicy::AllowSingleFallback
-                    && provider.provider_type() == ProviderType::OpenaiCompatible
-                    && chunk.len() > 1 =>
+                    && ctx.provider.provider_type() == ProviderType::OpenaiCompatible
+                    && chunk_pairs.len() > 1 =>
             {
                 drop(permit);
                 drop(rl_permit);
@@ -970,7 +975,7 @@ impl TranslationEngine {
                 Err(ChunkFailure::Fatal(EngineError::Cancelled))
             }
             Err(err) => {
-                self.record_permit_failure(slot, permit, &err);
+                self.record_permit_failure(ctx.slot, permit, &err);
                 Err(ChunkFailure::Fatal(err))
             }
         }
@@ -1000,41 +1005,23 @@ impl TranslationEngine {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper mirrors execute_and_cache_chunk without extra heap wrapper"
-    )]
     async fn fallback_openai_chunk(
         &self,
-        slot: &ProviderSlot,
-        provider: &dyn TranslationProvider,
-        chunk: &[usize],
-        texts: &[String],
-        protected_all: &[ProtectedText],
-        ctx: &DispatchContext<'_>,
-        cancel: &CancellationToken,
+        ctx: &ChunkExecContext<'_>,
+        chunk_pairs: &[(usize, usize)],
         msg: &str,
     ) -> Result<Vec<String>, EngineError> {
         tracing::warn!(
-            provider = %slot.id,
+            provider = %ctx.slot.id,
             error = %msg,
-            batch_len = chunk.len(),
+            batch_len = chunk_pairs.len(),
             "openai batch JSON mismatch; retrying items individually through limiter"
         );
-        let mut restored_all = Vec::with_capacity(chunk.len());
-        for &item_idx in chunk {
-            let single_chunk = [item_idx];
+        let mut restored_all = Vec::with_capacity(chunk_pairs.len());
+        for &pair in chunk_pairs {
+            let single = [pair];
             let one = self
-                .execute_chunk_once(
-                    slot,
-                    provider,
-                    &single_chunk,
-                    texts,
-                    protected_all,
-                    ctx,
-                    cancel,
-                    OpenAiBatchPolicy::NoFallback,
-                )
+                .execute_chunk_once(ctx, &single, OpenAiBatchPolicy::NoFallback)
                 .await
                 .map_err(|failure| match failure {
                     ChunkFailure::Fatal(err) => err,
@@ -1047,44 +1034,39 @@ impl TranslationEngine {
 
     async fn restore_and_cache_chunk(
         &self,
-        slot: &ProviderSlot,
-        chunk: &[usize],
+        ctx: &ChunkExecContext<'_>,
+        chunk_pairs: &[(usize, usize)],
         translated_chunk: Vec<String>,
-        texts: &[String],
-        protected_all: &[ProtectedText],
-        ctx: &DispatchContext<'_>,
     ) -> Vec<String> {
-        let mut chunk_restored = Vec::with_capacity(chunk.len());
-        let mut chunk_entries = Vec::with_capacity(chunk.len());
-        for (&idx, raw_translated) in chunk.iter().zip(translated_chunk) {
-            let restored = restore(&protected_all[idx], &raw_translated);
+        let mut chunk_restored = Vec::with_capacity(chunk_pairs.len());
+        let mut chunk_entries = Vec::with_capacity(chunk_pairs.len());
+        for (&(pos, orig_idx), raw_translated) in chunk_pairs.iter().zip(translated_chunk) {
+            let restored = restore(&ctx.protected_all[pos], &raw_translated);
             if !restored.missing_tokens.is_empty() {
                 tracing::debug!(
-                    provider = %slot.id,
+                    provider = %ctx.slot.id,
                     missing = ?restored.missing_tokens,
                     "some protected tokens were missing in provider output"
                 );
             }
             chunk_entries.push(StoreEntry {
                 key: make_store_key(
-                    &slot.id,
-                    &slot.fingerprint,
-                    &texts[idx],
-                    ctx.source_lang,
-                    ctx.target_lang,
-                    ctx.glossary.hash(),
-                    ctx.mode,
+                    &ctx.slot.id,
+                    &ctx.slot.fingerprint,
+                    &ctx.texts[orig_idx],
+                    &ctx.dispatch.source_lang,
+                    &ctx.dispatch.target_lang,
+                    ctx.dispatch.glossary.hash(),
+                    ctx.dispatch.mode,
                 ),
                 translation: restored.text.clone(),
-                provider_id: slot.id.to_string(),
             });
             chunk_restored.push(restored.text);
         }
-        // Persist each completed chunk immediately so a later chunk hitting 429
-        // never discards earlier successful translations.
-        if let Err(err) = self.inner.store.put_batch(&chunk_entries).await {
+        // Persist each completed chunk immediately (owned Vec, zero clone inside store).
+        if let Err(err) = self.inner.store.put_batch(chunk_entries).await {
             tracing::warn!(
-                provider = %slot.id,
+                provider = %ctx.slot.id,
                 error = %err,
                 "failed to persist translated chunk to cache"
             );
@@ -1096,6 +1078,111 @@ impl TranslationEngine {
         let notification = self.status_snapshot();
         let _ = self.inner.status_tx.send(notification);
     }
+}
+
+struct PendingBatch<'a> {
+    texts: &'a [String],
+    pending: &'a [usize],
+    completed: &'a mut [Option<String>],
+}
+
+fn resolve_probe_target_lang(raw_target: &str, secondary: &str) -> String {
+    if base_lang(raw_target) == "en" {
+        let sec_trimmed = secondary.trim();
+        if !sec_trimmed.is_empty() && base_lang(sec_trimmed) != "en" {
+            sec_trimmed.to_owned()
+        } else {
+            "zh-CN".to_owned()
+        }
+    } else {
+        raw_target.to_owned()
+    }
+}
+
+fn scatter_cache_hits(
+    unique_texts: Vec<String>,
+    unique_cached: &mut [Option<(String, Arc<str>)>],
+    unresolved_slots: Vec<(usize, usize)>,
+    unique_counts: &mut [usize],
+    results: &mut [Option<BatchTranslateItem>],
+) -> (Vec<String>, Vec<(usize, usize, usize)>, usize) {
+    let mut miss_texts = Vec::new();
+    let mut u_to_miss: Vec<Option<usize>> = vec![None; unique_texts.len()];
+    for (u_idx, text) in unique_texts.into_iter().enumerate() {
+        if unique_cached[u_idx].is_none() {
+            u_to_miss[u_idx] = Some(miss_texts.len());
+            miss_texts.push(text);
+        }
+    }
+
+    let mut cache_hits = 0usize;
+    let mut miss_slots = Vec::with_capacity(unresolved_slots.len());
+    for (orig_idx, u_idx) in unresolved_slots {
+        if let Some(m_idx) = u_to_miss[u_idx] {
+            miss_slots.push((orig_idx, m_idx, u_idx));
+        } else {
+            let rem = &mut unique_counts[u_idx];
+            *rem = rem.saturating_sub(1);
+            let hit = if *rem == 0 {
+                unique_cached[u_idx].take()
+            } else {
+                unique_cached[u_idx].clone()
+            };
+            if let Some((text, provider_id)) = hit {
+                results[orig_idx] = Some(BatchTranslateItem {
+                    text,
+                    provider_id: provider_id.to_string(),
+                    from_cache: true,
+                    skipped: false,
+                });
+                cache_hits += 1;
+            }
+        }
+    }
+    (miss_texts, miss_slots, cache_hits)
+}
+
+fn scatter_flight_output(
+    flight_out: Arc<FlightOutput>,
+    miss_slots: &[(usize, usize, usize)],
+    unique_counts: &mut [usize],
+    results: &mut [Option<BatchTranslateItem>],
+) -> usize {
+    let (provider_id, mut translated_slots) = match Arc::try_unwrap(flight_out) {
+        Ok(owned) => (
+            owned.provider_id,
+            owned.translations.into_iter().map(Some).collect::<Vec<_>>(),
+        ),
+        Err(shared) => (
+            Arc::clone(&shared.provider_id),
+            shared
+                .translations
+                .iter()
+                .cloned()
+                .map(Some)
+                .collect::<Vec<_>>(),
+        ),
+    };
+    let provider_id_str = provider_id.as_ref();
+
+    for &(orig_idx, m_idx, u_idx) in miss_slots {
+        let rem = &mut unique_counts[u_idx];
+        *rem = rem.saturating_sub(1);
+        let text_opt = if *rem == 0 {
+            translated_slots[m_idx].take()
+        } else {
+            translated_slots[m_idx].clone()
+        };
+        if let Some(text) = text_opt {
+            results[orig_idx] = Some(BatchTranslateItem {
+                text,
+                provider_id: provider_id_str.to_owned(),
+                from_cache: false,
+                skipped: false,
+            });
+        }
+    }
+    miss_slots.len()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1128,8 +1215,8 @@ fn build_slots(
                     .as_ref()
                     .map_or_else(BatchConfig::default, |p| p.default_batch())
             });
-            if prov_cfg.r#type == ProviderType::Google {
-                batch.max_items = 1;
+            if let Some(cap) = prev_slot.provider.as_ref().and_then(|p| p.max_items_cap()) {
+                batch.max_items = cap;
             }
             let rl_cfg = prov_cfg.rate_limit.clone().unwrap_or_else(|| {
                 prev_slot
@@ -1196,9 +1283,9 @@ fn build_provider_runtime(
                 .batch
                 .clone()
                 .unwrap_or_else(|| provider.default_batch());
-            if prov_cfg.r#type == ProviderType::Google {
-                // Enforce one GET item per rate-limit token and circuit permit.
-                batch.max_items = 1;
+            if let Some(cap) = provider.max_items_cap() {
+                // Enforce hard single-item cap (e.g. Google GET, Bing WebV3) per token & permit.
+                batch.max_items = cap;
             }
             let rl_cfg = prov_cfg
                 .rate_limit
@@ -1212,10 +1299,7 @@ fn build_provider_runtime(
             )
         }
         Err(err) => {
-            let mut batch = prov_cfg.batch.clone().unwrap_or_default();
-            if prov_cfg.r#type == ProviderType::Google {
-                batch.max_items = 1;
-            }
+            let batch = prov_cfg.batch.clone().unwrap_or_default();
             let rl_cfg = prov_cfg.rate_limit.clone().unwrap_or_default();
             (
                 None,
@@ -1254,7 +1338,7 @@ fn make_flight_key(
     target_lang: &str,
     glossary_hash: &str,
     mode: TranslateMode,
-) -> String {
+) -> FlightKey {
     let mut hasher = blake3::Hasher::new();
     let slot_count = u64::try_from(enabled_slots.len()).unwrap_or(u64::MAX);
     hasher.update(&slot_count.to_le_bytes());
@@ -1262,8 +1346,8 @@ fn make_flight_key(
         update_len_prefixed(&mut hasher, slot.id.as_bytes());
         update_len_prefixed(&mut hasher, slot.fingerprint.as_bytes());
     }
-    update_len_prefixed(&mut hasher, normalize_lang_tag(source_lang).as_bytes());
-    update_len_prefixed(&mut hasher, normalize_lang_tag(target_lang).as_bytes());
+    update_len_prefixed_lang(&mut hasher, source_lang);
+    update_len_prefixed_lang(&mut hasher, target_lang);
     update_len_prefixed(&mut hasher, glossary_hash.as_bytes());
     update_len_prefixed(&mut hasher, mode.as_str().as_bytes());
     let text_count = u64::try_from(unique_texts.len()).unwrap_or(u64::MAX);
@@ -1271,7 +1355,7 @@ fn make_flight_key(
     for text in unique_texts {
         update_len_prefixed(&mut hasher, text.as_bytes());
     }
-    hasher.finalize().to_hex().to_string()
+    *hasher.finalize().as_bytes()
 }
 
 fn chunk_indices(item_costs: &[usize], batch: &BatchConfig) -> Vec<Vec<usize>> {
@@ -1304,22 +1388,28 @@ fn build_status_notification(items: Vec<(ProviderStatus, SlotAvailability)>) -> 
         .filter(|(p, _)| p.enabled)
         .map(|(p, avail)| (p, *avail))
         .collect();
-    let all_cooling = !enabled.is_empty()
-        && enabled.iter().all(|(p, _)| {
+    let runnable_enabled: Vec<&ProviderStatus> = enabled
+        .iter()
+        .filter(|(_, avail)| *avail == SlotAvailability::Runnable)
+        .map(|(p, _)| *p)
+        .collect();
+    let all_cooling = !runnable_enabled.is_empty()
+        && runnable_enabled.iter().all(|p| {
             p.state == CircuitBreakerStateKind::Open && p.retry_after_secs.is_some_and(|s| s > 0)
         });
     let next_retry_after_secs = if all_cooling {
-        enabled.iter().filter_map(|(p, _)| p.retry_after_secs).min()
+        runnable_enabled
+            .iter()
+            .filter_map(|p| p.retry_after_secs)
+            .min()
     } else {
         None
     };
     // Skip providers that failed to initialize (e.g. missing API key) when reporting active provider.
-    let active_provider_id = enabled
+    let active_provider_id = runnable_enabled
         .iter()
-        .find(|(p, avail)| {
-            *avail == SlotAvailability::Runnable && p.state != CircuitBreakerStateKind::Open
-        })
-        .map(|(p, _)| p.id.clone());
+        .find(|p| p.state != CircuitBreakerStateKind::Open)
+        .map(|p| p.id.clone());
 
     let summary = if enabled.is_empty() {
         Some("No enabled translation providers".to_owned())
@@ -1354,52 +1444,47 @@ fn empty_batch_outcome() -> PartialBatchOutcome {
 
 fn complete_batch_outcome(
     results: Vec<Option<BatchTranslateItem>>,
-    originals: &[String],
     cache_hits: usize,
     network_translated: usize,
     skipped_count: usize,
 ) -> PartialBatchOutcome {
+    let items = results
+        .into_iter()
+        .map(|opt| {
+            opt.unwrap_or_else(|| BatchTranslateItem {
+                text: String::new(),
+                provider_id: "skip".to_owned(),
+                from_cache: false,
+                skipped: true,
+            })
+        })
+        .collect();
     PartialBatchOutcome::Complete(BatchTranslateResult {
-        items: finalize_items(results, originals),
+        items,
         cache_hits,
         network_translated,
         skipped_count,
     })
 }
 
-fn finalize_items(
-    results: Vec<Option<BatchTranslateItem>>,
-    originals: &[String],
-) -> Vec<BatchTranslateItem> {
-    results
-        .into_iter()
-        .zip(originals.iter())
-        .map(|(opt, orig)| {
-            opt.unwrap_or_else(|| BatchTranslateItem {
-                text: orig.clone(),
-                provider_id: "skip".to_owned(),
-                from_cache: false,
-                skipped: true,
-            })
-        })
-        .collect()
-}
-
 fn filter_skippable(
-    req: &BatchTranslateRequest,
+    raw_items: &mut [Option<String>],
     target_lang: &str,
+    skip_target_lang: SkipTargetLang,
     results: &mut [Option<BatchTranslateItem>],
 ) -> (Vec<usize>, usize) {
-    let mut unresolved = Vec::with_capacity(req.items.len());
+    let mut unresolved = Vec::with_capacity(raw_items.len());
     let mut skipped_count = 0usize;
 
-    for (idx, text) in req.items.iter().enumerate() {
-        if is_noise_text(text)
-            || (req.skip_target_lang == SkipTargetLang::Enabled
-                && is_target_language(text, target_lang))
-        {
+    for (idx, slot) in raw_items.iter_mut().enumerate() {
+        let should_skip = slot.as_deref().is_some_and(|text| {
+            is_noise_text(text)
+                || (skip_target_lang == SkipTargetLang::Enabled
+                    && is_target_language(text, target_lang))
+        });
+        if should_skip {
             results[idx] = Some(BatchTranslateItem {
-                text: text.clone(),
+                text: slot.take().unwrap_or_default(),
                 provider_id: "skip".to_owned(),
                 from_cache: false,
                 skipped: true,
@@ -1413,41 +1498,46 @@ fn filter_skippable(
     (unresolved, skipped_count)
 }
 
-fn deduplicate_misses(
-    miss_positions: &[usize],
-    items: &[String],
+fn deduplicate_unresolved(
+    unresolved: &[usize],
+    raw_items: &mut [Option<String>],
 ) -> (Vec<String>, Vec<(usize, usize)>, Vec<usize>) {
-    let cap = miss_positions.len();
-    let mut unique_texts: Vec<String> = Vec::with_capacity(cap);
-    let mut text_to_unique: HashMap<&str, usize> = HashMap::with_capacity(cap);
-    let mut miss_slots: Vec<(usize, usize)> = Vec::with_capacity(cap);
-    let mut unique_counts: Vec<usize> = Vec::with_capacity(cap);
+    let cap = unresolved.len();
+    let mut first_indices: Vec<usize> = Vec::with_capacity(cap);
+    let mut slots: Vec<(usize, usize)> = Vec::with_capacity(cap);
+    let mut counts: Vec<usize> = Vec::with_capacity(cap);
 
-    for &orig_idx in miss_positions {
-        let text = items[orig_idx].as_str();
-        let u_idx = if let Some(&existing) = text_to_unique.get(text) {
-            unique_counts[existing] += 1;
-            existing
-        } else {
-            let next = unique_texts.len();
-            text_to_unique.insert(text, next);
-            unique_texts.push(text.to_owned());
-            unique_counts.push(1);
-            next
-        };
-        miss_slots.push((orig_idx, u_idx));
+    {
+        let mut text_to_unique: HashMap<&str, usize> = HashMap::with_capacity(cap);
+        for &orig_idx in unresolved {
+            let text = raw_items[orig_idx].as_deref().unwrap_or_default();
+            let u_idx = if let Some(&existing) = text_to_unique.get(text) {
+                counts[existing] += 1;
+                existing
+            } else {
+                let next = first_indices.len();
+                text_to_unique.insert(text, next);
+                first_indices.push(orig_idx);
+                counts.push(1);
+                next
+            };
+            slots.push((orig_idx, u_idx));
+        }
     }
-    (unique_texts, miss_slots, unique_counts)
+
+    let unique_texts: Vec<String> = first_indices
+        .into_iter()
+        .map(|idx| raw_items[idx].take().unwrap_or_default())
+        .collect();
+    (unique_texts, slots, counts)
 }
 
 fn read_state<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-    lock.read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    lock.read().expect("engine state lock poisoned")
 }
 
 fn write_state<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
-    lock.write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    lock.write().expect("engine state lock poisoned")
 }
 
 #[cfg(test)]
@@ -1455,16 +1545,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deduplicate_misses_tracks_unique_texts_slots_and_reference_counts() {
-        let items: Vec<String> = [
+    fn deduplicate_unresolved_tracks_unique_texts_slots_and_reference_counts() {
+        let mut raw_items: Vec<Option<String>> = [
             "alpha", "skip1", "beta", "skip2", "alpha", "gamma", "skip3", "alpha",
         ]
         .into_iter()
-        .map(str::to_owned)
+        .map(|s| Some(s.to_owned()))
         .collect();
-        let miss_positions = [0, 2, 4, 5, 7];
+        let unresolved = [0, 2, 4, 5, 7];
 
-        let (unique, slots, counts) = deduplicate_misses(&miss_positions, &items);
+        let (unique, slots, counts) = deduplicate_unresolved(&unresolved, &mut raw_items);
         assert_eq!(
             unique,
             vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()],
@@ -1484,20 +1574,15 @@ mod tests {
 
     #[test]
     fn filter_skippable_marks_noise_and_target_language_items() {
-        let req = BatchTranslateRequest {
-            items: vec![
-                "   ".to_owned(),
-                "/// 12345".to_owned(),
-                "@brief 获取物品数量".to_owned(),
-                "Reset state to empty".to_owned(),
-            ],
-            source_lang: Some("auto".to_owned()),
-            target_lang: Some("zh-CN".to_owned()),
-            skip_target_lang: SkipTargetLang::Enabled,
-            mode: TranslateMode::Standard,
-        };
-        let mut results = vec![None; req.items.len()];
-        let (unresolved, skipped_count) = filter_skippable(&req, "zh-CN", &mut results);
+        let mut raw_items: Vec<Option<String>> = vec![
+            Some("   ".to_owned()),
+            Some("/// 12345".to_owned()),
+            Some("@brief 获取物品数量".to_owned()),
+            Some("Reset state to empty".to_owned()),
+        ];
+        let mut results = vec![None; raw_items.len()];
+        let (unresolved, skipped_count) =
+            filter_skippable(&mut raw_items, "zh-CN", SkipTargetLang::Enabled, &mut results);
 
         assert_eq!(
             unresolved,

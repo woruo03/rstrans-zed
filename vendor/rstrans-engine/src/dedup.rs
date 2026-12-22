@@ -16,6 +16,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::EngineError;
 
+/// Fixed-size BLAKE3 digest key used by [`SingleFlight`].
+pub type FlightKey = [u8; 32];
+
 struct Flight<V> {
     tx: watch::Sender<Option<Result<V, EngineError>>>,
     waiters: AtomicUsize,
@@ -32,8 +35,8 @@ impl<V> fmt::Debug for Flight<V> {
 }
 
 struct TaskCleanupGuard<V> {
-    key: String,
-    map: Arc<DashMap<String, Arc<Flight<V>>>>,
+    key: FlightKey,
+    map: Arc<DashMap<FlightKey, Arc<Flight<V>>>>,
     flight: Arc<Flight<V>>,
     completed: bool,
 }
@@ -43,8 +46,9 @@ impl<V> Drop for TaskCleanupGuard<V> {
         if self.completed {
             return;
         }
-        // Task panicked or was aborted before delivering a result: notify waiters and evict
-        // so the key is never poisoned.
+        // Evict before publishing so newly arriving callers never join an aborted flight.
+        self.map
+            .remove_if(&self.key, |_, current| Arc::ptr_eq(current, &self.flight));
         let _ = self.flight.tx.send_if_modified(|slot| {
             if slot.is_none() {
                 *slot = Some(Err(EngineError::InvalidResponse(
@@ -55,19 +59,17 @@ impl<V> Drop for TaskCleanupGuard<V> {
                 false
             }
         });
-        self.map
-            .remove_if(&self.key, |_, current| Arc::ptr_eq(current, &self.flight));
     }
 }
 
-struct WaiterGuard<V> {
-    key: String,
-    map: Arc<DashMap<String, Arc<Flight<V>>>>,
+struct WaiterGuard<'a, V> {
+    key: FlightKey,
+    map: &'a DashMap<FlightKey, Arc<Flight<V>>>,
     flight: Arc<Flight<V>>,
     completed: bool,
 }
 
-impl<V> Drop for WaiterGuard<V> {
+impl<V> Drop for WaiterGuard<'_, V> {
     fn drop(&mut self) {
         if self.completed {
             return;
@@ -86,10 +88,10 @@ impl<V> Drop for WaiterGuard<V> {
     }
 }
 
-/// Deduplicates concurrent async operations keyed by `String`.
+/// Deduplicates concurrent async operations keyed by a `Copy` 32-byte BLAKE3 digest.
 #[derive(Debug)]
 pub struct SingleFlight<V> {
-    flights: Arc<DashMap<String, Arc<Flight<V>>>>,
+    flights: Arc<DashMap<FlightKey, Arc<Flight<V>>>>,
 }
 
 impl<V> Clone for SingleFlight<V> {
@@ -120,7 +122,7 @@ impl<V: Clone + Send + Sync + 'static> SingleFlight<V> {
     /// the token passed to `work` is cancelled.
     pub async fn execute<F, Fut>(
         &self,
-        key: String,
+        key: FlightKey,
         cancel: &CancellationToken,
         work: F,
     ) -> Result<V, EngineError>
@@ -132,7 +134,7 @@ impl<V: Clone + Send + Sync + 'static> SingleFlight<V> {
             return Err(EngineError::Cancelled);
         }
 
-        let (flight, is_leader) = match self.flights.entry(key.clone()) {
+        let (flight, is_leader) = match self.flights.entry(key) {
             Entry::Occupied(existing) => {
                 let entry = Arc::clone(existing.get());
                 entry.waiters.fetch_add(1, Ordering::AcqRel);
@@ -153,29 +155,31 @@ impl<V: Clone + Send + Sync + 'static> SingleFlight<V> {
         let mut rx = flight.tx.subscribe();
         if is_leader {
             let task_map = Arc::clone(&self.flights);
-            let task_key = key.clone();
             let task_flight = Arc::clone(&flight);
             let upstream_cancel = flight.upstream_cancel.clone();
             tokio::spawn(async move {
                 let mut cleanup = TaskCleanupGuard {
-                    key: task_key,
+                    key,
                     map: task_map,
                     flight: task_flight,
                     completed: false,
                 };
                 let result = work(upstream_cancel).await;
                 cleanup.completed = true;
+                // Evict from the map BEFORE publishing so new arrivals never join a finished error flight.
+                cleanup
+                    .map
+                    .remove_if(&cleanup.key, |_, current| {
+                        Arc::ptr_eq(current, &cleanup.flight)
+                    });
                 let _ = cleanup.flight.tx.send(Some(result));
-                cleanup.map.remove_if(&cleanup.key, |_, current| {
-                    Arc::ptr_eq(current, &cleanup.flight)
-                });
             });
         }
 
         let mut guard = WaiterGuard {
             key,
-            map: Arc::clone(&self.flights),
-            flight: Arc::clone(&flight),
+            map: &self.flights,
+            flight,
             completed: false,
         };
 
@@ -202,6 +206,10 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::Notify;
 
+    fn key(label: &str) -> FlightKey {
+        *blake3::hash(label.as_bytes()).as_bytes()
+    }
+
     #[tokio::test]
     async fn concurrent_callers_share_single_upstream_execution() {
         let sf: SingleFlight<String> = SingleFlight::new();
@@ -216,15 +224,11 @@ mod tests {
             let gate = Arc::clone(&gate);
             let cancel = cancel.clone();
             handles.push(tokio::spawn(async move {
-                sf.execute(
-                    "same-key".to_owned(),
-                    &cancel,
-                    move |_upstream| async move {
-                        runs.fetch_add(1, Ordering::SeqCst);
-                        gate.notified().await;
-                        Ok("translated".to_owned())
-                    },
-                )
+                sf.execute(key("same-key"), &cancel, move |_upstream| async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    gate.notified().await;
+                    Ok("translated".to_owned())
+                })
                 .await
             }));
         }
@@ -255,7 +259,7 @@ mod tests {
         cancel.cancel();
 
         let err = sf
-            .execute("k".to_owned(), &cancel, move |_| async move {
+            .execute(key("k"), &cancel, move |_| async move {
                 runs_bg.fetch_add(1, Ordering::SeqCst);
                 Ok("never".to_owned())
             })
@@ -287,7 +291,7 @@ mod tests {
         });
 
         let err = sf
-            .execute("evict-me".to_owned(), &cancel, move |upstream| async move {
+            .execute(key("evict-me"), &cancel, move |upstream| async move {
                 upstream.cancelled().await;
                 upstream_cancelled_bg.notify_one();
                 Err(EngineError::Cancelled)
@@ -305,7 +309,7 @@ mod tests {
 
         let fresh = sf
             .execute(
-                "evict-me".to_owned(),
+                key("evict-me"),
                 &CancellationToken::new(),
                 |_| async { Ok("fresh-run".to_owned()) },
             )
@@ -328,7 +332,7 @@ mod tests {
         let sf_a = sf.clone();
         let cancel_a_task = cancel_a.clone();
         let task_a = tokio::spawn(async move {
-            sf_a.execute("shared".to_owned(), &cancel_a_task, move |upstream| async move {
+            sf_a.execute(key("shared"), &cancel_a_task, move |upstream| async move {
                 started_bg.notify_one();
                 tokio::select! {
                     () = upstream.cancelled() => Err(EngineError::Cancelled),
@@ -341,7 +345,7 @@ mod tests {
         started.notified().await;
         let sf_b = sf.clone();
         let task_b = tokio::spawn(async move {
-            sf_b.execute("shared".to_owned(), &cancel_b, |_| async {
+            sf_b.execute(key("shared"), &cancel_b, |_| async {
                 Ok("should-not-run".to_owned())
             })
             .await

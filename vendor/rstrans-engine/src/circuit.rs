@@ -139,7 +139,7 @@ impl CircuitInner {
             let jittered = (base_f64 * unit.mul_add(jitter_ratio, 1.0)).round();
             let max_f64 = u64_to_f64_lossy(max_secs);
             let clamped = jittered.clamp(1.0, max_f64);
-            Duration::from_secs_f64(clamped)
+            Duration::try_from_secs_f64(clamped).unwrap_or_else(|_| Duration::from_secs(max_secs))
         } else {
             Duration::from_secs(exp_secs.max(1))
         };
@@ -154,7 +154,9 @@ impl CircuitInner {
 
     fn apply_success(&mut self) -> Transition {
         let prev = self.state.kind();
-        self.epoch = self.epoch.wrapping_add(1);
+        if prev != CircuitBreakerStateKind::Closed {
+            self.epoch = self.epoch.wrapping_add(1);
+        }
         self.probe_token = self.probe_token.wrapping_add(1);
         self.state = CircuitState::Closed {
             consecutive_failures: 0,
@@ -365,15 +367,16 @@ impl Drop for ProbeGuard {
         if self.resolved {
             return;
         }
-        let mut inner = lock_circuit(&self.inner);
-        if inner.probe_token != self.token {
-            return;
-        }
-        if let CircuitState::HalfOpen {
-            probe_in_flight, ..
-        } = &mut inner.state
-        {
-            *probe_in_flight = false;
+        if let Ok(mut inner) = self.inner.lock() {
+            if inner.probe_token != self.token {
+                return;
+            }
+            if let CircuitState::HalfOpen {
+                probe_in_flight, ..
+            } = &mut inner.state
+            {
+                *probe_in_flight = false;
+            }
         }
     }
 }
@@ -520,6 +523,10 @@ impl CircuitBreaker {
                 } if consecutive_failures > 0
             );
         let transition = inner.apply_success();
+        // Always bump epoch on explicit reset so stale pre-reset permits are ignored.
+        if transition == Transition::Unchanged {
+            inner.epoch = inner.epoch.wrapping_add(1);
+        }
         if transition == Transition::Unchanged && had_metadata {
             Transition::Changed(CircuitBreakerStateKind::Closed)
         } else {
@@ -621,8 +628,17 @@ pub fn parse_retry_after_at(header_value: &str, now: SystemTime) -> Option<Durat
 }
 
 fn parse_http_date(raw: &str) -> Option<SystemTime> {
-    let parts: Vec<&str> = raw.split_whitespace().collect();
-    let (day_str, month_str, year_str, time_str) = match parts.as_slice() {
+    let mut parts = [""; 6];
+    let mut count = 0usize;
+    for tok in raw.split_whitespace() {
+        if count == parts.len() {
+            return None;
+        }
+        parts[count] = tok;
+        count += 1;
+    }
+
+    let (day_str, month_str, year_str, time_str) = match &parts[..count] {
         // IMF-fixdate: "Wed, 21 Oct 2015 07:28:00 GMT"
         [_wkday, day, month, year, time, tz] if tz.eq_ignore_ascii_case("GMT") => {
             (*day, *month, *year, *time)
@@ -643,9 +659,9 @@ fn parse_http_date(raw: &str) -> Option<SystemTime> {
         _ => return None,
     };
 
-    let day = day_str.parse::<u32>().ok()?;
+    let day = parse_ascii_u32(day_str)?;
     let month = parse_month_abbrev(month_str)?;
-    let raw_year = year_str.parse::<i64>().ok()?;
+    let raw_year = parse_ascii_i64(year_str)?;
     let year = if year_str.len() == 2 {
         if raw_year < 70 {
             2000 + raw_year
@@ -655,11 +671,14 @@ fn parse_http_date(raw: &str) -> Option<SystemTime> {
     } else {
         raw_year
     };
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
 
     let mut t = time_str.split(':');
-    let hour = t.next()?.parse::<u64>().ok()?;
-    let minute = t.next()?.parse::<u64>().ok()?;
-    let second = t.next()?.parse::<u64>().ok()?;
+    let hour = parse_ascii_u64(t.next()?)?;
+    let minute = parse_ascii_u64(t.next()?)?;
+    let second = parse_ascii_u64(t.next()?)?;
     if t.next().is_some() || !(1..=31).contains(&day) || hour >= 24 || minute >= 60 || second >= 60
     {
         return None;
@@ -673,25 +692,33 @@ fn parse_http_date(raw: &str) -> Option<SystemTime> {
     let total_secs = days
         .checked_mul(86_400)?
         .checked_add(hour * 3_600 + minute * 60 + second)?;
-    Some(UNIX_EPOCH + Duration::from_secs(total_secs))
+    UNIX_EPOCH.checked_add(Duration::from_secs(total_secs))
+}
+
+fn is_ascii_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn parse_ascii_u32(s: &str) -> Option<u32> {
+    is_ascii_digits(s).then(|| s.parse::<u32>().ok()).flatten()
+}
+
+fn parse_ascii_u64(s: &str) -> Option<u64> {
+    is_ascii_digits(s).then(|| s.parse::<u64>().ok()).flatten()
+}
+
+fn parse_ascii_i64(s: &str) -> Option<i64> {
+    is_ascii_digits(s).then(|| s.parse::<i64>().ok()).flatten()
 }
 
 fn parse_month_abbrev(s: &str) -> Option<u32> {
-    match s.to_ascii_lowercase().as_str() {
-        "jan" => Some(1),
-        "feb" => Some(2),
-        "mar" => Some(3),
-        "apr" => Some(4),
-        "may" => Some(5),
-        "jun" => Some(6),
-        "jul" => Some(7),
-        "aug" => Some(8),
-        "sep" => Some(9),
-        "oct" => Some(10),
-        "nov" => Some(11),
-        "dec" => Some(12),
-        _ => None,
-    }
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    MONTHS
+        .iter()
+        .position(|m| s.eq_ignore_ascii_case(m))
+        .and_then(|idx| u32::try_from(idx + 1).ok())
 }
 
 fn is_leap_year(year: i64) -> bool {
@@ -728,9 +755,7 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Option<u64> {
 }
 
 fn lock_circuit<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex.lock().expect("circuit breaker lock poisoned")
 }
 
 /// Convert `u64` to `f64` using lossless 32-bit halves to satisfy `as_conversions`.

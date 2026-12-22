@@ -93,8 +93,9 @@ impl Drop for ReservationGuard<'_> {
             return;
         }
         let now = self.clock.now();
-        let mut state = lock_bucket(self.bucket);
-        state.refund(self.interval, now);
+        if let Ok(mut state) = self.bucket.lock() {
+            state.refund(self.interval, now);
+        }
     }
 }
 
@@ -192,9 +193,7 @@ impl RateLimiter {
 }
 
 fn lock_bucket(mutex: &Mutex<GcraState>) -> std::sync::MutexGuard<'_, GcraState> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex.lock().expect("rate limiter lock poisoned")
 }
 
 #[cfg(test)]

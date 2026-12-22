@@ -180,43 +180,58 @@ mod tests {
     #[test]
     fn format_words_covers_all_styles_and_empty() {
         let empty: [&str; 0] = [];
-        assert_eq!(format_words(&empty, NamingStyle::CamelCase), "");
+        assert_eq!(
+            format_words(&empty, NamingStyle::CamelCase),
+            "",
+            "empty words yield empty string"
+        );
 
         let words = ["get", "http", "server", "2"];
         assert_eq!(
             format_words(&words, NamingStyle::CamelCase),
-            "getHttpServer2"
+            "getHttpServer2",
+            "camelCase formatting"
         );
         assert_eq!(
             format_words(&words, NamingStyle::PascalCase),
-            "GetHttpServer2"
+            "GetHttpServer2",
+            "PascalCase formatting"
         );
         assert_eq!(
             format_words(&words, NamingStyle::SnakeCase),
-            "get_http_server_2"
+            "get_http_server_2",
+            "snake_case formatting"
         );
         assert_eq!(
             format_words(&words, NamingStyle::ScreamingSnakeCase),
-            "GET_HTTP_SERVER_2"
+            "GET_HTTP_SERVER_2",
+            "SCREAMING_SNAKE_CASE formatting"
         );
         assert_eq!(
             format_words(&words, NamingStyle::KebabCase),
-            "get-http-server-2"
+            "get-http-server-2",
+            "kebab-case formatting"
         );
     }
 
     #[test]
     fn splits_acronyms_camel_and_digit_boundaries() {
         let cands = generate_candidates("parseJSON2XML HTTPServer", &[NamingStyle::SnakeCase]);
-        assert_eq!(cands.len(), 1);
-        assert_eq!(cands[0].name, "parse_json_2_xml_http_server");
+        assert_eq!(cands.len(), 1, "expected 1 candidate");
+        assert_eq!(
+            cands[0].name, "parse_json_2_xml_http_server",
+            "acronym and digit boundaries should split cleanly"
+        );
     }
 
     #[test]
     fn keeps_words_when_all_are_stop_words_and_deduplicates_single_word() {
         let stop_only = generate_candidates("to be or in", &[NamingStyle::SnakeCase]);
-        assert_eq!(stop_only.len(), 1);
-        assert_eq!(stop_only[0].name, "to_be_or_in");
+        assert_eq!(stop_only.len(), 1, "expected 1 stop-word candidate");
+        assert_eq!(
+            stop_only[0].name, "to_be_or_in",
+            "all-stop-word phrase should preserve words"
+        );
 
         let single = generate_candidates(
             "cache",
@@ -228,9 +243,9 @@ mod tests {
             ],
         );
         // camelCase, snake_case, and kebab-case all produce "cache" -> deduplicated.
-        assert_eq!(single.len(), 2);
-        assert_eq!(single[0].name, "cache");
-        assert_eq!(single[1].name, "Cache");
+        assert_eq!(single.len(), 2, "identical formatted candidates deduplicate");
+        assert_eq!(single[0].name, "cache", "first deduplicated candidate");
+        assert_eq!(single[1].name, "Cache", "second deduplicated candidate");
     }
 
     #[test]

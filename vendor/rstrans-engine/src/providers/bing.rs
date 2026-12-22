@@ -5,6 +5,7 @@
 //! Custom non-Bing `baseUrl` / `mirror` proxies can still use the legacy Edge JWT protocol
 //! via [`BingProvider::with_urls`].
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -21,7 +22,8 @@ use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
     ProviderFuture, TranslateMode, TranslationProvider, build_http_client_for_url,
-    classify_http_error, push_form_component, send_cancellable_text, send_checked_text,
+    detect_captcha_html, push_form_component, send_checked_text, send_checked_text_with_url,
+    truncate_body,
 };
 
 /// Default Bing Web Translator page URL used to obtain `IG`/`IID`/abuse-prevention tokens.
@@ -29,22 +31,32 @@ pub const DEFAULT_WEB_TRANSLATOR_URL: &str = "https://www.bing.com/translator";
 
 const DEFAULT_JWT_TTL: Duration = Duration::from_secs(300);
 const DEFAULT_WEB_TOKEN_TTL: Duration = Duration::from_secs(3000);
+const MAX_TOKEN_TTL: Duration = Duration::from_secs(86_400);
 const JWT_EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 const MIN_JWT_TTL: Duration = Duration::from_secs(5);
 const DEFAULT_BING_IID: &str = "translator.5028";
 
 static RE_BING_IG: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"IG:"([A-Za-z0-9]+)""#).expect("valid bing IG regex"));
-static RE_BING_IID: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"data-iid="([^"]+)""#).expect("valid bing IID regex"));
-static RE_BING_ABUSE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"params_AbusePreventionHelper\s*=\s*\[(\d+),\s*"([^"]+)",\s*(\d+)\]"#)
-        .expect("valid bing abuse helper regex")
+    LazyLock::new(|| Regex::new(r#"IG\s*:\s*["']([A-Za-z0-9]+)["']"#).expect("valid bing IG regex"));
+static RE_BING_IID_TRANSLATOR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"data-iid\s*=\s*["'](translator\.[^"']+)["']"#)
+        .expect("valid bing translator IID regex")
 });
+static RE_BING_IID_FALLBACK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"data-iid\s*=\s*["']([^"']+)["']"#).expect("valid bing fallback IID regex")
+});
+static RE_BING_ABUSE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"params_AbusePreventionHelper\s*=\s*\[\s*(\d+)\s*,\s*["']([^"']+)["']\s*,\s*(\d+)(?:\s*,[^\]]*)?\]"#,
+    )
+    .expect("valid bing abuse helper regex")
+});
+
+type AuthCache<T> = Arc<Mutex<Option<T>>>;
 
 #[derive(Clone)]
 struct CachedJwt {
-    token: String,
+    token: Arc<str>,
     expires_at: Instant,
 }
 
@@ -57,7 +69,6 @@ impl fmt::Debug for CachedJwt {
     }
 }
 
-#[derive(Clone)]
 struct CachedWebAuth {
     origin: String,
     ig: String,
@@ -84,13 +95,13 @@ impl fmt::Debug for CachedWebAuth {
 enum BingBackend {
     WebV3 {
         translator_url: String,
-        auth_cache: Arc<Mutex<Option<CachedWebAuth>>>,
+        auth_cache: AuthCache<Arc<CachedWebAuth>>,
         seq: AtomicU64,
     },
     EdgeJwt {
         auth_url: String,
         translate_url: String,
-        jwt_cache: Arc<Mutex<Option<CachedJwt>>>,
+        jwt_cache: AuthCache<CachedJwt>,
     },
 }
 
@@ -159,9 +170,9 @@ impl BingProvider {
     async fn get_web_auth(
         &self,
         translator_url: &str,
-        auth_cache: &Mutex<Option<CachedWebAuth>>,
+        auth_cache: &Mutex<Option<Arc<CachedWebAuth>>>,
         cancel: &CancellationToken,
-    ) -> Result<CachedWebAuth, EngineError> {
+    ) -> Result<Arc<CachedWebAuth>, EngineError> {
         let mut guard = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(EngineError::Cancelled),
@@ -170,20 +181,20 @@ impl BingProvider {
         if let Some(cached) = guard.as_ref()
             && Instant::now() < cached.expires_at
         {
-            return Ok(cached.clone());
+            return Ok(Arc::clone(cached));
         }
-        let fresh = self.fetch_web_auth_locked(translator_url, cancel).await?;
-        *guard = Some(fresh.clone());
+        let fresh = Arc::new(self.fetch_web_auth_locked(translator_url, cancel).await?);
+        *guard = Some(Arc::clone(&fresh));
         Ok(fresh)
     }
 
     async fn refresh_web_auth_after_401(
         &self,
         translator_url: &str,
-        auth_cache: &Mutex<Option<CachedWebAuth>>,
+        auth_cache: &Mutex<Option<Arc<CachedWebAuth>>>,
         stale_token: &str,
         cancel: &CancellationToken,
-    ) -> Result<CachedWebAuth, EngineError> {
+    ) -> Result<Arc<CachedWebAuth>, EngineError> {
         let mut guard = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(EngineError::Cancelled),
@@ -193,10 +204,12 @@ impl BingProvider {
             && cached.token != stale_token
             && Instant::now() < cached.expires_at
         {
-            return Ok(cached.clone());
+            return Ok(Arc::clone(cached));
         }
-        let fresh = self.fetch_web_auth_locked(translator_url, cancel).await?;
-        *guard = Some(fresh.clone());
+        // Clear dead token BEFORE fetching so a failed refresh never leaves it cached.
+        *guard = None;
+        let fresh = Arc::new(self.fetch_web_auth_locked(translator_url, cancel).await?);
+        *guard = Some(Arc::clone(&fresh));
         Ok(fresh)
     }
 
@@ -209,11 +222,7 @@ impl BingProvider {
             .client
             .get(translator_url)
             .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9");
-        let (status, headers, final_url, body) = send_cancellable_text(req, cancel).await?;
-
-        if !status.is_success() {
-            return Err(classify_http_error(status, &headers, &body));
-        }
+        let (final_url, body) = send_checked_text_with_url(req, cancel).await?;
 
         let origin = url_origin(&final_url).ok_or_else(|| {
             EngineError::InvalidResponse(format!(
@@ -221,14 +230,20 @@ impl BingProvider {
             ))
         })?;
 
-        let (ig, iid, key, token, ttl) = parse_bing_web_auth(&body)?;
+        let (ig, iid, key, token, ttl) = parse_bing_web_auth(&body).map_err(|err| {
+            if detect_captcha_html(&body) {
+                EngineError::CaptchaDetected
+            } else {
+                err
+            }
+        })?;
         Ok(CachedWebAuth {
             origin,
             ig,
             iid,
             key,
             token,
-            expires_at: Instant::now() + ttl,
+            expires_at: safe_expires_at(ttl, DEFAULT_WEB_TOKEN_TTL),
         })
     }
 
@@ -247,17 +262,18 @@ impl BingProvider {
         let referer = format!("{}/translator", auth.origin);
 
         let trimmed_src = source_lang.trim();
-        let from_lang = if trimmed_src.is_empty() || trimmed_src.eq_ignore_ascii_case("auto") {
-            "auto-detect"
-        } else {
-            normalize_bing_lang(trimmed_src)
-        };
+        let from_lang: Cow<'_, str> =
+            if trimmed_src.is_empty() || trimmed_src.eq_ignore_ascii_case("auto") {
+                Cow::Borrowed("auto-detect")
+            } else {
+                normalize_bing_lang(trimmed_src)
+            };
         let to_lang = normalize_bing_lang(target_lang);
 
         let form_body = encode_form_urlencoded(&[
-            ("fromLang", from_lang),
+            ("fromLang", from_lang.as_ref()),
             ("text", text),
-            ("to", to_lang),
+            ("to", to_lang.as_ref()),
             ("token", auth.token.as_str()),
             ("key", auth.key.as_str()),
             ("tryFetchingGenderDebiasedTranslations", "true"),
@@ -288,7 +304,7 @@ impl BingProvider {
         auth_url: &str,
         jwt_cache: &Mutex<Option<CachedJwt>>,
         cancel: &CancellationToken,
-    ) -> Result<String, EngineError> {
+    ) -> Result<Arc<str>, EngineError> {
         let mut guard = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(EngineError::Cancelled),
@@ -297,11 +313,12 @@ impl BingProvider {
         if let Some(cached) = guard.as_ref()
             && Instant::now() < cached.expires_at
         {
-            return Ok(cached.token.clone());
+            return Ok(Arc::clone(&cached.token));
         }
         let fresh = self.fetch_jwt_locked(auth_url, cancel).await?;
-        *guard = Some(fresh.clone());
-        Ok(fresh.token)
+        let tok = Arc::clone(&fresh.token);
+        *guard = Some(fresh);
+        Ok(tok)
     }
 
     /// Refresh JWT strictly once if the cached token still equals `stale_token`.
@@ -311,22 +328,25 @@ impl BingProvider {
         jwt_cache: &Mutex<Option<CachedJwt>>,
         stale_token: &str,
         cancel: &CancellationToken,
-    ) -> Result<String, EngineError> {
+    ) -> Result<Arc<str>, EngineError> {
         let mut guard = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(EngineError::Cancelled),
             g = jwt_cache.lock() => g,
         };
         if let Some(cached) = guard.as_ref()
-            && cached.token != stale_token
+            && cached.token.as_ref() != stale_token
             && Instant::now() < cached.expires_at
         {
             // Another concurrent caller already refreshed the token.
-            return Ok(cached.token.clone());
+            return Ok(Arc::clone(&cached.token));
         }
+        // Clear dead JWT BEFORE fetching so a failed refresh never leaves it cached.
+        *guard = None;
         let fresh = self.fetch_jwt_locked(auth_url, cancel).await?;
-        *guard = Some(fresh.clone());
-        Ok(fresh.token)
+        let tok = Arc::clone(&fresh.token);
+        *guard = Some(fresh);
+        Ok(tok)
     }
 
     async fn fetch_jwt_locked(
@@ -337,45 +357,42 @@ impl BingProvider {
         let req = self.client.get(auth_url);
         let body = send_checked_text(req, cancel).await?;
 
-        let token = body.trim().to_owned();
-        if token.is_empty() {
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
             return Err(EngineError::InvalidResponse(
                 "bing auth endpoint returned empty JWT".to_owned(),
             ));
         }
 
-        let ttl = compute_jwt_ttl(&token);
+        let ttl = compute_jwt_ttl(trimmed);
         Ok(CachedJwt {
-            token,
-            expires_at: Instant::now() + ttl,
+            token: Arc::from(trimmed),
+            expires_at: safe_expires_at(ttl, DEFAULT_JWT_TTL),
         })
     }
 
     async fn send_edge_translate(
         &self,
         translate_url: &str,
-        items: &[String],
+        items: &[&str],
         source_lang: &str,
         target_lang: &str,
         jwt: &str,
         cancel: &CancellationToken,
     ) -> Result<Vec<String>, EngineError> {
-        let body_items: Vec<BingItem<'_>> = items
-            .iter()
-            .map(|text| BingItem {
-                text: text.as_str(),
-            })
-            .collect();
+        let body_items: Vec<BingItem<'_>> = items.iter().map(|&text| BingItem { text }).collect();
 
         let normalized_target = normalize_bing_lang(target_lang);
+        let trimmed_src = source_lang.trim();
+        let normalized_src = (!trimmed_src.is_empty() && !trimmed_src.eq_ignore_ascii_case("auto"))
+            .then(|| normalize_bing_lang(trimmed_src));
         let mut query = vec![
             ("api-version", "3.0"),
-            ("to", normalized_target),
+            ("to", normalized_target.as_ref()),
             ("textType", "html"),
         ];
-        let trimmed_src = source_lang.trim();
-        if !trimmed_src.is_empty() && !trimmed_src.eq_ignore_ascii_case("auto") {
-            query.push(("from", normalize_bing_lang(trimmed_src)));
+        if let Some(src) = normalized_src.as_deref() {
+            query.push(("from", src));
         }
 
         let req = self
@@ -419,6 +436,13 @@ impl TranslationProvider for BingProvider {
         }
     }
 
+    fn max_items_cap(&self) -> Option<usize> {
+        match self.backend {
+            BingBackend::WebV3 { .. } => Some(1),
+            BingBackend::EdgeJwt { .. } => None,
+        }
+    }
+
     fn default_rate_limit(&self) -> RateLimitConfig {
         RateLimitConfig {
             max_concurrency: 2,
@@ -429,7 +453,7 @@ impl TranslationProvider for BingProvider {
 
     fn translate_batch<'a>(
         &'a self,
-        items: &'a [String],
+        items: &'a [&'a str],
         source_lang: &'a str,
         target_lang: &'a str,
         _glossary_prompt: Option<&'a str>,
@@ -451,7 +475,7 @@ impl TranslationProvider for BingProvider {
                         .get_web_auth(translator_url, auth_cache, &cancel)
                         .await?;
                     let mut results = Vec::with_capacity(items.len());
-                    for item in items {
+                    for &item in items {
                         match self
                             .send_web_translate(item, source_lang, target_lang, &auth, seq, &cancel)
                             .await
@@ -524,6 +548,13 @@ impl TranslationProvider for BingProvider {
     }
 }
 
+fn safe_expires_at(ttl: Duration, fallback: Duration) -> Instant {
+    let capped = ttl.min(MAX_TOKEN_TTL);
+    Instant::now()
+        .checked_add(capped)
+        .unwrap_or_else(|| Instant::now() + fallback)
+}
+
 fn url_origin(url: &reqwest::Url) -> Option<String> {
     let host = url.host_str()?;
     let scheme = url.scheme();
@@ -544,8 +575,9 @@ fn parse_bing_web_auth(
             EngineError::InvalidResponse("bing translator page missing IG token".to_owned())
         })?;
 
-    let iid = RE_BING_IID
+    let iid = RE_BING_IID_TRANSLATOR
         .captures(html)
+        .or_else(|| RE_BING_IID_FALLBACK.captures(html))
         .and_then(|c| c.get(1))
         .map_or_else(|| DEFAULT_BING_IID.to_owned(), |m| m.as_str().to_owned());
 
@@ -580,7 +612,7 @@ fn parse_bing_web_auth(
         let raw_secs = expiry_ms / 1000;
         Duration::from_secs(raw_secs)
             .saturating_sub(JWT_EXPIRY_MARGIN)
-            .max(MIN_JWT_TTL)
+            .clamp(MIN_JWT_TTL, MAX_TOKEN_TTL)
     };
 
     Ok((ig, iid, key, token, ttl))
@@ -600,12 +632,15 @@ fn parse_bing_web_response(body: &str) -> Result<String, EngineError> {
         }
         if let Some(code) = obj.get("statusCode").and_then(serde_json::Value::as_u64) {
             return match code {
-                401 => Err(EngineError::Unauthorized401),
+                205 | 401 => Err(EngineError::Unauthorized401),
                 403 => Err(EngineError::QuotaForbidden403),
-                400 => Err(EngineError::HttpStatus {
-                    status: 400,
-                    body: body.chars().take(300).collect(),
-                }),
+                400 | 408 | 500 | 503 => {
+                    let status = u16::try_from(code).unwrap_or(500);
+                    Err(EngineError::HttpStatus {
+                        status,
+                        body: truncate_body(body),
+                    })
+                }
                 429 => Err(EngineError::RateLimited429 { retry_after: None }),
                 other => Err(EngineError::InvalidResponse(format!(
                     "bing ttranslatev3 error statusCode {other}"
@@ -623,25 +658,30 @@ fn parse_bing_web_response(body: &str) -> Result<String, EngineError> {
     })
 }
 
-fn normalize_bing_lang(lang: &str) -> &str {
+fn normalize_bing_lang(lang: &str) -> Cow<'_, str> {
     let trimmed = lang.trim();
-    if trimmed.eq_ignore_ascii_case("zh-cn")
-        || trimmed.eq_ignore_ascii_case("zh_cn")
-        || trimmed.eq_ignore_ascii_case("zh-sg")
-        || trimmed.eq_ignore_ascii_case("zh_sg")
-        || trimmed.eq_ignore_ascii_case("zh")
-    {
-        "zh-Hans"
-    } else if trimmed.eq_ignore_ascii_case("zh-tw")
-        || trimmed.eq_ignore_ascii_case("zh_tw")
-        || trimmed.eq_ignore_ascii_case("zh-hk")
-        || trimmed.eq_ignore_ascii_case("zh_hk")
-        || trimmed.eq_ignore_ascii_case("zh-mo")
-        || trimmed.eq_ignore_ascii_case("zh_mo")
-    {
-        "zh-Hant"
+    let norm: Cow<'_, str> = if trimmed.contains('_') {
+        Cow::Owned(trimmed.replace('_', "-"))
     } else {
-        trimmed
+        Cow::Borrowed(trimmed)
+    };
+    let s = norm.as_ref();
+    if s.eq_ignore_ascii_case("zh")
+        || s.eq_ignore_ascii_case("zh-cn")
+        || s.eq_ignore_ascii_case("zh-sg")
+        || s.eq_ignore_ascii_case("zh-hans")
+        || (s.len() > 8 && s.as_bytes()[..8].eq_ignore_ascii_case(b"zh-hans-"))
+    {
+        Cow::Borrowed("zh-Hans")
+    } else if s.eq_ignore_ascii_case("zh-tw")
+        || s.eq_ignore_ascii_case("zh-hk")
+        || s.eq_ignore_ascii_case("zh-mo")
+        || s.eq_ignore_ascii_case("zh-hant")
+        || (s.len() > 8 && s.as_bytes()[..8].eq_ignore_ascii_case(b"zh-hant-"))
+    {
+        Cow::Borrowed("zh-Hant")
+    } else {
+        norm
     }
 }
 
@@ -683,7 +723,7 @@ fn parse_bing_value(
     Ok(out)
 }
 
-/// Extract JWT `exp` claim when present and subtract safety margin.
+/// Extract JWT `exp` claim when present and subtract safety margin, capped at [`MAX_TOKEN_TTL`].
 fn compute_jwt_ttl(token: &str) -> Duration {
     let Some(payload_b64) = token.split('.').nth(1) else {
         return DEFAULT_JWT_TTL;
@@ -713,7 +753,7 @@ fn compute_jwt_ttl(token: &str) -> Duration {
             Duration::from_secs(1)
         }
     } else {
-        adjusted
+        adjusted.min(MAX_TOKEN_TTL)
     }
 }
 
@@ -769,7 +809,7 @@ mod tests {
     #[test]
     fn cached_auth_debug_redacts_secrets() {
         let jwt = CachedJwt {
-            token: "eyJhbGciOiJIUzI1NiJ9.super_secret_jwt_payload".to_owned(),
+            token: Arc::from("eyJhbGciOiJIUzI1NiJ9.super_secret_jwt_payload"),
             expires_at: Instant::now() + Duration::from_secs(60),
         };
         let jwt_dbg = format!("{jwt:?}");
@@ -803,14 +843,32 @@ mod tests {
 
     #[test]
     fn normalize_bing_lang_maps_chinese_variants_and_preserves_others() {
-        for simplified in ["zh-CN", "zh_cn", "zh-SG", "zh_sg", "zh", " ZH "] {
+        for simplified in [
+            "zh-CN",
+            "zh_cn",
+            "zh-SG",
+            "zh_sg",
+            "zh",
+            " ZH ",
+            "zh_Hans",
+            "zh-Hans-CN",
+        ] {
             assert_eq!(
                 normalize_bing_lang(simplified),
                 "zh-Hans",
                 "simplified Chinese tag {simplified:?} should map to zh-Hans"
             );
         }
-        for traditional in ["zh-TW", "zh_tw", "zh-HK", "zh_hk", "zh-MO", "zh_mo"] {
+        for traditional in [
+            "zh-TW",
+            "zh_tw",
+            "zh-HK",
+            "zh_hk",
+            "zh-MO",
+            "zh_mo",
+            "zh_Hant",
+            "zh-Hant-TW",
+        ] {
             assert_eq!(
                 normalize_bing_lang(traditional),
                 "zh-Hant",
@@ -885,10 +943,31 @@ mod tests {
         );
         assert!(
             matches!(
+                parse_bing_web_response(r#"{"statusCode":205}"#),
+                Err(EngineError::Unauthorized401)
+            ),
+            "statusCode 205 must map to Unauthorized401"
+        );
+        assert!(
+            matches!(
                 parse_bing_web_response(r#"{"statusCode":429}"#),
                 Err(EngineError::RateLimited429 { retry_after: None })
             ),
             "statusCode 429 must map to RateLimited429"
+        );
+        assert!(
+            matches!(
+                parse_bing_web_response(r#"{"statusCode":500}"#),
+                Err(EngineError::HttpStatus { status: 500, .. })
+            ),
+            "statusCode 500 must map to HttpStatus(500)"
+        );
+        assert!(
+            matches!(
+                parse_bing_web_response(r#"{"statusCode":503}"#),
+                Err(EngineError::HttpStatus { status: 503, .. })
+            ),
+            "statusCode 503 must map to HttpStatus(503)"
         );
         assert_eq!(
             parse_bing_response(
