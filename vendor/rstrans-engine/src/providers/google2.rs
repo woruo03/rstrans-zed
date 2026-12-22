@@ -255,12 +255,19 @@ mod tests {
             ("[[]]", 1),
             (r#"[["only-one"]]"#, 2),
             ("[[123]]", 1),
+            (r#"[[["你好", "en"]]]"#, 2),
+            (r#"[["ok", null]]"#, 2),
         ] {
             assert!(
                 parse_google2_response(body, expected).is_err(),
                 "invalid google2 payload should fail: {body}"
             );
         }
+        assert!(
+            parse_google2_response("[[]]", 0)
+                .expect("zero expected items")
+                .is_empty()
+        );
     }
 
     #[test]

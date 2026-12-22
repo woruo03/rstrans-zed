@@ -1421,4 +1421,98 @@ mod diagnostics_and_hover {
                 .contains_key("file:///tmp/file_0.rs")
         );
     }
+
+    #[test]
+    fn clangd_doxygen_tags_stay_on_separate_lines_with_param_names_verbatim() {
+        let md = concat!(
+            "### function `move`\n\n",
+            "provided by `<utility>`\n\n",
+            "→ `typename std::remove_reference<int &>::type &&` (aka `int &&`)\n",
+            "Parameters:\n",
+            "- `int & __t`\n\n",
+            "@brief Convert a value to an rvalue.\n",
+            "@param __t A thing of arbitrary type.\n",
+            "@return The parameter cast to an rvalue-reference to allow moving it.\n",
+            "@since C++11\n\n",
+            "```cpp\n",
+            "// In namespace std\n",
+            "template <>\n",
+            "constexpr typename std::remove_reference<int &>::type &&move<int &>(int &__t) noexcept\n",
+            "```",
+        );
+
+        let segments = split_hover_markdown(md, ClangdHeadingMode::Strip);
+        let doxygen_prefixes: Vec<&str> = segments
+            .iter()
+            .filter_map(|seg| match seg {
+                HoverSegment::Prose { prefix, .. } if prefix.starts_with('@') => {
+                    Some(prefix.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            doxygen_prefixes,
+            vec!["@brief ", "@param __t ", "@return ", "@since "],
+            "each Doxygen tag must be its own segment with tag + param name kept verbatim"
+        );
+
+        let all_sentences: Vec<&str> = segments
+            .iter()
+            .flat_map(|seg| match seg {
+                HoverSegment::Prose { sentences, .. } => {
+                    sentences.iter().map(String::as_str).collect::<Vec<_>>()
+                }
+                HoverSegment::Verbatim(_) => Vec::new(),
+            })
+            .collect();
+        let translated_items: Vec<rstrans_engine::pipeline::BatchTranslateItem> = all_sentences
+            .iter()
+            .map(|s| {
+                let text = match *s {
+                    "Convert a value to an rvalue." => "将值转换为右值。",
+                    "A thing of arbitrary type." => "任意类型的对象。",
+                    "The parameter cast to an rvalue-reference to allow moving it." => {
+                        "转换为右值引用的参数，以便可以移动它。"
+                    }
+                    other => other,
+                };
+                rstrans_engine::pipeline::BatchTranslateItem {
+                    text: text.to_owned(),
+                    provider_id: "mock".to_owned(),
+                    from_cache: false,
+                    skipped: text == *s,
+                }
+            })
+            .collect();
+
+        let reassembled = reassemble_hover_markdown(md, &segments, &translated_items)
+            .expect("translated clangd hover");
+        assert!(
+            reassembled.contains("@brief 将值转换为右值。\n\n@param __t 任意类型的对象。\n\n@return 转换为右值引用的参数，以便可以移动它。\n\n@since C++11"),
+            "Doxygen tags must remain separated on distinct lines:\n{reassembled}"
+        );
+    }
+
+    #[test]
+    fn clangd_escaped_doxygen_tags_and_hard_breaks_stay_separated() {
+        let md = concat!(
+            "\\@brief Convert a value to an rvalue.  \n",
+            "\\@param \\_\\_t A thing of arbitrary type.  \n",
+            "\\@return The parameter cast to an rvalue-reference.  \n",
+            "\\@since C++11",
+        );
+        let segments = split_hover_markdown(md, ClangdHeadingMode::Strip);
+        let prefixes: Vec<&str> = segments
+            .iter()
+            .filter_map(|seg| match seg {
+                HoverSegment::Prose { prefix, .. } => Some(prefix.as_str()),
+                HoverSegment::Verbatim(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            prefixes,
+            vec!["\\@brief ", "\\@param \\_\\_t ", "\\@return ", "\\@since "]
+        );
+    }
 }

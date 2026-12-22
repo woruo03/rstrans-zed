@@ -4,7 +4,7 @@
 //! 1. `<project_root>/.zed/rstrans.json` (project-level standalone file, JSONC supported)
 //! 2. `<project_root>/.zed/settings.json` (`lsp.rstrans.settings`, Zed official project settings)
 //! 3. `~/.config/zed/settings.json` (`lsp.rstrans.settings`, Zed global settings)
-//! 4. Built-in defaults (free Google Translate -> `zh-CN`).
+//! 4. Built-in defaults (`google2` -> `zh-CN`).
 
 use std::env;
 use std::fs;
@@ -86,9 +86,9 @@ pub enum CodeLensPosition {
 #[serde(rename_all = "camelCase")]
 pub enum CodeLensLayout {
     /// Emit one `CodeLens` for the whole comment block (placed according to `codeLensPosition`).
-    #[default]
     Block,
     /// Wrap multi-line comment translations and emit one `CodeLens` per comment line.
+    #[default]
     PerLine,
 }
 
@@ -106,7 +106,7 @@ pub struct ZedBrowseConfig {
     pub inline_comment_lens: bool,
     /// Place `CodeLens` translations `above` or `below` (default) each comment block.
     pub code_lens_position: CodeLensPosition,
-    /// Multi-line `CodeLens` layout: `block` (single entry, default) or `perLine` (line-by-line).
+    /// Multi-line `CodeLens` layout: `block` (single entry) or `perLine` (line-by-line, default).
     pub code_lens_layout: CodeLensLayout,
 }
 
@@ -115,9 +115,9 @@ impl Default for ZedBrowseConfig {
         Self {
             mode: BrowseMode::CodeLens,
             max_line_width: 80,
-            inline_comment_lens: false,
+            inline_comment_lens: true,
             code_lens_position: CodeLensPosition::Below,
-            code_lens_layout: CodeLensLayout::Block,
+            code_lens_layout: CodeLensLayout::PerLine,
         }
     }
 }
@@ -132,7 +132,7 @@ pub struct ProxyConfig {
     pub translate_diagnostics: bool,
     /// Hard timeout (ms) for proxy hover translation before falling back to original bytes.
     pub hover_timeout_ms: u64,
-    /// Display mode for proxied hover documentation (defaults to appending below original).
+    /// Display mode for proxied hover documentation (defaults to prepending above original).
     pub hover_content_mode: HoverDisplayMode,
     /// Strip `clangd` heading lines like `### function foo` before translating.
     pub strip_clangd_heading: bool,
@@ -143,8 +143,8 @@ impl Default for ProxyConfig {
         Self {
             translate_hover: true,
             translate_diagnostics: true,
-            hover_timeout_ms: 1500,
-            hover_content_mode: HoverDisplayMode::AppendBelow,
+            hover_timeout_ms: 500,
+            hover_content_mode: HoverDisplayMode::PrependAbove,
             strip_clangd_heading: true,
         }
     }
@@ -197,15 +197,15 @@ impl Default for ZedConfig {
 
 fn default_google_provider() -> ProviderConfig {
     ProviderConfig {
-        id: "google-free".to_owned(),
-        r#type: ProviderType::Google,
+        id: "google2".to_owned(),
+        r#type: ProviderType::Google2,
         enabled: true,
         mirror: None,
         base_url: None,
         model: None,
         api_key_secret: None,
         api_key_env: None,
-        api_key: None,
+        api_key: Some("AIzaSyATBXajvzQLTDHEQbcpq0Ihe0vWDHmO520".to_owned()),
         rate_limit: None,
         batch: None,
         timeout_ms: None,
@@ -792,7 +792,7 @@ mod tests {
         assert_eq!(src3, ConfigSource::Default);
         assert_eq!(cfg3.browse.mode, BrowseMode::CodeLens);
         assert_eq!(cfg3.browse.code_lens_position, CodeLensPosition::Below);
-        assert_eq!(cfg3.browse.code_lens_layout, CodeLensLayout::Block);
+        assert_eq!(cfg3.browse.code_lens_layout, CodeLensLayout::PerLine);
         assert!(!cfg3.hover.enabled);
         assert_eq!(cfg3.languages.target, "zh-CN");
     }

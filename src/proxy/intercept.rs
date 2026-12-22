@@ -21,7 +21,7 @@ use crate::config::{ConfigPaths, ZedConfig, load_config_from_paths};
 use crate::features::{
     fix_cjk_markdown_emphasis, format_hover_markdown, is_closing_fence,
     normalize_cjk_translation_punctuation, opening_fence, ordered_list_prefix_len,
-    skip_inline_code_span, skip_markdown_link_dest, split_heading_prefix,
+    skip_inline_code_span, skip_markdown_link_dest, split_doxygen_tag_prefix, split_heading_prefix,
 };
 
 /// Maximum number of document URIs tracked concurrently for diagnostic restoration/cancellation.
@@ -255,19 +255,14 @@ impl ProxyInterceptor {
             .expect("shutdown token lock poisoned")
             .cancel();
 
-        let hover_keys: Vec<RpcId> = self.hover_cancels.iter().map(|e| e.key().clone()).collect();
-        for key in hover_keys {
-            if let Some((_, (_, token))) = self.hover_cancels.remove(&key) {
-                token.cancel();
-            }
-        }
-
-        let diag_keys: Vec<String> = self.diag_states.iter().map(|e| e.key().clone()).collect();
-        for key in diag_keys {
-            if let Some((_, state)) = self.diag_states.remove(&key) {
-                state.cancel.cancel();
-            }
-        }
+        self.hover_cancels.retain(|_, (_, token)| {
+            token.cancel();
+            false
+        });
+        self.diag_states.retain(|_, state| {
+            state.cancel.cancel();
+            false
+        });
     }
 
     /// Evict only the single least-recently-used diagnostic URI entry when at capacity.
@@ -663,13 +658,13 @@ fn diag_range_tuple(diag: &Value) -> Option<(u32, u32, u32, u32)> {
 /// clangd signature headings, and reference link definitions stay verbatim while soft-wrapped
 /// Rustdoc/Doxygen paragraphs are unwrapped into full sentences and link URLs are shielded.
 fn split_hover_markdown(markdown: &str, heading_mode: ClangdHeadingMode) -> Vec<HoverSegment> {
-    let lines: Vec<&str> = markdown
+    let mut lines = markdown
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect();
+        .peekable();
     let mut splitter = HoverSplitter::new(collect_ref_link_defs(markdown), heading_mode);
-    for (i, &line) in lines.iter().enumerate() {
-        let next = lines.get(i + 1).copied();
+    while let Some(line) = lines.next() {
+        let next = lines.peek().copied();
         splitter.push_line(line, next);
     }
     splitter.finish()
@@ -811,6 +806,31 @@ impl<'a> HoverSplitter<'a> {
             return;
         }
 
+        if self.try_push_prefixed_prose(line) {
+            return;
+        }
+
+        self.push_plain_prose_line(line, trimmed);
+    }
+
+    fn push_plain_prose_line(&mut self, line: &'a str, trimmed: &'a str) {
+        let trailing_bs = trimmed.ends_with('\\') && !trimmed.ends_with("\\\\");
+        let has_hard_break = line.ends_with("  ") || trailing_bs;
+        let clean_trimmed = if trailing_bs {
+            trimmed.strip_suffix('\\').unwrap_or(trimmed).trim_end()
+        } else {
+            trimmed
+        };
+        if !clean_trimmed.is_empty() {
+            self.prose_lines.push(clean_trimmed);
+        }
+        if has_hard_break {
+            self.flush_prose();
+        }
+        self.prev_blank = false;
+    }
+
+    fn try_push_prefixed_prose(&mut self, line: &'a str) -> bool {
         if let Some((list_prefix, body)) = split_list_prefix(line) {
             self.flush_prose();
             self.prose_prefix = list_prefix;
@@ -818,11 +838,29 @@ impl<'a> HoverSplitter<'a> {
                 self.prose_lines.push(body);
             }
             self.prev_blank = false;
-            return;
+            return true;
         }
-
-        self.prose_lines.push(trimmed);
-        self.prev_blank = false;
+        if let Some((tag_prefix, body)) = split_doxygen_tag_prefix(line) {
+            self.flush_prose();
+            let trailing_bs = body.ends_with('\\') && !body.ends_with("\\\\");
+            let clean_body = if trailing_bs {
+                body.strip_suffix('\\').unwrap_or(body).trim_end()
+            } else {
+                body
+            };
+            if clean_body.is_empty() {
+                self.segments.push(HoverSegment::Verbatim(line.to_owned()));
+            } else {
+                self.prose_prefix = tag_prefix;
+                self.prose_lines.push(clean_body);
+                if line.ends_with("  ") || trailing_bs {
+                    self.flush_prose();
+                }
+            }
+            self.prev_blank = false;
+            return true;
+        }
+        false
     }
 
     fn push_blockquote_line(&mut self, line: &'a str, q_prefix: &'a str, q_body: &'a str) {
@@ -1307,17 +1345,18 @@ fn expand_nested_syms<'a>(
     targets: &[MaskedLink],
     emitted_syms: &[(usize, usize, usize)],
 ) -> Cow<'a, str> {
-    let nested: Vec<(usize, usize, usize)> = emitted_syms
+    if !emitted_syms
         .iter()
-        .copied()
-        .filter(|&(s, e, _)| s >= label_start && e <= out.len())
-        .collect();
-    if nested.is_empty() {
+        .any(|&(s, e, _)| s >= label_start && e <= out.len())
+    {
         return Cow::Borrowed(&out[label_start..]);
     }
     let mut expanded = String::with_capacity(out.len() - label_start + 16);
     let mut cursor = label_start;
-    for (s, e, idx) in nested {
+    for &(s, e, idx) in emitted_syms
+        .iter()
+        .filter(|&&(s, e, _)| s >= label_start && e <= out.len())
+    {
         expanded.push_str(&out[cursor..s]);
         if let Some(MaskedLink::Full(full)) = targets.get(idx) {
             expanded.push_str(full);
@@ -2014,7 +2053,24 @@ fn is_suspicious_backtick_span(inner: &str) -> bool {
 /// subsequent CJK prose, Markdown links, or HTML `<code>` tags into a broken inline code span.
 /// Preserves legitimate quoted literals such as `` `"你好"` `` and returns `Cow::Borrowed` when
 /// all backtick runs are already balanced and valid.
+fn find_valid_closing_run(text: &str, runs: &[(usize, usize)], idx: usize) -> Option<usize> {
+    let (open_pos, open_len) = runs[idx];
+    let (close_k, &(close_pos, _)) = runs
+        .iter()
+        .enumerate()
+        .skip(idx + 1)
+        .find(|&(_, &(_, len))| len == open_len)?;
+    let inner = &text[open_pos + open_len..close_pos];
+    if open_len == 1 && is_suspicious_backtick_span(inner) {
+        return None;
+    }
+    Some(close_k)
+}
+
 fn sanitize_unbalanced_backticks(text: &str) -> Cow<'_, str> {
+    if !text.contains('`') {
+        return Cow::Borrowed(text);
+    }
     let bytes = text.as_bytes();
     let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
@@ -2027,31 +2083,15 @@ fn sanitize_unbalanced_backticks(text: &str) -> Cow<'_, str> {
             i += 1;
         }
     }
-    if runs.is_empty() {
-        return Cow::Borrowed(text);
-    }
 
     // Fast path: check if every run pairs cleanly and no single-backtick span is suspicious.
     let mut idx = 0;
     let mut balanced = true;
     while idx < runs.len() {
-        let (open_pos, open_len) = runs[idx];
-        let mut found = None;
-        for (k, &(pos, len)) in runs.iter().enumerate().skip(idx + 1) {
-            if len == open_len {
-                found = Some((k, pos));
-                break;
-            }
-        }
-        let Some((close_k, close_pos)) = found else {
+        let Some(close_k) = find_valid_closing_run(text, &runs, idx) else {
             balanced = false;
             break;
         };
-        let inner = &text[open_pos + open_len..close_pos];
-        if open_len == 1 && is_suspicious_backtick_span(inner) {
-            balanced = false;
-            break;
-        }
         idx = close_k + 1;
     }
     if balanced {
@@ -2063,23 +2103,10 @@ fn sanitize_unbalanced_backticks(text: &str) -> Cow<'_, str> {
     let mut keep = vec![false; runs.len()];
     let mut idx = 0;
     while idx < runs.len() {
-        let (open_pos, open_len) = runs[idx];
-        let mut found = None;
-        for (k, &(pos, len)) in runs.iter().enumerate().skip(idx + 1) {
-            if len == open_len {
-                found = Some((k, pos));
-                break;
-            }
-        }
-        let Some((close_k, close_pos)) = found else {
+        let Some(close_k) = find_valid_closing_run(text, &runs, idx) else {
             idx += 1;
             continue;
         };
-        let inner = &text[open_pos + open_len..close_pos];
-        if open_len == 1 && is_suspicious_backtick_span(inner) {
-            idx += 1;
-            continue;
-        }
         keep[idx] = true;
         keep[close_k] = true;
         idx = close_k + 1;
@@ -2138,19 +2165,13 @@ fn is_gfm_table_separator(trimmed: &str) -> bool {
     if !trimmed.contains('|') || !trimmed.contains('-') {
         return false;
     }
-    let inner = trimmed
-        .strip_prefix('|')
-        .unwrap_or(trimmed)
-        .strip_suffix('|')
-        .unwrap_or_else(|| trimmed.strip_prefix('|').unwrap_or(trimmed));
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
     let mut saw_cell = false;
     for raw_cell in inner.split('|') {
         let cell = raw_cell.trim();
-        let core = cell
-            .strip_prefix(':')
-            .unwrap_or(cell)
-            .strip_suffix(':')
-            .unwrap_or_else(|| cell.strip_prefix(':').unwrap_or(cell));
+        let core = cell.strip_prefix(':').unwrap_or(cell);
+        let core = core.strip_suffix(':').unwrap_or(core);
         if core.is_empty() || !core.bytes().all(|b| b == b'-') {
             return false;
         }

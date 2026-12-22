@@ -5,20 +5,10 @@ pub mod hover;
 pub mod inlay_hint;
 
 use std::borrow::Cow;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::ops::Range as ByteRange;
 
 use rstrans_protocol::config::HoverDisplayMode;
 use unicode_width::UnicodeWidthChar;
-
-/// Compact `(hash, byte_len)` fingerprint of trimmed text so `inlayHint` can detect unchanged
-/// translations without cloning the full `Vec<String>` batch payload.
-pub(crate) fn trimmed_fingerprint(text: &str) -> (u64, usize) {
-    let trimmed = text.trim();
-    let mut hasher = DefaultHasher::new();
-    trimmed.hash(&mut hasher);
-    (hasher.finish(), trimmed.len())
-}
 
 /// Format a translated hover body relative to the original text according to `mode`.
 pub fn format_hover_markdown(
@@ -155,6 +145,18 @@ pub fn wrap_to_lines_full(text: &str, max_cols: usize, max_lines: usize) -> Vec<
     wrap_to_lines_with_overflow(text, max_cols, max_lines, OverflowBehavior::KeepFull)
 }
 
+fn finish_truncated_lines(
+    mut lines: Vec<String>,
+    mut current: String,
+    ellipsis_end: usize,
+) -> Vec<String> {
+    current.truncate(ellipsis_end);
+    trim_trailing_ascii_space(&mut current);
+    current.push('…');
+    lines.push(current);
+    lines
+}
+
 fn wrap_to_lines_with_overflow(
     text: &str,
     max_cols: usize,
@@ -194,6 +196,11 @@ fn wrap_to_lines_with_overflow(
                 trim_trailing_ascii_space(&mut current);
                 lines.push(std::mem::take(&mut current));
                 current_width = 0;
+                if lines.len() + 1 >= max_lines {
+                    overflow_started = true;
+                    overflow_ellipsis_end = 0;
+                    overflow_prev_zwj = false;
+                }
             } else {
                 overflow_started = true;
             }
@@ -203,11 +210,7 @@ fn wrap_to_lines_with_overflow(
         }
         if overflow_started && !current.is_empty() {
             if !unlimited && current_width + 1 > wrap_width {
-                current.truncate(overflow_ellipsis_end);
-                trim_trailing_ascii_space(&mut current);
-                current.push('…');
-                lines.push(current);
-                return lines;
+                return finish_truncated_lines(lines, current, overflow_ellipsis_end);
             }
             current.push(' ');
             current_width += 1;
@@ -240,11 +243,7 @@ fn wrap_to_lines_with_overflow(
                 }
             }
             if overflow_started && !unlimited && !extends && current_width + ch_width > wrap_width {
-                current.truncate(overflow_ellipsis_end);
-                trim_trailing_ascii_space(&mut current);
-                current.push('…');
-                lines.push(current);
-                return lines;
+                return finish_truncated_lines(lines, current, overflow_ellipsis_end);
             }
             current.push(normalized_ch);
             current_width += ch_width;
@@ -315,8 +314,31 @@ pub(crate) fn split_heading_prefix(trimmed: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Returns `true` when `trimmed` ends with sentence/clause-terminating punctuation
+/// (excluding common Latin abbreviations like `e.g.`, `i.e.`, `etc.`, `vs.`), indicating
+/// an intentional hard line break rather than an 80-column soft wrap.
+fn ends_with_hard_line_break(trimmed: &str) -> bool {
+    let lower_tail = trimmed.trim_end_matches(['"', '\'', ')', ']', '”', '’', '）', '》', '」']);
+    if lower_tail.ends_with("e.g.")
+        || lower_tail.ends_with("i.e.")
+        || lower_tail.ends_with("etc.")
+        || lower_tail.ends_with("vs.")
+        || lower_tail.ends_with("E.g.")
+        || lower_tail.ends_with("I.e.")
+    {
+        return false;
+    }
+    lower_tail.chars().next_back().is_some_and(|ch| {
+        matches!(
+            ch,
+            '.' | '!' | '?' | ':' | ';' | '。' | '！' | '？' | '：' | '；'
+        )
+    })
+}
+
 /// Unwrap soft single newlines inside 80-column wrapped comment paragraphs while preserving
-/// blank-line paragraph breaks, headings, list items, blockquotes, and fenced code blocks.
+/// blank-line paragraph breaks, sentence-ending hard breaks, headings, list items, blockquotes,
+/// and fenced code blocks.
 pub(crate) fn unwrap_comment_soft_newlines(text: &str) -> Cow<'_, str> {
     if !text.contains('\n') {
         return Cow::Borrowed(text);
@@ -324,6 +346,7 @@ pub(crate) fn unwrap_comment_soft_newlines(text: &str) -> Cow<'_, str> {
     let mut out = String::with_capacity(text.len());
     let mut fence: Option<(char, usize)> = None;
     let mut in_para = false;
+    let mut prev_hard_break = false;
 
     for raw in text.split('\n') {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
@@ -359,6 +382,7 @@ pub(crate) fn unwrap_comment_soft_newlines(text: &str) -> Cow<'_, str> {
                 }
             }
             in_para = false;
+            prev_hard_break = false;
             continue;
         }
         if split_heading_prefix(trimmed).is_some() {
@@ -367,22 +391,25 @@ pub(crate) fn unwrap_comment_soft_newlines(text: &str) -> Cow<'_, str> {
             }
             out.push_str(trimmed);
             in_para = false;
+            prev_hard_break = false;
             continue;
         }
         let starts_block = trimmed.starts_with("- ")
             || trimmed.starts_with("* ")
             || trimmed.starts_with("+ ")
             || trimmed.starts_with("> ")
-            || ordered_list_prefix_len(trimmed).is_some();
+            || ordered_list_prefix_len(trimmed).is_some()
+            || split_doxygen_tag_prefix(trimmed).is_some();
         if starts_block {
             if !out.is_empty() && !out.ends_with('\n') {
                 out.push('\n');
             }
             out.push_str(trimmed);
             in_para = true;
+            prev_hard_break = ends_with_hard_line_break(trimmed);
             continue;
         }
-        if in_para {
+        if in_para && !prev_hard_break {
             out.push(' ');
             out.push_str(trimmed);
         } else {
@@ -392,6 +419,7 @@ pub(crate) fn unwrap_comment_soft_newlines(text: &str) -> Cow<'_, str> {
             out.push_str(trimmed);
             in_para = true;
         }
+        prev_hard_break = ends_with_hard_line_break(trimmed);
     }
 
     let trimmed_end = out.trim_end().len();
@@ -401,6 +429,235 @@ pub(crate) fn unwrap_comment_soft_newlines(text: &str) -> Cow<'_, str> {
         out.drain(..trimmed_start);
     }
     Cow::Owned(out)
+}
+
+/// Split a Doxygen / `JSDoc` / Javadoc tag line (e.g. `@brief ...`, `\@brief ...`,
+/// `@param __t ...`, `\@param \_\_t ...`, `@param[in,out] buf ...`, `@return ...`,
+/// `@since C++11`, `\brief ...`, `\\brief ...`) into a verbatim tag prefix (including
+/// the parameter/symbol identifier for `@param`/`@tparam`/`@retval`/`@throw`/`@throws`/
+/// `@exception`) and the remaining translatable prose body.
+pub(crate) fn split_doxygen_tag_prefix(line: &str) -> Option<(&str, &str)> {
+    let leading_ws = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let trimmed = &line[leading_ws..];
+    let sigil_len = if trimmed.starts_with("\\@") || trimmed.starts_with("\\\\") {
+        2
+    } else if trimmed.starts_with('@') || trimmed.starts_with('\\') {
+        1
+    } else {
+        return None;
+    };
+    let after_sigil = &trimmed[sigil_len..];
+    let tag_len = after_sigil
+        .bytes()
+        .take_while(u8::is_ascii_alphabetic)
+        .count();
+    if tag_len < 2 {
+        return None;
+    }
+    let tag_name = &after_sigil[..tag_len];
+    let mut cursor = sigil_len + tag_len;
+    // Optional Doxygen direction qualifier like `@param[in]`, `@param[in,out]`.
+    if trimmed.as_bytes().get(cursor) == Some(&b'[')
+        && let Some(close_rel) = trimmed[cursor..].find(']')
+    {
+        cursor += close_rel + 1;
+    }
+    // Must be followed by whitespace or end-of-line (avoid matching `@foo.bar` / email addresses).
+    if let Some(&next_byte) = trimmed.as_bytes().get(cursor) {
+        if next_byte != b' ' && next_byte != b'\t' {
+            return None;
+        }
+    } else {
+        return Some((line, &line[line.len()..]));
+    }
+    let ws_after_tag = trimmed[cursor..]
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    cursor += ws_after_tag;
+
+    // Keep the identifier token verbatim for tags whose first argument is a symbol/value name.
+    let takes_ident_arg = ["param", "tparam", "retval", "throw", "throws", "exception"]
+        .iter()
+        .any(|kw| tag_name.eq_ignore_ascii_case(kw));
+    if takes_ident_arg && cursor < trimmed.len() {
+        let ident_len = trimmed[cursor..]
+            .bytes()
+            .take_while(|&b| b != b' ' && b != b'\t')
+            .count();
+        let after_ident = cursor + ident_len;
+        let ws_after_ident = trimmed[after_ident..]
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        cursor = after_ident + ws_after_ident;
+    }
+
+    let prefix_end = leading_ws + cursor;
+    Some((&line[..prefix_end], line[prefix_end..].trim()))
+}
+
+/// Controls whether multi-line comments are split per line into separate batch items.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LineSplitMode {
+    /// Split multi-line comments line-by-line (and always split Doxygen tag lines).
+    PerLine,
+    /// Keep non-Doxygen blocks as a single item; split only when Doxygen tag lines are present.
+    DoxygenOnly,
+}
+
+/// Zero-allocation byte-range slice descriptor referencing a normalized comment string.
+pub(crate) struct LineSpec {
+    prefix: ByteRange<usize>,
+    body: ByteRange<usize>,
+    has_batch_item: bool,
+}
+
+fn subslice_range(base: &str, sub: &str) -> ByteRange<usize> {
+    if sub.is_empty() {
+        return 0..0;
+    }
+    let base_start = base.as_ptr().addr();
+    let sub_start = sub.as_ptr().addr();
+    debug_assert!(
+        sub_start >= base_start && (sub_start - base_start) + sub.len() <= base.len(),
+        "subslice must lie within base string"
+    );
+    let start = sub_start.saturating_sub(base_start);
+    let end = (start + sub.len()).min(base.len());
+    start..end
+}
+
+/// Convert single `\n` line breaks into `CommonMark` hard line breaks (`  \n`) while preserving
+/// blank paragraph breaks and leaving fenced code blocks untouched.
+pub(crate) fn format_markdown_hard_breaks(text: &str) -> Cow<'_, str> {
+    if !text.contains('\n') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut fence: Option<(char, usize)> = None;
+    let mut lines = text
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .peekable();
+    while let Some(line) = lines.next() {
+        let next = lines.peek().copied();
+        let in_fence = if let Some((fc, min_len)) = fence {
+            if is_closing_fence(line, fc, min_len) {
+                fence = None;
+            }
+            true
+        } else if let Some((fc, min_len)) = opening_fence(line) {
+            fence = Some((fc, min_len));
+            true
+        } else {
+            false
+        };
+        out.push_str(line);
+        if let Some(next_line) = next {
+            if !in_fence && !line.trim().is_empty() && !next_line.trim().is_empty() {
+                out.push_str("  \n");
+            } else {
+                out.push('\n');
+            }
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Split `normalized` into zero-allocation [`LineSpec`] descriptors and append translatable
+/// payloads into `texts`, keeping Doxygen tag prefixes (`@brief `, `@param width `,
+/// `@throws std::invalid_argument `, etc.) verbatim and out of the translation payload.
+pub(crate) fn build_line_specs(
+    normalized: &str,
+    mode: LineSplitMode,
+    texts: &mut Vec<String>,
+) -> Vec<LineSpec> {
+    let has_doxygen = normalized
+        .lines()
+        .any(|l| split_doxygen_tag_prefix(l.trim()).is_some());
+    if (mode == LineSplitMode::PerLine && normalized.contains('\n')) || has_doxygen {
+        let mut specs = Vec::new();
+        for raw in normalized.lines() {
+            let line = raw.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some((prefix, body)) = split_doxygen_tag_prefix(line) {
+                let has_body = !body.is_empty();
+                if has_body {
+                    texts.push(body.to_owned());
+                }
+                specs.push(LineSpec {
+                    prefix: subslice_range(normalized, prefix),
+                    body: subslice_range(normalized, body),
+                    has_batch_item: has_body,
+                });
+            } else {
+                texts.push(line.to_owned());
+                specs.push(LineSpec {
+                    prefix: 0..0,
+                    body: subslice_range(normalized, line),
+                    has_batch_item: true,
+                });
+            }
+        }
+        specs
+    } else {
+        texts.push(normalized.to_owned());
+        vec![LineSpec {
+            prefix: 0..0,
+            body: 0..normalized.len(),
+            has_batch_item: true,
+        }]
+    }
+}
+
+/// Reassemble translated batch items for a single comment block, restoring verbatim Doxygen tag
+/// prefixes directly into a pre-sized buffer. Returns `None` if nothing changed.
+pub(crate) fn collect_block_translation(
+    orig: &str,
+    specs: &[LineSpec],
+    item_iter: &mut std::vec::IntoIter<rstrans_engine::pipeline::BatchTranslateItem>,
+) -> Option<String> {
+    let mut any_translated = false;
+    let mut merged = String::with_capacity(orig.len());
+    for spec in specs {
+        let prefix = &orig[spec.prefix.clone()];
+        let orig_body = &orig[spec.body.clone()];
+        if spec.has_batch_item {
+            let Some(item) = item_iter.next() else {
+                break;
+            };
+            let trimmed = item.text.trim();
+            let translated_body: Cow<'_, str> = if item.skipped || trimmed.is_empty() {
+                Cow::Borrowed(orig_body)
+            } else {
+                if trimmed != orig_body.trim() {
+                    any_translated = true;
+                }
+                fix_cjk_markdown_emphasis(trimmed)
+            };
+            if prefix.is_empty() && translated_body.is_empty() {
+                continue;
+            }
+            if !merged.is_empty() {
+                merged.push('\n');
+            }
+            merged.push_str(prefix);
+            merged.push_str(&translated_body);
+        } else {
+            let bare = prefix.trim_end();
+            if bare.is_empty() {
+                continue;
+            }
+            if !merged.is_empty() {
+                merged.push('\n');
+            }
+            merged.push_str(bare);
+        }
+    }
+    (any_translated && !merged.is_empty()).then_some(merged)
 }
 
 /// Return byte length of an ordered list prefix like `1. ` or `2) ` if present.
@@ -1042,6 +1299,13 @@ mod tests {
             None,
             "missing space after # is not an ATX heading"
         );
+        assert_eq!(
+            unwrap_comment_soft_newlines(
+                "hello world!\ni come back.\ni come back.\ne.g.\nexample stays joined."
+            ),
+            "hello world!\ni come back.\ni come back.\ne.g. example stays joined.",
+            "sentence-ending lines must preserve hard newlines while abbreviations keep soft-unwrapping"
+        );
     }
 
     #[test]
@@ -1208,6 +1472,99 @@ mod tests {
             wrap_to_lines_full("第一段非常长的内容\n第二段非常长的内容", 12, 1),
             vec!["第一段非常长的内容 第二段非常长的内容"],
             "single-line KeepFull must return complete collapsed line"
+        );
+    }
+
+    #[test]
+    fn wrap_to_lines_full_never_exceeds_max_lines_when_final_line_is_long() {
+        let text = format!(
+            "Line one.\nLine two.\n{}",
+            "这是一段超过八十列显示宽度的最后一行翻译文本".repeat(3)
+        );
+        let wrapped = wrap_to_lines_full(&text, 80, 3);
+        assert_eq!(wrapped.len(), 3, "must never exceed max_lines=3");
+        assert_eq!(wrapped[0], "Line one.");
+        assert_eq!(wrapped[1], "Line two.");
+        assert!(wrapped[2].starts_with("这是一段超过八十列"));
+
+        let truncated = wrap_to_lines(&text, 80, 3);
+        assert_eq!(
+            truncated.len(),
+            3,
+            "truncate mode must also respect max_lines=3"
+        );
+        assert!(truncated[2].ends_with('…'));
+    }
+
+    #[test]
+    fn split_doxygen_tag_prefix_handles_escaped_directions_case_and_non_tags() {
+        assert_eq!(
+            split_doxygen_tag_prefix("@param[in,out] buf Output buffer."),
+            Some(("@param[in,out] buf ", "Output buffer."))
+        );
+        assert_eq!(
+            split_doxygen_tag_prefix(r"\@param \_\_t Arbitrary value."),
+            Some((r"\@param \_\_t ", "Arbitrary value."))
+        );
+        assert_eq!(
+            split_doxygen_tag_prefix(r"\\throws std::runtime_error On I/O failure."),
+            Some((r"\\throws std::runtime_error ", "On I/O failure."))
+        );
+        assert_eq!(
+            split_doxygen_tag_prefix("@PARAM count Total items."),
+            Some(("@PARAM count ", "Total items."))
+        );
+        assert_eq!(split_doxygen_tag_prefix("@return"), Some(("@return", "")));
+        assert_eq!(split_doxygen_tag_prefix("user@example.com"), None);
+        assert_eq!(split_doxygen_tag_prefix("@a short"), None);
+    }
+
+    #[test]
+    fn unwrap_comment_soft_newlines_keeps_periodless_doxygen_and_unwraps_continuations() {
+        let input = "@brief Constructs a sketch\n@param width The width of the matrix\nmeasured in buckets.\n@param depth Number of hash functions";
+        assert_eq!(
+            unwrap_comment_soft_newlines(input),
+            "@brief Constructs a sketch\n@param width The width of the matrix measured in buckets.\n@param depth Number of hash functions"
+        );
+    }
+
+    #[test]
+    fn wrap_to_lines_boundary_limits_zero_and_one() {
+        assert!(wrap_to_lines_full("hello", 80, 0).is_empty());
+        assert_eq!(wrap_to_lines_full("a\nb\nc", 80, 1), vec!["a b c"]);
+        assert_eq!(wrap_to_lines("   \n  ", 80, 1), Vec::<String>::new());
+    }
+
+    #[test]
+    fn build_and_collect_bare_doxygen_tags_never_panics_on_empty_body() {
+        let normalized = String::from("@deprecated\n@param width Width of the sketch\n@brief");
+        let mut texts = Vec::new();
+        let specs = build_line_specs(&normalized, LineSplitMode::PerLine, &mut texts);
+        assert_eq!(texts, vec!["Width of the sketch"]);
+        assert_eq!(specs.len(), 3);
+
+        let items = vec![rstrans_engine::pipeline::BatchTranslateItem {
+            text: "草图的宽度".to_owned(),
+            provider_id: "mock".to_owned(),
+            from_cache: false,
+            skipped: false,
+        }];
+        let mut iter = items.into_iter();
+        let merged = collect_block_translation(&normalized, &specs, &mut iter)
+            .expect("bare tags with translated sibling should reassemble");
+        assert_eq!(merged, "@deprecated\n@param width 草图的宽度\n@brief");
+    }
+
+    #[test]
+    fn format_markdown_hard_breaks_preserves_fences_and_blank_paragraphs() {
+        assert!(matches!(
+            format_markdown_hard_breaks("single line"),
+            Cow::Borrowed("single line")
+        ));
+        let input = "@brief 构造草图\n@param width 宽度\n\n```cpp\nint a = 1;\nint b = 2;\n```";
+        assert_eq!(
+            format_markdown_hard_breaks(input).as_ref(),
+            "@brief 构造草图  \n@param width 宽度\n\n```cpp\nint a = 1;\nint b = 2;\n```"
         );
     }
 }

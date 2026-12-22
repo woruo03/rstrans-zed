@@ -10,11 +10,13 @@ use rstrans_engine::providers::TranslateMode;
 use rstrans_protocol::types::{Position as RsPosition, Range as RsRange};
 use tokio_util::sync::CancellationToken;
 
+use std::borrow::Cow;
+
 use crate::config::ZedConfig;
 use crate::doc::{DocumentManager, to_rstrans_range};
 use crate::features::{
-    fix_cjk_markdown_emphasis, trimmed_fingerprint, truncate_single_line,
-    unwrap_comment_soft_newlines,
+    LineSpec, LineSplitMode, build_line_specs, collect_block_translation,
+    format_markdown_hard_breaks, truncate_single_line, unwrap_comment_soft_newlines,
 };
 
 const fn pos_le(a: RsPosition, b: RsPosition) -> bool {
@@ -49,7 +51,8 @@ pub async fn handle_inlay_hint(
     let visible = to_rstrans_range(params.range);
     let blocks = snapshot.comments_in_range(visible, 0);
 
-    let mut meta = Vec::with_capacity(blocks.len());
+    let mut entries: Vec<(Position, Cow<'_, str>, Vec<LineSpec>)> =
+        Vec::with_capacity(blocks.len());
     let mut texts = Vec::with_capacity(blocks.len());
     for block in blocks {
         if !pos_within_inclusive(block.range.end, visible) {
@@ -59,15 +62,18 @@ pub async fn handle_inlay_hint(
         if clean.is_empty() {
             continue;
         }
-        let normalized = unwrap_comment_soft_newlines(clean);
-        meta.push((
-            Position {
-                line: block.range.end.line,
-                character: block.range.end.character,
-            },
-            trimmed_fingerprint(&normalized),
-        ));
-        texts.push(normalized.into_owned());
+        let orig = unwrap_comment_soft_newlines(clean);
+        let specs = build_line_specs(&orig, LineSplitMode::DoxygenOnly, &mut texts);
+        if !specs.is_empty() {
+            entries.push((
+                Position {
+                    line: block.range.end.line,
+                    character: block.range.end.character,
+                },
+                orig,
+                specs,
+            ));
+        }
     }
     if texts.is_empty() {
         return Vec::new();
@@ -85,13 +91,12 @@ pub async fn handle_inlay_hint(
         return Vec::new();
     };
 
-    let mut hints = Vec::with_capacity(meta.len());
-    for ((pos, orig_fp), item) in meta.into_iter().zip(batch.items) {
-        if item.skipped || item.text.trim().is_empty() || trimmed_fingerprint(&item.text) == orig_fp
-        {
+    let mut hints = Vec::with_capacity(entries.len());
+    let mut item_iter = batch.items.into_iter();
+    for (pos, orig, specs) in entries {
+        let Some(cleaned) = collect_block_translation(&orig, &specs, &mut item_iter) else {
             continue;
-        }
-        let cleaned = fix_cjk_markdown_emphasis(&item.text);
+        };
         let summary = truncate_single_line(&cleaned, config.browse.max_line_width);
         hints.push(InlayHint {
             position: pos,
@@ -100,7 +105,7 @@ pub async fn handle_inlay_hint(
             text_edits: None,
             tooltip: Some(InlayHintTooltip::MarkupContent(MarkupContent {
                 kind: MarkupKind::Markdown,
-                value: cleaned.into_owned(),
+                value: format_markdown_hard_breaks(&cleaned).into_owned(),
             })),
             padding_left: Some(true),
             padding_right: Some(false),
@@ -285,6 +290,63 @@ mod tests {
         assert_eq!(hints.len(), 1);
         match hints[0].tooltip.as_ref().expect("tooltip") {
             InlayHintTooltip::MarkupContent(mc) => assert_eq!(mc.value, "**示例：** 使用通道"),
+            InlayHintTooltip::String(_) => panic!("expected markdown tooltip"),
+        }
+    }
+
+    #[tokio::test]
+    async fn preserves_doxygen_tags_and_identifiers_in_inlay_hint_and_tooltip() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": "[\"草图矩阵的深度。\", \"如果宽度或深度为零。\"]"
+                    }
+                }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::InlayHint;
+        cfg.browse.max_line_width = 120;
+
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/hint_doxygen.cpp";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "cpp".to_owned(),
+            "/**\n * @param depth The depth of the sketch matrix.\n * @throws std::invalid_argument if width or depth are zero.\n */\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let params = InlayHintParams {
+            text_document: TextDocumentIdentifier {
+                uri: Uri::from_str(uri).expect("uri"),
+            },
+            range: Range::new(Position::new(0, 0), Position::new(4, 0)),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        };
+
+        let hints =
+            handle_inlay_hint(&params, &docs, &engine, &cfg, CancellationToken::new()).await;
+        assert_eq!(hints.len(), 1);
+        match &hints[0].label {
+            InlayHintLabel::String(s) => assert_eq!(
+                s,
+                "@param depth 草图矩阵的深度。 @throws std::invalid_argument 如果宽度或深度为零。"
+            ),
+            InlayHintLabel::LabelParts(_) => panic!("expected string label"),
+        }
+        match hints[0].tooltip.as_ref().expect("tooltip") {
+            InlayHintTooltip::MarkupContent(mc) => assert_eq!(
+                mc.value,
+                "@param depth 草图矩阵的深度。  \n@throws std::invalid_argument 如果宽度或深度为零。"
+            ),
             InlayHintTooltip::String(_) => panic!("expected markdown tooltip"),
         }
     }

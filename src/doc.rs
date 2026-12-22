@@ -3,7 +3,9 @@
 use dashmap::DashMap;
 use lsp_types::{Position as LspPosition, Range as LspRange, TextDocumentContentChangeEvent};
 use ropey::Rope;
-use rstrans_extract::{DocStore, DocumentSnapshot, MergeLineComments};
+use rstrans_extract::{
+    CommentLineMeta, CommentLineRole, DocStore, DocumentSnapshot, MergeLineComments,
+};
 use rstrans_protocol::types::{DocSyncParams, Position, Range};
 
 #[derive(Debug, Clone)]
@@ -133,6 +135,31 @@ impl DocumentManager {
         self.store.reextract_all(merge_line_comments);
     }
 
+    /// Collect 0-based line numbers for `CommentLineRole::Content` lines whose body after the
+    /// comment marker prefix is non-empty, scanning the rope in-place under a single read guard.
+    pub(crate) fn non_blank_content_lines(&self, uri: &str, lines: &[CommentLineMeta]) -> Vec<u32> {
+        let entry = self.buffers.get(uri);
+        let mut out = Vec::with_capacity(lines.len());
+        for meta in lines {
+            if meta.role != CommentLineRole::Content {
+                continue;
+            }
+            let is_blank = entry.as_ref().is_some_and(|buf| {
+                let Ok(idx) = usize::try_from(meta.line) else {
+                    return false;
+                };
+                if idx >= buf.rope.len_lines() {
+                    return false;
+                }
+                is_rope_comment_line_blank(buf.rope.line(idx), &meta.prefix)
+            });
+            if !is_blank {
+                out.push(meta.line);
+            }
+        }
+        out
+    }
+
     /// Return the current text of a single 0-based line (without trailing newline).
     #[cfg(test)]
     fn line_text(&self, uri: &str, line: u32) -> Option<String> {
@@ -148,6 +175,20 @@ impl DocumentManager {
         }
         Some(s)
     }
+}
+
+fn is_rope_comment_line_blank(line: ropey::RopeSlice<'_>, prefix: &str) -> bool {
+    let mut chars = line.chars().skip_while(|c| c.is_whitespace());
+    if !prefix.is_empty() {
+        let mut probe = chars.clone();
+        let matched = prefix
+            .chars()
+            .all(|expected| probe.next() == Some(expected));
+        if matched {
+            chars = probe;
+        }
+    }
+    chars.all(char::is_whitespace)
 }
 
 /// Convert an `lsp_types::Position` into `rstrans_protocol::types::Position`.

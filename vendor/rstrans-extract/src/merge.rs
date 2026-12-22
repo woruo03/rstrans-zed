@@ -691,9 +691,34 @@ fn starts_structured_comment_line(trimmed: &str) -> bool {
     hashes > 0 && hashes <= 6 && trimmed.as_bytes().get(hashes) == Some(&b' ')
 }
 
+/// Return `true` when `text` ends with sentence/clause-terminating punctuation
+/// (excluding common Latin abbreviations like `e.g.`, `i.e.`, `etc.`, `vs.`),
+/// indicating an intentional hard line break rather than an 80-column soft wrap.
+fn ends_with_hard_line_break(text: &str) -> bool {
+    let tail = text
+        .trim_end()
+        .trim_end_matches(['"', '\'', ')', ']', '”', '’', '）', '》', '」']);
+    if tail.ends_with("e.g.")
+        || tail.ends_with("i.e.")
+        || tail.ends_with("etc.")
+        || tail.ends_with("vs.")
+        || tail.ends_with("E.g.")
+        || tail.ends_with("I.e.")
+    {
+        return false;
+    }
+    tail.chars().next_back().is_some_and(|ch| {
+        matches!(
+            ch,
+            '.' | '!' | '?' | ':' | ';' | '。' | '！' | '？' | '：' | '；'
+        )
+    })
+}
+
 /// Join comment line bodies into paragraphs, collapsing ordinary wrapped prose into
 /// single spaces while preserving blank lines as `"\n\n"` and keeping structured
-/// lines (`@param`, `@throws`, list items, headings) on separate `"\n"` lines.
+/// lines (`@param`, `@throws`, list items, headings) and sentence-ending hard breaks
+/// on separate `"\n"` lines.
 fn join_paragraphs<'a>(lines: impl IntoIterator<Item = &'a str>) -> String {
     let mut paragraphs: Vec<String> = Vec::new();
     let mut current = String::new();
@@ -706,7 +731,7 @@ fn join_paragraphs<'a>(lines: impl IntoIterator<Item = &'a str>) -> String {
             }
         } else if current.is_empty() {
             current.push_str(trimmed);
-        } else if starts_structured_comment_line(trimmed) {
+        } else if starts_structured_comment_line(trimmed) || ends_with_hard_line_break(&current) {
             current.push('\n');
             current.push_str(trimmed);
         } else {
@@ -727,9 +752,9 @@ pub fn format_comment_replacement(block: &CommentBlock, translated: &str) -> Str
     let eol = block.line_ending.as_str();
     match &block.kind {
         CommentKind::Line { prefix } => {
-            let mut out = String::new();
-            let lines: Vec<&str> = translated.split('\n').collect();
-            for (idx, raw_line) in lines.iter().enumerate() {
+            let mut out =
+                String::with_capacity(translated.len() + prefix.len() + block.indent.len() + 4);
+            for (idx, raw_line) in translated.split('\n').enumerate() {
                 if idx > 0 {
                     out.push_str(eol);
                 }

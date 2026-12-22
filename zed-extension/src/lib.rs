@@ -39,6 +39,34 @@ impl zed::Extension for RsTransExtension {
             env: env.unwrap_or_default().into_iter().collect(),
         })
     }
+
+    fn language_server_initialization_options(
+        &mut self,
+        language_server_id: &zed::LanguageServerId,
+        worktree: &zed::Worktree,
+    ) -> zed::Result<Option<zed::serde_json::Value>> {
+        if language_server_id.as_ref() != SERVER_ID {
+            return Ok(None);
+        }
+        let settings = LspSettings::for_worktree(SERVER_ID, worktree)
+            .ok()
+            .and_then(|s| s.initialization_options.or(s.settings));
+        Ok(settings)
+    }
+
+    fn language_server_workspace_configuration(
+        &mut self,
+        language_server_id: &zed::LanguageServerId,
+        worktree: &zed::Worktree,
+    ) -> zed::Result<Option<zed::serde_json::Value>> {
+        if language_server_id.as_ref() != SERVER_ID {
+            return Ok(None);
+        }
+        let settings = LspSettings::for_worktree(SERVER_ID, worktree)
+            .ok()
+            .and_then(|s| s.settings);
+        Ok(settings)
+    }
 }
 
 zed::register_extension!(RsTransExtension);

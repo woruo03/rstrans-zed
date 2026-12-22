@@ -38,6 +38,7 @@ use crate::config::{
 };
 use crate::doc::DocumentManager;
 use crate::features::code_lens::{SHOW_TRANSLATION_COMMAND, handle_code_lens};
+use crate::features::format_markdown_hard_breaks;
 use crate::features::hover::handle_hover;
 use crate::features::inlay_hint::handle_inlay_hint;
 use crate::store::{CacheStoreAdapter, open_shared_cache};
@@ -656,9 +657,13 @@ fn exec_show_translation(
     let original = args.first().and_then(Value::as_str).unwrap_or_default();
     let translated = args.get(1).and_then(Value::as_str).unwrap_or_default();
     let card_msg = if original.is_empty() {
-        translated.to_owned()
+        format_markdown_hard_breaks(translated).into_owned()
     } else {
-        format!("---\n\n{translated}\n\n---\n\n{original}")
+        format!(
+            "---\n\n{}\n\n---\n\n{}",
+            format_markdown_hard_breaks(translated),
+            format_markdown_hard_breaks(original)
+        )
     };
     let show_params = ShowMessageRequestParams {
         typ: MessageType::INFO,
@@ -913,5 +918,15 @@ mod tests {
             matches!(&msgs[0], Message::Request(r) if r.method == CodeLensRefresh::METHOD),
             "expected only codeLens/refresh"
         );
+    }
+
+    #[test]
+    fn format_markdown_hard_breaks_borrows_single_line_and_normalizes_crlf() {
+        assert!(matches!(
+            format_markdown_hard_breaks("single line"),
+            std::borrow::Cow::Borrowed("single line")
+        ));
+        assert_eq!(format_markdown_hard_breaks("a\nb\nc"), "a  \nb  \nc");
+        assert_eq!(format_markdown_hard_breaks("a\r\nb\r\n"), "a  \nb\n");
     }
 }

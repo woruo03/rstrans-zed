@@ -2,14 +2,16 @@
 
 use lsp_types::{Hover, HoverContents, HoverParams, MarkupContent, MarkupKind};
 use rstrans_engine::TranslationEngine;
-use rstrans_engine::pipeline::SkipTargetLang;
+use rstrans_engine::pipeline::{BatchTranslateRequest, SkipTargetLang};
+use rstrans_engine::providers::TranslateMode;
 use rstrans_extract::is_meaningful_content;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ZedConfig;
 use crate::doc::{DocumentManager, to_lsp_range, to_rstrans_pos};
 use crate::features::{
-    fix_cjk_markdown_emphasis, format_hover_markdown, unwrap_comment_soft_newlines,
+    LineSplitMode, build_line_specs, collect_block_translation, format_hover_markdown,
+    format_markdown_hard_breaks, unwrap_comment_soft_newlines,
 };
 
 /// Translate the comment block or meaningful string literal at the hover position.
@@ -54,23 +56,30 @@ pub async fn handle_hover(
 
     let skip = SkipTargetLang::from(config.languages.skip_if_target_lang);
     let normalized = unwrap_comment_soft_newlines(source_text);
-    let item = match engine
-        .translate_single(&normalized, None, None, skip, cancel)
-        .await
-    {
-        Ok(item) => item,
+    let mut texts = Vec::new();
+    let specs = build_line_specs(&normalized, LineSplitMode::PerLine, &mut texts);
+    if texts.is_empty() {
+        return None;
+    }
+    let req = BatchTranslateRequest {
+        items: texts,
+        source_lang: None,
+        target_lang: None,
+        skip_target_lang: skip,
+        mode: TranslateMode::Standard,
+    };
+    let batch = match engine.translate_batch(req, cancel).await {
+        Ok(batch) => batch,
         Err(err) => {
             tracing::debug!(error = %err, "hover translation skipped/failed");
             return None;
         }
     };
-
-    if item.skipped || item.text.trim().is_empty() || item.text.trim() == normalized.trim() {
-        return None;
-    }
-
-    let cleaned_translation = fix_cjk_markdown_emphasis(&item.text);
-    let body = format_hover_markdown(source_text, cleaned_translation, config.hover.content_mode);
+    let mut item_iter = batch.items.into_iter();
+    let cleaned_translation = collect_block_translation(&normalized, &specs, &mut item_iter)?;
+    let orig_md = format_markdown_hard_breaks(source_text);
+    let trans_md = format_markdown_hard_breaks(&cleaned_translation);
+    let body = format_hover_markdown(&orig_md, trans_md, config.hover.content_mode);
     Some(Hover {
         contents: HoverContents::Markup(MarkupContent {
             kind: MarkupKind::Markdown,
@@ -269,5 +278,58 @@ mod tests {
             HoverContents::Markup(m) => assert_eq!(m.value, "示例链接"),
             _ => panic!("expected markdown hover"),
         }
+    }
+
+    #[tokio::test]
+    async fn hover_preserves_multiline_doxygen_tags_and_line_breaks() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": {
+                        "content": "[\"构造草图\", \"哈希函数数\", \"如果宽度或深度为零。\"]"
+                    }
+                }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (engine, mut cfg) = make_engine(format!("{}/v1", mock.uri()));
+        cfg.hover.enabled = true;
+        cfg.hover.content_mode = HoverDisplayMode::Replace;
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/hover_doxygen.cpp";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "cpp".to_owned(),
+            concat!(
+                "/** @brief Construct sketch\n",
+                " * @param depth Number of hash functions\n",
+                " * @throws std::invalid_argument if width or depth are zero.\n",
+                " */\n",
+            )
+            .to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let hovered = handle_hover(
+            &hover_params(uri, 1, 6),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("doxygen hover");
+        let HoverContents::Markup(mc) = hovered.contents else {
+            panic!("expected markup hover");
+        };
+        assert_eq!(
+            mc.value,
+            "@brief 构造草图  \n@param depth 哈希函数数  \n@throws std::invalid_argument 如果宽度或深度为零。"
+        );
     }
 }

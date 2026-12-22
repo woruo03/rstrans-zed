@@ -1,18 +1,20 @@
 //! `textDocument/codeLens` for above/below-comment summaries and full-text cards.
 
+use std::borrow::Cow;
+
 use lsp_types::{CodeLens, CodeLensParams, Command, Position, Range};
 use rstrans_engine::TranslationEngine;
 use rstrans_engine::pipeline::{BatchTranslateRequest, SkipTargetLang};
 use rstrans_engine::providers::TranslateMode;
-use rstrans_extract::{CommentBlock, CommentLineRole};
+use rstrans_extract::CommentBlock;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{CodeLensLayout, CodeLensPosition, ZedConfig};
 use crate::doc::{DocumentManager, to_lsp_range};
 use crate::features::{
-    fix_cjk_markdown_emphasis, truncate_single_line, unwrap_comment_soft_newlines,
-    wrap_to_lines_full,
+    LineSpec, LineSplitMode, build_line_specs, collect_block_translation, truncate_single_line,
+    unwrap_comment_soft_newlines, wrap_to_lines_full,
 };
 
 /// LSP `workspace/executeCommand` name triggered when clicking a translated `CodeLens` in Zed.
@@ -38,7 +40,7 @@ pub async fn handle_code_lens(
 
     let comments = snapshot.comments();
     let total_lines = snapshot.line_count();
-    let mut entries = Vec::with_capacity(comments.len());
+    let mut entries: Vec<PendingLensEntry<'_>> = Vec::with_capacity(comments.len());
     let mut texts = Vec::with_capacity(comments.len());
     for block in comments {
         let clean = block.clean_text.trim();
@@ -51,10 +53,20 @@ pub async fn handle_code_lens(
         {
             continue;
         }
-        let normalized = unwrap_comment_soft_newlines(clean);
-        let owned_text = normalized.into_owned();
-        entries.push((to_lsp_range(block.range), owned_text.clone(), block));
-        texts.push(owned_text);
+        let orig = unwrap_comment_soft_newlines(clean);
+        let split_mode = match config.browse.code_lens_layout {
+            CodeLensLayout::PerLine => LineSplitMode::PerLine,
+            CodeLensLayout::Block => LineSplitMode::DoxygenOnly,
+        };
+        let specs = build_line_specs(&orig, split_mode, &mut texts);
+        if !specs.is_empty() {
+            entries.push(PendingLensEntry {
+                block_range: to_lsp_range(block.range),
+                block,
+                orig,
+                specs,
+            });
+        }
     }
     if texts.is_empty() {
         return Vec::new();
@@ -73,17 +85,19 @@ pub async fn handle_code_lens(
     };
 
     let mut lenses = Vec::with_capacity(entries.len());
-    for ((block_range, orig, block), item) in entries.into_iter().zip(batch.items) {
-        if item.skipped || item.text.trim().is_empty() || item.text.trim() == orig.trim() {
+    let mut item_iter = batch.items.into_iter();
+    for entry in entries {
+        let Some(cleaned) = collect_block_translation(&entry.orig, &entry.specs, &mut item_iter)
+        else {
             continue;
-        }
-        let cleaned = fix_cjk_markdown_emphasis(&item.text);
+        };
+        let content_lines = docs.non_blank_content_lines(uri, &entry.block.original_lines);
         push_block_lenses(
             &mut lenses,
-            block_range,
-            block,
-            orig,
-            cleaned.into_owned(),
+            entry.block_range,
+            content_lines,
+            entry.orig.into_owned(),
+            cleaned,
             total_lines,
             config,
         );
@@ -92,54 +106,53 @@ pub async fn handle_code_lens(
     lenses
 }
 
+struct PendingLensEntry<'a> {
+    block_range: Range,
+    block: &'a CommentBlock,
+    orig: Cow<'a, str>,
+    specs: Vec<LineSpec>,
+}
+
 fn push_block_lenses(
     lenses: &mut Vec<CodeLens>,
     block_range: Range,
-    block: &CommentBlock,
+    content_lines: Vec<u32>,
     orig: String,
     cleaned: String,
     total_lines: u32,
     config: &ZedConfig,
 ) {
     let max_width = config.browse.max_line_width;
-    let content_lines: Vec<u32> = block
-        .original_lines
-        .iter()
-        .filter(|meta| meta.role == CommentLineRole::Content)
-        .map(|meta| meta.line)
-        .collect();
-    let span_lines = content_lines.len().max(
-        usize::try_from(block_range.end.line.saturating_sub(block_range.start.line))
-            .unwrap_or(0)
-            .saturating_add(1),
-    );
+    let target_lines: Vec<u32> = if content_lines.is_empty() {
+        (block_range.start.line..=block_range.end.line).collect()
+    } else {
+        content_lines
+    };
+    let span_lines = target_lines.len();
 
     if config.browse.code_lens_layout == CodeLensLayout::PerLine && span_lines > 1 {
         let wrapped = wrap_to_lines_full(&cleaned, max_width, span_lines);
         if wrapped.len() > 1 {
             let wrapped_len = wrapped.len();
+            let last_target = target_lines
+                .get(wrapped_len.saturating_sub(1))
+                .copied()
+                .unwrap_or(block_range.end.line);
             let can_shift_below = config.browse.code_lens_position == CodeLensPosition::Below
-                && block_range
-                    .start
-                    .line
-                    .saturating_add(u32::try_from(wrapped_len).unwrap_or(u32::MAX))
-                    < total_lines;
+                && last_target.saturating_add(1) < total_lines;
+            let emit_len = wrapped_len.min(target_lines.len());
             let mut args = Some(vec![Value::String(orig), Value::String(cleaned)]);
-            for (offset, title) in wrapped.into_iter().enumerate() {
-                let raw_line = content_lines.get(offset).copied().unwrap_or_else(|| {
-                    block_range
-                        .start
-                        .line
-                        .saturating_add(u32::try_from(offset).unwrap_or(0))
-                });
+            for (offset, (title, raw_line)) in wrapped
+                .into_iter()
+                .zip(target_lines.iter().copied())
+                .enumerate()
+            {
                 let line = if can_shift_below {
-                    raw_line
-                        .saturating_add(1)
-                        .min(total_lines.saturating_sub(1))
+                    raw_line.saturating_add(1)
                 } else {
                     raw_line.min(total_lines.saturating_sub(1))
                 };
-                let arguments = if offset + 1 == wrapped_len {
+                let arguments = if offset + 1 == emit_len {
                     args.take()
                 } else {
                     args.clone()
@@ -290,7 +303,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "choices": [{ "message": { "content": "第一段完整译文。\n\n第二段完整译文。" } }]
+                "choices": [{ "message": { "content": "[\"第一段完整译文。\", \"第二段完整译文。\"]" } }]
             })))
             .mount(&mock)
             .await;
@@ -320,7 +333,7 @@ mod tests {
         .await;
         assert_eq!(lenses.len(), 2);
         assert_eq!(lenses[0].range.start.line, 1);
-        assert_eq!(lenses[1].range.start.line, 2);
+        assert_eq!(lenses[1].range.start.line, 3);
         assert_eq!(
             lenses[0].command.as_ref().map(|c| c.title.as_str()),
             Some("第一段完整译文。")
@@ -505,7 +518,7 @@ mod tests {
             uri.to_owned(),
             1,
             "rust".to_owned(),
-            "// First very long comment line explaining details.\n// Second very long comment line adding constraints.\nfn demo() {}\n".to_owned(),
+            "// First very long comment line explaining details and\n// continuing onto the second line adding constraints.\nfn demo() {}\n".to_owned(),
             1_048_576,
             rstrans_extract::MergeLineComments::Enabled,
         );
@@ -531,5 +544,609 @@ mod tests {
             combined, long_translation,
             "wrapped lenses must preserve the entire translation"
         );
+    }
+
+    #[tokio::test]
+    async fn per_line_preserves_sentence_breaks_on_short_lines_and_avoids_doc_block_line_collisions()
+     {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "[\"你好世界！\", \"我回来了。\"]" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        cfg.browse.max_line_width = 80;
+        cfg.browse.code_lens_position = CodeLensPosition::Below;
+        cfg.browse.code_lens_layout = CodeLensLayout::PerLine;
+
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/cpp_doc_perline.cpp";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "cpp".to_owned(),
+            concat!(
+                "/**\n",
+                " * hello world!\n",
+                " * i come back.\n",
+                " * i come back.\n",
+                " */\n",
+                "int main() { return 0; }\n",
+            )
+            .to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let lenses = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            lenses.len(),
+            3,
+            "short sentence-terminated lines in perLine mode must not collapse into 1 block lens"
+        );
+        let anchor_lines: Vec<u32> = lenses.iter().map(|l| l.range.start.line).collect();
+        assert_eq!(
+            anchor_lines,
+            vec![2, 3, 4],
+            "each content line (1, 2, 3) shifts below to distinct lines (2, 3, 4)"
+        );
+    }
+
+    #[tokio::test]
+    async fn per_line_doc_block_overflow_never_exceeds_content_lines_or_collides() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "[\"第一行非常非常长的译文内容\", \"第二行非常非常长的译文内容第三行溢出的译文内容\"]" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        cfg.browse.max_line_width = 20;
+        cfg.browse.code_lens_position = CodeLensPosition::Below;
+        cfg.browse.code_lens_layout = CodeLensLayout::PerLine;
+
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/doc_block_overflow.cpp";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "cpp".to_owned(),
+            "/**\n * first line.\n * second line.\n */\nint x = 0;\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let lenses = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            lenses.len(),
+            2,
+            "must cap wrapped lenses to content_lines.len() (2), not full block span (4)"
+        );
+        assert_ne!(
+            lenses[0].range.start.line, lenses[1].range.start.line,
+            "lenses must never collide on the same anchor line"
+        );
+        assert_eq!(lenses[0].range.start.line, 2);
+        assert_eq!(lenses[1].range.start.line, 3);
+    }
+
+    #[test]
+    fn extract_preserves_sentence_hard_breaks_while_joining_soft_wrapped_cpp_comments() {
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/screenshot_repro.cpp";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "cpp".to_owned(),
+            concat!(
+                "#include <iostream>\n",
+                "\n",
+                "/**\n",
+                " * hello world!\n",
+                " * it is nice to meet you\n",
+                " * i come back.\n",
+                " * i come back.\n",
+                " * i come back.\n",
+                " * i come back.\n",
+                " */\n",
+                "\n",
+                "// i come back. i come back. i come back. i come back. i come back.\n",
+                "// it is a nice day.\n",
+                "\n",
+                "// Exclude ' ' from printf flags so English prose like \"Save 50% of time\" or \"100% done\"\n",
+                "// is never misclassified as a format specifier.\n",
+            )
+            .to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        let snap = docs.snapshot(uri).expect("snapshot");
+        let comments = snap.comments();
+        assert_eq!(comments.len(), 3);
+        assert_eq!(
+            comments[0].clean_text,
+            "hello world!\nit is nice to meet you i come back.\ni come back.\ni come back.\ni come back."
+        );
+        assert_eq!(
+            comments[1].clean_text,
+            "i come back. i come back. i come back. i come back. i come back.\nit is a nice day."
+        );
+        assert_eq!(
+            comments[2].clean_text,
+            "Exclude ' ' from printf flags so English prose like \"Save 50% of time\" or \"100% done\" is never misclassified as a format specifier."
+        );
+    }
+
+    #[tokio::test]
+    async fn per_line_sends_separate_batch_items_so_html_providers_cannot_collapse_lines() {
+        let mock = MockServer::start().await;
+        // Return 2 separate items for the 2-line comment block even without any `<br>` tags.
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": {
+                        "content": "[\"我回来了。我回来了。\", \"今天天气真好。\"]"
+                    }
+                }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        cfg.browse.max_line_width = 80;
+        cfg.browse.code_lens_position = CodeLensPosition::Below;
+        cfg.browse.code_lens_layout = CodeLensLayout::PerLine;
+
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/perline_separate_items.cpp";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "cpp".to_owned(),
+            "// i come back. i come back.\n// it is a nice day.\nint x = 0;\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let lenses = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(lenses.len(), 2, "must emit 2 separate CodeLenses");
+        assert_eq!(lenses[0].range.start.line, 1);
+        assert_eq!(lenses[1].range.start.line, 2);
+        assert_eq!(
+            lenses[0].command.as_ref().map(|c| c.title.as_str()),
+            Some("我回来了。我回来了。")
+        );
+        assert_eq!(
+            lenses[1].command.as_ref().map(|c| c.title.as_str()),
+            Some("今天天气真好。")
+        );
+    }
+
+    #[tokio::test]
+    async fn per_line_preserves_doxygen_tags_and_aligns_across_blank_comment_lines() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": {
+                        "content": "[\"草图构造函数。\", \"草图矩阵的宽度。\", \"草图矩阵的深度。\", \"如果宽度或深度为零。\"]"
+                    }
+                }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        cfg.browse.max_line_width = 80;
+        cfg.browse.code_lens_position = CodeLensPosition::Below;
+        cfg.browse.code_lens_layout = CodeLensLayout::PerLine;
+
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/bustub_doxygen_blank.cpp";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "cpp".to_owned(),
+            concat!(
+                "/**\n",
+                " * Constructor for the count-min sketch.\n",
+                " *\n",
+                " * @param width The width of the sketch matrix.\n",
+                " * @param depth The depth of the sketch matrix.\n",
+                " * @throws std::invalid_argument if width or depth are zero.\n",
+                " */\n",
+                "template <typename KeyType>\n",
+            )
+            .to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let lenses = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(lenses.len(), 4);
+        // Line 1 -> below line 2; lines 3, 4, 5 -> below lines 4, 5, 6 (skipping blank `*` line 2).
+        let lines: Vec<u32> = lenses.iter().map(|l| l.range.start.line).collect();
+        assert_eq!(lines, vec![2, 4, 5, 6]);
+        let titles: Vec<&str> = lenses
+            .iter()
+            .filter_map(|l| l.command.as_ref().map(|c| c.title.as_str()))
+            .collect();
+        assert_eq!(
+            titles,
+            vec![
+                "草图构造函数。",
+                "@param width 草图矩阵的宽度。",
+                "@param depth 草图矩阵的深度。",
+                "@throws std::invalid_argument 如果宽度或深度为零。",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn per_line_keeps_periodless_doxygen_tags_on_separate_lines() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": {
+                        "content": "[\"构造具有指定尺寸的 count-min 草图\", \"桶数\", \"哈希函数数\"]"
+                    }
+                }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        cfg.browse.max_line_width = 80;
+        cfg.browse.code_lens_position = CodeLensPosition::Below;
+        cfg.browse.code_lens_layout = CodeLensLayout::PerLine;
+
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/bustub_brief_no_period.cpp";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "cpp".to_owned(),
+            concat!(
+                "  /** @brief Constructs a count-min sketch with specified dimensions\n",
+                "   * @param width Number of buckets\n",
+                "   * @param depth Number of hash functions\n",
+                "   */\n",
+                "  explicit CountMinSketch(uint32_t width, uint32_t depth);\n",
+            )
+            .to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let lenses = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(lenses.len(), 3);
+        let lines: Vec<u32> = lenses.iter().map(|l| l.range.start.line).collect();
+        assert_eq!(lines, vec![1, 2, 3]);
+        let titles: Vec<&str> = lenses
+            .iter()
+            .filter_map(|l| l.command.as_ref().map(|c| c.title.as_str()))
+            .collect();
+        assert_eq!(
+            titles,
+            vec![
+                "@brief 构造具有指定尺寸的 count-min 草图",
+                "@param width 桶数",
+                "@param depth 哈希函数数",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn per_line_aligns_bustub_banner_lines_skipping_blank_comment_lines() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": {
+                        "content": "[\"巴士浴缸\", \"count_min_sketch.cpp\", \"识别：src/primer/count_min_sketch.cpp\", \"版权所有 (c) 2015-2025，卡内基梅隆大学数据库组\"]"
+                    }
+                }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        cfg.browse.max_line_width = 80;
+        cfg.browse.code_lens_position = CodeLensPosition::Below;
+        cfg.browse.code_lens_layout = CodeLensLayout::PerLine;
+
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/bustub_banner.cpp";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "cpp".to_owned(),
+            concat!(
+                "//===----------------------------------------------------------------------===//\n",
+                "//\n",
+                "//                         BusTub\n",
+                "//\n",
+                "// count_min_sketch.cpp\n",
+                "//\n",
+                "// Identification: src/primer/count_min_sketch.cpp\n",
+                "//\n",
+                "// Copyright (c) 2015-2025, Carnegie Mellon University Database Group\n",
+                "//\n",
+                "//===----------------------------------------------------------------------===//\n",
+                "#include <iostream>\n",
+            )
+            .to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let lenses = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(lenses.len(), 4);
+        // Source content lines are 2, 4, 6, 8 -> Below places lenses on 3, 5, 7, 9.
+        let lines: Vec<u32> = lenses.iter().map(|l| l.range.start.line).collect();
+        assert_eq!(lines, vec![3, 5, 7, 9]);
+    }
+
+    #[tokio::test]
+    async fn per_line_does_not_panic_when_final_line_exceeds_max_width() {
+        let mock = MockServer::start().await;
+        let long_cn = "这是一段非常长而且明确超过八十列显示宽度的最后一行翻译结果，用来验证绝对不会越界崩溃。";
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": {
+                        "content": format!("[\"第一行。\", \"第二行。\", \"{long_cn}\"]")
+                    }
+                }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        cfg.browse.max_line_width = 80;
+        cfg.browse.code_lens_position = CodeLensPosition::Below;
+        cfg.browse.code_lens_layout = CodeLensLayout::PerLine;
+
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/long_last_line.cpp";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "cpp".to_owned(),
+            "// First line.
+// Second line.
+// A very long third line that translates past 80 columns.
+int x = 0;
+"
+            .to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let lenses = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(lenses.len(), 3);
+        assert_eq!(
+            lenses[2].command.as_ref().map(|c| c.title.as_str()),
+            Some(long_cn)
+        );
+    }
+
+    #[tokio::test]
+    async fn per_line_handles_crlf_and_six_blank_star_lines_accurately() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": {
+                        "content": "[\"草图构造函数。\", \"草图矩阵的宽度。\", \"草图矩阵的深度。\", \"如果宽度或深度为零。\"]"
+                    }
+                }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        cfg.browse.code_lens_position = CodeLensPosition::Below;
+        cfg.browse.code_lens_layout = CodeLensLayout::PerLine;
+
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/crlf_six_blanks.cpp";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "cpp".to_owned(),
+            concat!(
+                "/**\r\n",
+                " * Constructor for the count-min sketch.\r\n",
+                " *\r\n",
+                " *\r\n",
+                " *\r\n",
+                " *\r\n",
+                " *\r\n",
+                " *\r\n",
+                " * @param width The width of the sketch matrix.\r\n",
+                " * @param depth The depth of the sketch matrix.\r\n",
+                " * @throws std::invalid_argument if width or depth are zero.\r\n",
+                " */\r\n",
+                "int main() {}\r\n",
+            )
+            .to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let lenses = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(lenses.len(), 4);
+        // Content lines: 1, 8, 9, 10 -> Below anchors: 2, 9, 10, 11.
+        let lines: Vec<u32> = lenses.iter().map(|l| l.range.start.line).collect();
+        assert_eq!(lines, vec![2, 9, 10, 11]);
+    }
+
+    #[tokio::test]
+    async fn bare_doxygen_tag_and_decorative_banner_only_emit_no_spurious_lenses() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "构造草图" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        cfg.browse.code_lens_position = CodeLensPosition::Below;
+        cfg.browse.code_lens_layout = CodeLensLayout::PerLine;
+
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/bare_doxygen.cpp";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "cpp".to_owned(),
+            concat!(
+                "//===------===//\n",
+                "/** @return */\n",
+                "/** @brief Construct sketch */\n",
+                "int x = 0;\n",
+            )
+            .to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let lenses = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(lenses.len(), 1);
+        assert_eq!(lenses[0].range.start.line, 3);
+        assert_eq!(
+            lenses[0].command.as_ref().map(|c| c.title.as_str()),
+            Some("@brief 构造草图")
+        );
+    }
+
+    #[tokio::test]
+    async fn per_line_at_eof_clamps_safely_without_shifting_past_last_line() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "[\"第一句。\", \"第二句。\"]" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        cfg.browse.code_lens_position = CodeLensPosition::Below;
+        cfg.browse.code_lens_layout = CodeLensLayout::PerLine;
+
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/eof_comment.cpp";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "cpp".to_owned(),
+            "// First sentence.\n// Second sentence.".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let lenses = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(lenses.len(), 2);
+        // No trailing line after line 1 -> falls back to Above (lines 0 and 1).
+        assert_eq!(lenses[0].range.start.line, 0);
+        assert_eq!(lenses[1].range.start.line, 1);
     }
 }
