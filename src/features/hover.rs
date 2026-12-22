@@ -3,7 +3,7 @@
 use lsp_types::{Hover, HoverContents, HoverParams, MarkupContent, MarkupKind};
 use rstrans_engine::TranslationEngine;
 use rstrans_engine::pipeline::SkipTargetLang;
-use rstrans_extract::is_meaningful_string;
+use rstrans_extract::is_meaningful_content;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ZedConfig;
@@ -38,12 +38,12 @@ pub async fn handle_hover(
     let (source_text, span_range) = if config.hover.translate_comments
         && let Some(comment) = snapshot.comment_at(pos)
     {
-        (comment.clean_text, comment.range)
+        (comment.clean_text.as_str(), comment.range)
     } else if config.hover.translate_strings
         && let Some(string_span) = snapshot.string_at(pos)
-        && (!config.extract.filter_trivial_strings || is_meaningful_string(&string_span.content))
+        && (!config.extract.filter_trivial_strings || is_meaningful_content(&string_span.content))
     {
-        (string_span.content, string_span.range)
+        (string_span.content.as_str(), string_span.range)
     } else {
         return None;
     };
@@ -53,7 +53,7 @@ pub async fn handle_hover(
     }
 
     let skip = SkipTargetLang::from(config.languages.skip_if_target_lang);
-    let normalized = unwrap_comment_soft_newlines(&source_text);
+    let normalized = unwrap_comment_soft_newlines(source_text);
     let item = match engine
         .translate_single(&normalized, None, None, skip, cancel)
         .await
@@ -70,7 +70,7 @@ pub async fn handle_hover(
     }
 
     let cleaned_translation = fix_cjk_markdown_emphasis(&item.text);
-    let body = format_hover_markdown(&source_text, cleaned_translation, config.hover.content_mode);
+    let body = format_hover_markdown(source_text, cleaned_translation, config.hover.content_mode);
     Some(Hover {
         contents: HoverContents::Markup(MarkupContent {
             kind: MarkupKind::Markdown,
@@ -83,43 +83,18 @@ pub async fn handle_hover(
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
-    use std::sync::Arc;
 
     use lsp_types::{Position, TextDocumentIdentifier, TextDocumentPositionParams, Uri};
-    use rstrans_cache::{CacheBackend, TranslationCache};
-    use rstrans_protocol::config::{HoverDisplayMode, ProviderConfig, ProviderType};
+    use rstrans_protocol::config::HoverDisplayMode;
     use serde_json::json;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
-    use crate::store::CacheStoreAdapter;
+    use crate::test_support::make_test_engine;
 
     fn make_engine(base_url: String) -> (TranslationEngine, ZedConfig) {
-        let cfg = ZedConfig {
-            providers: vec![ProviderConfig {
-                id: "mock".to_owned(),
-                r#type: ProviderType::OpenaiCompatible,
-                enabled: true,
-                mirror: None,
-                base_url: Some(base_url),
-                model: Some("test".to_owned()),
-                api_key_secret: None,
-                api_key_env: None,
-                api_key: Some("key".to_owned()),
-                rate_limit: None,
-                batch: None,
-                timeout_ms: Some(5_000),
-            }],
-            ..ZedConfig::default()
-        };
-        let mut cfg = cfg;
-        cfg.hover.enabled = true;
-        let rt_cfg = cfg.to_runtime_config().expect("rt cfg");
-        let cache =
-            TranslationCache::open(CacheBackend::InMemory, rt_cfg.cache.clone()).expect("cache");
-        let engine =
-            TranslationEngine::new(rt_cfg, Arc::new(CacheStoreAdapter::new(cache))).expect("eng");
+        let (cfg, engine) = make_test_engine(base_url);
         (engine, cfg)
     }
 

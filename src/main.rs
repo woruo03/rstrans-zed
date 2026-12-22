@@ -58,51 +58,65 @@ fn main() -> Result<()> {
         Some(Command::ClearCache) => {
             let db_path = rstrans_lsp::config::default_cache_db_path();
             let removed = rstrans_lsp::store::clear_disk_cache_files(&db_path)?;
-            println!("Cleared {removed} cache file(s) at {}", db_path.display());
-            println!("Restart language servers in Zed to flush in-memory LRU caches.");
+            #[expect(clippy::print_stdout, reason = "CLI subcommand output")]
+            {
+                println!("Cleared {removed} cache file(s) at {}", db_path.display());
+                println!("Restart language servers in Zed to flush in-memory LRU caches.");
+            }
             Ok(())
         }
         Some(Command::CachePath) => {
-            println!("{}", rstrans_lsp::config::default_cache_db_path().display());
+            #[expect(clippy::print_stdout, reason = "CLI subcommand output")]
+            {
+                println!("{}", rstrans_lsp::config::default_cache_db_path().display());
+            }
             Ok(())
         }
         Some(Command::CheckConfig) => {
             let (cfg, source) = rstrans_lsp::config::load_config()?;
-            let _validated = cfg.to_runtime_config()?;
-            let enabled_providers: Vec<&str> = cfg
+            let validated = cfg.to_runtime_config()?;
+            let enabled_providers: Vec<&str> = validated
                 .providers
                 .iter()
                 .filter(|p| p.enabled)
                 .map(|p| p.id.as_str())
                 .collect();
-            println!("Config source : {source:?}");
-            println!("Providers     : {}", enabled_providers.join(", "));
-            println!(
-                "Languages     : {} -> {} (skip_if_target={})",
-                cfg.languages.source, cfg.languages.target, cfg.languages.skip_if_target_lang
-            );
-            println!(
-                "Hover         : enabled={} mode={:?}",
-                cfg.hover.enabled, cfg.hover.content_mode
-            );
-            println!(
-                "Browse        : mode={:?} max_line_width={} code_lens_position={:?} code_lens_layout={:?}",
-                cfg.browse.mode,
-                cfg.browse.max_line_width,
-                cfg.browse.code_lens_position,
-                cfg.browse.code_lens_layout
-            );
-            println!(
-                "Proxy         : hover={} diagnostics={} timeout_ms={} mode={:?}",
-                cfg.proxy.translate_hover,
-                cfg.proxy.translate_diagnostics,
-                cfg.proxy.hover_timeout_ms,
-                cfg.proxy.hover_content_mode
-            );
-            println!(
-                "Cache DB      : {}",
-                rstrans_lsp::config::default_cache_db_path().display()
-            );
+            let provider_summary = if enabled_providers.is_empty() {
+                "none (warning: no translation providers enabled)".to_owned()
+            } else {
+                enabled_providers.join(", ")
+            };
+            #[expect(clippy::print_stdout, reason = "CLI subcommand output")]
+            {
+                println!("Config source : {source:?}");
+                println!("Providers     : {provider_summary}");
+                println!(
+                    "Languages     : {} -> {} (skip_if_target={})",
+                    cfg.languages.source, cfg.languages.target, cfg.languages.skip_if_target_lang
+                );
+                println!(
+                    "Hover         : enabled={} mode={:?}",
+                    cfg.hover.enabled, cfg.hover.content_mode
+                );
+                println!(
+                    "Browse        : mode={:?} max_line_width={} code_lens_position={:?} code_lens_layout={:?}",
+                    cfg.browse.mode,
+                    cfg.browse.max_line_width,
+                    cfg.browse.code_lens_position,
+                    cfg.browse.code_lens_layout
+                );
+                println!(
+                    "Proxy         : hover={} diagnostics={} timeout_ms={} mode={:?}",
+                    cfg.proxy.translate_hover,
+                    cfg.proxy.translate_diagnostics,
+                    cfg.proxy.hover_timeout_ms,
+                    cfg.proxy.hover_content_mode
+                );
+                println!(
+                    "Cache DB      : {}",
+                    rstrans_lsp::config::default_cache_db_path().display()
+                );
+            }
             Ok(())
         }
     }

@@ -1,8 +1,9 @@
 //! Standalone LSP server (`rstrans-lsp`) implementing `hover`, `inlayHint`, and `codeLens`.
 
+use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
@@ -13,15 +14,14 @@ use lsp_types::notification::{
     DidOpenTextDocument, Notification as _, ShowMessage,
 };
 use lsp_types::request::{
-    CodeLensRefresh, CodeLensRequest, CodeLensResolve, ExecuteCommand, HoverRequest,
-    InlayHintRefreshRequest, InlayHintRequest, InlayHintResolveRequest, Request as _,
-    ShowMessageRequest,
+    CodeLensRefresh, CodeLensRequest, ExecuteCommand, HoverRequest, InlayHintRefreshRequest,
+    InlayHintRequest, Request as _, ShowMessageRequest,
 };
 use lsp_types::{
     CodeLensOptions, ExecuteCommandOptions, HoverProviderCapability, InitializeParams,
-    InlayHintOptions, InlayHintServerCapabilities, MessageActionItem, MessageType, OneOf,
-    ServerCapabilities, ShowMessageParams, ShowMessageRequestParams, TextDocumentSyncCapability,
-    TextDocumentSyncKind, WorkDoneProgressOptions,
+    MessageActionItem, MessageType, OneOf, ServerCapabilities, ShowMessageParams,
+    ShowMessageRequestParams, TextDocumentSyncCapability, TextDocumentSyncKind,
+    WorkDoneProgressOptions,
 };
 use rstrans_cache::{CacheBackend, TranslationCache};
 use rstrans_engine::TranslationEngine;
@@ -33,16 +33,14 @@ use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{
-    ConfigSource, ZedConfig, default_cache_db_path, file_uri_to_path, load_config,
+    ConfigSource, ZedConfig, default_cache_db_path, extract_workspace_root_from_json, load_config,
     load_config_for_workspace, resolve_for_lsp_update,
 };
 use crate::doc::DocumentManager;
-use crate::features::code_lens::{
-    SHOW_TRANSLATION_COMMAND, handle_code_lens, handle_code_lens_resolve,
-};
+use crate::features::code_lens::{SHOW_TRANSLATION_COMMAND, handle_code_lens};
 use crate::features::hover::handle_hover;
-use crate::features::inlay_hint::{handle_inlay_hint, handle_inlay_hint_resolve};
-use crate::store::CacheStoreAdapter;
+use crate::features::inlay_hint::handle_inlay_hint;
+use crate::store::{CacheStoreAdapter, open_shared_cache};
 
 /// LSP command ID to clear both in-memory LRU and SQLite translation caches.
 pub const CLEAR_CACHE_COMMAND: &str = "rstrans.clearCache";
@@ -51,15 +49,45 @@ pub const CACHE_STATS_COMMAND: &str = "rstrans.cacheStats";
 /// LSP command ID to reload configuration from disk (`.zed/rstrans.json` / `settings.json`).
 pub const RELOAD_CONFIG_COMMAND: &str = "rstrans.reloadConfig";
 
+#[expect(
+    clippy::as_conversions,
+    reason = "lsp_server::ErrorCode is a #[repr(i32)]-compatible enum with no From<ErrorCode> for i32"
+)]
+const fn error_code(code: lsp_server::ErrorCode) -> i32 {
+    code as i32
+}
+
 /// Shared state for the standalone `rstrans-lsp` server.
 pub struct ServerState {
     pub(crate) docs: DocumentManager,
     pub(crate) engine: TranslationEngine,
     pub(crate) cache: TranslationCache,
+    cache_db_path: Option<PathBuf>,
     config: RwLock<Arc<ZedConfig>>,
     workspace_root: RwLock<Option<PathBuf>>,
-    in_flight: DashMap<RequestId, Arc<CancellationToken>>,
+    in_flight: DashMap<RequestId, (u64, CancellationToken)>,
+    next_in_flight_seq: AtomicU64,
     next_server_req_id: AtomicI32,
+    inlay_hint_refresh_supported: AtomicBool,
+    code_lens_refresh_supported: AtomicBool,
+}
+
+impl fmt::Debug for ServerState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerState")
+            .field("cache_db_path", &self.cache_db_path)
+            .field("workspace_root", &self.workspace_root())
+            .field("in_flight_len", &self.in_flight.len())
+            .field(
+                "inlay_hint_refresh_supported",
+                &self.inlay_hint_refresh_supported.load(Ordering::Relaxed),
+            )
+            .field(
+                "code_lens_refresh_supported",
+                &self.code_lens_refresh_supported.load(Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 const _: fn() = || {
@@ -67,24 +95,62 @@ const _: fn() = || {
     assert_send_sync::<ServerState>();
 };
 
-fn read_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+fn read_lock<'a, T>(lock: &'a RwLock<T>, name: &str) -> std::sync::RwLockReadGuard<'a, T> {
     lock.read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(|_| panic!("{name} lock poisoned"))
 }
 
-fn write_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+fn write_lock<'a, T>(lock: &'a RwLock<T>, name: &str) -> std::sync::RwLockWriteGuard<'a, T> {
     lock.write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(|_| panic!("{name} lock poisoned"))
+}
+
+fn describe_config_source(source: &ConfigSource) -> String {
+    match source {
+        ConfigSource::ProjectStandaloneFile(path)
+        | ConfigSource::ProjectZedSettingsFile(path)
+        | ConfigSource::GlobalZedSettingsFile(path) => path.display().to_string(),
+        ConfigSource::LspPayload => "LSP client configuration".to_owned(),
+        ConfigSource::Default => "built-in defaults".to_owned(),
+    }
+}
+
+fn merge_line_comments_mode(config: &ZedConfig) -> MergeLineComments {
+    if config.extract.merge_adjacent_line_comments {
+        MergeLineComments::Enabled
+    } else {
+        MergeLineComments::Disabled
+    }
 }
 
 impl ServerState {
     /// Construct server state with the given cache backend and initial [`ZedConfig`].
     ///
+    /// Does not inherit the process working directory as `workspace_root`; pass an explicit root
+    /// via [`Self::new_with_workspace`] when loading project-level `.zed/` files.
+    ///
     /// # Errors
     /// Returns an error if `initial_config` fails validation, the translation cache cannot be
     /// opened, or the translation engine fails to initialize.
     pub fn new(cache_backend: CacheBackend, initial_config: ZedConfig) -> Result<Self> {
+        Self::new_with_workspace(cache_backend, initial_config, None)
+    }
+
+    /// Construct server state with an explicit cache backend, initial config, and workspace root.
+    ///
+    /// # Errors
+    /// Returns an error if `initial_config` fails validation, the translation cache cannot be
+    /// opened, or the translation engine fails to initialize.
+    pub fn new_with_workspace(
+        cache_backend: CacheBackend,
+        initial_config: ZedConfig,
+        workspace_root: Option<PathBuf>,
+    ) -> Result<Self> {
         let runtime_cfg = initial_config.to_runtime_config()?;
+        let cache_db_path = match &cache_backend {
+            CacheBackend::Persistent(path) => Some(path.clone()),
+            CacheBackend::InMemory => None,
+        };
         let cache = TranslationCache::open(cache_backend, runtime_cfg.cache.clone())
             .map_err(|err| anyhow::anyhow!("failed to open translation cache: {err}"))?;
         let store = Arc::new(CacheStoreAdapter::new(cache.clone()));
@@ -95,40 +161,87 @@ impl ServerState {
             docs: DocumentManager::new(),
             engine,
             cache,
+            cache_db_path,
             config: RwLock::new(Arc::new(initial_config)),
-            workspace_root: RwLock::new(std::env::current_dir().ok()),
+            workspace_root: RwLock::new(workspace_root),
             in_flight: DashMap::new(),
+            next_in_flight_seq: AtomicU64::new(1),
             next_server_req_id: AtomicI32::new(1),
+            inlay_hint_refresh_supported: AtomicBool::new(true),
+            code_lens_refresh_supported: AtomicBool::new(true),
+        })
+    }
+
+    fn from_shared_cache(
+        cache: TranslationCache,
+        cache_db_path: Option<PathBuf>,
+        initial_config: ZedConfig,
+        workspace_root: Option<PathBuf>,
+    ) -> Result<Self> {
+        let runtime_cfg = initial_config.to_runtime_config()?;
+        let store = Arc::new(CacheStoreAdapter::new(cache.clone()));
+        let engine = TranslationEngine::new(runtime_cfg, store)
+            .map_err(|err| anyhow::anyhow!("failed to initialize translation engine: {err}"))?;
+        Ok(Self {
+            docs: DocumentManager::new(),
+            engine,
+            cache,
+            cache_db_path,
+            config: RwLock::new(Arc::new(initial_config)),
+            workspace_root: RwLock::new(workspace_root),
+            in_flight: DashMap::new(),
+            next_in_flight_seq: AtomicU64::new(1),
+            next_server_req_id: AtomicI32::new(1),
+            inlay_hint_refresh_supported: AtomicBool::new(true),
+            code_lens_refresh_supported: AtomicBool::new(true),
         })
     }
 
     fn workspace_root(&self) -> Option<PathBuf> {
-        read_lock(&self.workspace_root).clone()
+        read_lock(&self.workspace_root, "workspace_root").clone()
     }
 
     fn set_workspace_root(&self, root: Option<PathBuf>) {
         if let Some(path) = root {
-            *write_lock(&self.workspace_root) = Some(path);
+            *write_lock(&self.workspace_root, "workspace_root") = Some(path);
         }
+    }
+
+    fn set_refresh_capabilities(&self, params: &InitializeParams) {
+        let ws_caps = params.capabilities.workspace.as_ref();
+        let inlay_refresh = ws_caps
+            .and_then(|w| w.inlay_hint.as_ref())
+            .and_then(|ih| ih.refresh_support)
+            .unwrap_or(true);
+        let lens_refresh = ws_caps
+            .and_then(|w| w.code_lens.as_ref())
+            .and_then(|cl| cl.refresh_support)
+            .unwrap_or(true);
+        self.inlay_hint_refresh_supported
+            .store(inlay_refresh, Ordering::Relaxed);
+        self.code_lens_refresh_supported
+            .store(lens_refresh, Ordering::Relaxed);
     }
 
     /// Cheap O(1) atomic-refcount snapshot of the active configuration (zero deep-clone).
     fn current_config(&self) -> Arc<ZedConfig> {
-        Arc::clone(&read_lock(&self.config))
+        Arc::clone(&read_lock(&self.config, "config"))
     }
 
     fn apply_config(&self, next: ZedConfig) -> Result<()> {
         let runtime_cfg = next.to_runtime_config()?;
+        let next_cache_cfg = runtime_cfg.cache.clone();
         self.engine
             .update_config(runtime_cfg)
             .map_err(|err| anyhow::anyhow!("failed to hot-reload engine config: {err}"))?;
-        let next_merge = next.extract.merge_adjacent_line_comments;
-        let mut guard = write_lock(&self.config);
-        let prev_merge = guard.extract.merge_adjacent_line_comments;
+        self.cache.update_config_now(next_cache_cfg);
+        let next_mode = merge_line_comments_mode(&next);
+        let mut guard = write_lock(&self.config, "config");
+        let prev_mode = merge_line_comments_mode(&guard);
         *guard = Arc::new(next);
         drop(guard);
-        if next_merge != prev_merge {
-            self.docs.reextract_all(merge_mode(next_merge));
+        if next_mode != prev_mode {
+            self.docs.reextract_all(next_mode);
         }
         tracing::info!("rstrans-lsp configuration reloaded");
         Ok(())
@@ -147,14 +260,9 @@ pub fn server_capabilities() -> ServerCapabilities {
             TextDocumentSyncKind::INCREMENTAL,
         )),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
-        inlay_hint_provider: Some(OneOf::Right(InlayHintServerCapabilities::Options(
-            InlayHintOptions {
-                work_done_progress_options: WorkDoneProgressOptions::default(),
-                resolve_provider: Some(true),
-            },
-        ))),
+        inlay_hint_provider: Some(OneOf::Left(true)),
         code_lens_provider: Some(CodeLensOptions {
-            resolve_provider: Some(true),
+            resolve_provider: None,
         }),
         execute_command_provider: Some(ExecuteCommandOptions {
             commands: vec![
@@ -182,11 +290,22 @@ pub fn run_stdio() -> Result<()> {
     });
     tracing::info!(?source, "loaded initial rstrans-lsp config");
 
+    let runtime_cfg = cfg.to_runtime_config()?;
     let db_path = default_cache_db_path();
-    let state = Arc::new(ServerState::new(CacheBackend::Persistent(db_path), cfg)?);
+    let cache = open_shared_cache(&db_path, runtime_cfg.cache);
+    let state = Arc::new(ServerState::from_shared_cache(
+        cache,
+        Some(db_path),
+        cfg,
+        std::env::current_dir().ok(),
+    )?);
     let rt = Runtime::new().context("failed to start tokio runtime")?;
 
-    run_connection(&connection, &state, &rt)?;
+    let loop_res = run_connection(&connection, &state, &rt);
+    if let Err(err) = rt.block_on(state.cache.shutdown()) {
+        tracing::warn!(error = %err, "failed to shut down translation cache cleanly");
+    }
+    loop_res?;
     io_threads.join().context("LSP IO threads failed")?;
     Ok(())
 }
@@ -202,17 +321,29 @@ pub fn run_connection(
 ) -> Result<()> {
     let caps = serde_json::to_value(server_capabilities())?;
     let init_params_val = connection.initialize(caps)?;
-    if let Ok(init_params) = serde_json::from_value::<InitializeParams>(init_params_val) {
-        state.set_workspace_root(extract_workspace_root(&init_params));
-        let opts = init_params.initialization_options.unwrap_or(Value::Null);
-        let ws = state.workspace_root();
-        if let Ok((resolved, source)) = resolve_for_lsp_update(ws.as_deref(), opts)
-            && source != ConfigSource::Default
-        {
-            tracing::info!(?source, "resolved rstrans-lsp config on initialize");
-            if let Err(err) = state.apply_config(resolved) {
-                tracing::warn!(error = %err, "ignoring invalid initialize config");
+    let ws_from_json = extract_workspace_root_from_json(&init_params_val);
+    state.set_workspace_root(ws_from_json);
+
+    match serde_json::from_value::<InitializeParams>(init_params_val) {
+        Ok(init_params) => {
+            state.set_refresh_capabilities(&init_params);
+            let opts = init_params.initialization_options.unwrap_or(Value::Null);
+            let ws = state.workspace_root();
+            match resolve_for_lsp_update(ws.as_deref(), opts) {
+                Ok((resolved, source)) if source != ConfigSource::Default => {
+                    tracing::info!(?source, "resolved rstrans-lsp config on initialize");
+                    if let Err(err) = state.apply_config(resolved) {
+                        tracing::warn!(error = %err, "ignoring invalid initialize config");
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to resolve config on initialize");
+                }
             }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to parse initialize params");
         }
     }
 
@@ -234,101 +365,113 @@ pub fn run_connection(
     }
 
     for entry in &state.in_flight {
-        entry.value().cancel();
+        entry.value().1.cancel();
     }
     Ok(())
 }
 
-const fn merge_mode(enabled: bool) -> MergeLineComments {
-    if enabled {
-        MergeLineComments::Enabled
-    } else {
-        MergeLineComments::Disabled
-    }
-}
-
-fn workspace_refresh_messages(state: &ServerState) -> [Message; 2] {
-    [InlayHintRefreshRequest::METHOD, CodeLensRefresh::METHOD].map(|method| {
-        Message::Request(Request {
+fn workspace_refresh_messages(state: &ServerState) -> Vec<Message> {
+    let mut msgs = Vec::with_capacity(2);
+    if state.inlay_hint_refresh_supported.load(Ordering::Relaxed) {
+        msgs.push(Message::Request(Request {
             id: state.next_request_id(),
-            method: method.to_owned(),
+            method: InlayHintRefreshRequest::METHOD.to_owned(),
             params: Value::Null,
-        })
-    })
+        }));
+    }
+    if state.code_lens_refresh_supported.load(Ordering::Relaxed) {
+        msgs.push(Message::Request(Request {
+            id: state.next_request_id(),
+            method: CodeLensRefresh::METHOD.to_owned(),
+            params: Value::Null,
+        }));
+    }
+    msgs
 }
 
 fn handle_notification(notif: Notification, state: &Arc<ServerState>, connection: &Connection) {
     match notif.method.as_str() {
         DidOpenTextDocument::METHOD => {
-            if let Ok(params) =
-                serde_json::from_value::<lsp_types::DidOpenTextDocumentParams>(notif.params)
-            {
-                let cfg = state.current_config();
-                state.docs.open(
-                    params.text_document.uri.to_string(),
-                    params.text_document.version,
-                    params.text_document.language_id,
-                    params.text_document.text,
-                    cfg.extract.max_file_size_bytes,
-                    merge_mode(cfg.extract.merge_adjacent_line_comments),
-                );
+            match serde_json::from_value::<lsp_types::DidOpenTextDocumentParams>(notif.params) {
+                Ok(params) => {
+                    let cfg = state.current_config();
+                    state.docs.open(
+                        params.text_document.uri.to_string(),
+                        params.text_document.version,
+                        params.text_document.language_id,
+                        params.text_document.text,
+                        cfg.extract.max_file_size_bytes,
+                        merge_line_comments_mode(&cfg),
+                    );
+                }
+                Err(err) => tracing::warn!(error = %err, "malformed textDocument/didOpen params"),
             }
         }
         DidChangeTextDocument::METHOD => {
-            if let Ok(params) =
-                serde_json::from_value::<lsp_types::DidChangeTextDocumentParams>(notif.params)
-            {
-                let cfg = state.current_config();
-                state.docs.apply_changes(
-                    params.text_document.uri.as_str(),
-                    params.text_document.version,
-                    &params.content_changes,
-                    cfg.extract.max_file_size_bytes,
-                    merge_mode(cfg.extract.merge_adjacent_line_comments),
-                );
+            match serde_json::from_value::<lsp_types::DidChangeTextDocumentParams>(notif.params) {
+                Ok(params) => {
+                    let cfg = state.current_config();
+                    state.docs.apply_changes(
+                        params.text_document.uri.as_str(),
+                        params.text_document.version,
+                        &params.content_changes,
+                        cfg.extract.max_file_size_bytes,
+                        merge_line_comments_mode(&cfg),
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "malformed textDocument/didChange params");
+                }
             }
         }
         DidCloseTextDocument::METHOD => {
-            if let Ok(params) =
-                serde_json::from_value::<lsp_types::DidCloseTextDocumentParams>(notif.params)
-            {
-                state.docs.close(params.text_document.uri.as_str());
+            match serde_json::from_value::<lsp_types::DidCloseTextDocumentParams>(notif.params) {
+                Ok(params) => state.docs.close(params.text_document.uri.as_str()),
+                Err(err) => {
+                    tracing::warn!(error = %err, "malformed textDocument/didClose params");
+                }
             }
         }
         DidChangeConfiguration::METHOD => {
-            if let Ok(params) =
-                serde_json::from_value::<lsp_types::DidChangeConfigurationParams>(notif.params)
-            {
-                let ws = state.workspace_root();
-                match resolve_for_lsp_update(ws.as_deref(), params.settings) {
-                    Ok((resolved, source)) => {
-                        tracing::info!(?source, "reloaded rstrans-lsp config");
-                        match state.apply_config(resolved) {
-                            Ok(()) => {
-                                for msg in workspace_refresh_messages(state) {
-                                    let _ = connection.sender.send(msg);
+            match serde_json::from_value::<lsp_types::DidChangeConfigurationParams>(notif.params) {
+                Ok(params) => {
+                    let ws = state.workspace_root();
+                    match resolve_for_lsp_update(ws.as_deref(), params.settings) {
+                        Ok((resolved, source)) => {
+                            tracing::info!(?source, "reloaded rstrans-lsp config");
+                            match state.apply_config(resolved) {
+                                Ok(()) => {
+                                    for msg in workspace_refresh_messages(state) {
+                                        let _ = connection.sender.send(msg);
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "ignoring invalid didChangeConfiguration update");
                                 }
                             }
-                            Err(err) => {
-                                tracing::warn!(error = %err, "ignoring invalid didChangeConfiguration update");
-                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "ignoring malformed didChangeConfiguration update");
                         }
                     }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "ignoring malformed didChangeConfiguration update");
-                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "malformed workspace/didChangeConfiguration params");
                 }
             }
         }
         Cancel::METHOD => {
-            if let Ok(params) = serde_json::from_value::<lsp_types::CancelParams>(notif.params) {
-                let id = match params.id {
-                    lsp_types::NumberOrString::Number(n) => RequestId::from(n),
-                    lsp_types::NumberOrString::String(s) => RequestId::from(s),
-                };
-                if let Some((_, token)) = state.in_flight.remove(&id) {
-                    token.cancel();
+            match serde_json::from_value::<lsp_types::CancelParams>(notif.params) {
+                Ok(params) => {
+                    let id = match params.id {
+                        lsp_types::NumberOrString::Number(n) => RequestId::from(n),
+                        lsp_types::NumberOrString::String(s) => RequestId::from(s),
+                    };
+                    if let Some((_, (_, token))) = state.in_flight.remove(&id) {
+                        token.cancel();
+                    }
                 }
+                Err(err) => tracing::warn!(error = %err, "malformed $/cancelRequest params"),
             }
         }
         _ => {}
@@ -337,6 +480,7 @@ fn handle_notification(notif: Notification, state: &Arc<ServerState>, connection
 
 fn spawn_cancellable_request<P, R, F, Fut>(
     id: RequestId,
+    method: &'static str,
     raw_params: Value,
     state: &Arc<ServerState>,
     connection: &Connection,
@@ -349,23 +493,30 @@ fn spawn_cancellable_request<P, R, F, Fut>(
     Fut: Future<Output = R> + Send + 'static,
 {
     let sender = connection.sender.clone();
-    let Ok(params) = serde_json::from_value::<P>(raw_params) else {
-        let _ = sender.send(Message::Response(Response::new_ok(id, Value::Null)));
-        return;
+    let params = match serde_json::from_value::<P>(raw_params) {
+        Ok(params) => params,
+        Err(err) => {
+            tracing::warn!(method, error = %err, "invalid LSP request params");
+            let _ = sender.send(Message::Response(Response::new_err(
+                id,
+                error_code(lsp_server::ErrorCode::InvalidParams),
+                format!("invalid params for {method}: {err}"),
+            )));
+            return;
+        }
     };
-    let cancel = Arc::new(CancellationToken::new());
-    state.in_flight.insert(id.clone(), Arc::clone(&cancel));
+    let seq = state.next_in_flight_seq.fetch_add(1, Ordering::Relaxed);
+    let cancel = CancellationToken::new();
+    state.in_flight.insert(id.clone(), (seq, cancel.clone()));
     let state = Arc::clone(state);
     rt.spawn(async move {
         let cfg = state.current_config();
-        let res = handler(params, Arc::clone(&state), cfg, (*cancel).clone()).await;
-        state
-            .in_flight
-            .remove_if(&id, |_, v| Arc::ptr_eq(v, &cancel));
+        let res = handler(params, Arc::clone(&state), cfg, cancel.clone()).await;
+        state.in_flight.remove_if(&id, |_, (s, _)| *s == seq);
         let resp = if cancel.is_cancelled() {
             Response::new_err(
                 id,
-                lsp_server::ErrorCode::RequestCanceled as i32,
+                error_code(lsp_server::ErrorCode::RequestCanceled),
                 "request cancelled".to_owned(),
             )
         } else {
@@ -383,6 +534,7 @@ fn dispatch_request(req: Request, state: &Arc<ServerState>, connection: &Connect
         HoverRequest::METHOD => {
             spawn_cancellable_request::<lsp_types::HoverParams, _, _, _>(
                 id,
+                HoverRequest::METHOD,
                 params,
                 state,
                 connection,
@@ -395,6 +547,7 @@ fn dispatch_request(req: Request, state: &Arc<ServerState>, connection: &Connect
         InlayHintRequest::METHOD => {
             spawn_cancellable_request::<lsp_types::InlayHintParams, _, _, _>(
                 id,
+                InlayHintRequest::METHOD,
                 params,
                 state,
                 connection,
@@ -404,21 +557,10 @@ fn dispatch_request(req: Request, state: &Arc<ServerState>, connection: &Connect
                 },
             );
         }
-        InlayHintResolveRequest::METHOD => {
-            spawn_cancellable_request::<lsp_types::InlayHint, _, _, _>(
-                id,
-                params,
-                state,
-                connection,
-                rt,
-                |hint, st, cfg, cancel| async move {
-                    handle_inlay_hint_resolve(hint, &st.engine, &cfg, cancel).await
-                },
-            );
-        }
         CodeLensRequest::METHOD => {
             spawn_cancellable_request::<lsp_types::CodeLensParams, _, _, _>(
                 id,
+                CodeLensRequest::METHOD,
                 params,
                 state,
                 connection,
@@ -428,25 +570,13 @@ fn dispatch_request(req: Request, state: &Arc<ServerState>, connection: &Connect
                 },
             );
         }
-        CodeLensResolve::METHOD => {
-            spawn_cancellable_request::<lsp_types::CodeLens, _, _, _>(
-                id,
-                params,
-                state,
-                connection,
-                rt,
-                |lens, st, cfg, cancel| async move {
-                    handle_code_lens_resolve(lens, &st.engine, &cfg, cancel).await
-                },
-            );
-        }
         ExecuteCommand::METHOD => {
             handle_execute_command(params, id, state, connection, rt);
         }
         _ => {
             let _ = connection.sender.send(Message::Response(Response::new_err(
                 id,
-                lsp_server::ErrorCode::MethodNotFound as i32,
+                error_code(lsp_server::ErrorCode::MethodNotFound),
                 format!("method not found: {method}"),
             )));
         }
@@ -470,11 +600,17 @@ fn handle_execute_command(
     connection: &Connection,
     rt: &Runtime,
 ) {
-    let Ok(params) = serde_json::from_value::<lsp_types::ExecuteCommandParams>(raw_params) else {
-        let _ = connection
-            .sender
-            .send(Message::Response(Response::new_ok(id, Value::Null)));
-        return;
+    let params = match serde_json::from_value::<lsp_types::ExecuteCommandParams>(raw_params) {
+        Ok(params) => params,
+        Err(err) => {
+            tracing::warn!(error = %err, "invalid workspace/executeCommand params");
+            let _ = connection.sender.send(Message::Response(Response::new_err(
+                id,
+                error_code(lsp_server::ErrorCode::InvalidParams),
+                format!("invalid params for workspace/executeCommand: {err}"),
+            )));
+            return;
+        }
     };
 
     match params.command.as_str() {
@@ -482,10 +618,13 @@ fn handle_execute_command(
         CLEAR_CACHE_COMMAND => exec_clear_cache(id, state, connection, rt),
         CACHE_STATS_COMMAND => exec_cache_stats(id, state, connection, rt),
         RELOAD_CONFIG_COMMAND => exec_reload_config(id, state, connection),
-        _ => {
-            let _ = connection
-                .sender
-                .send(Message::Response(Response::new_ok(id, Value::Null)));
+        unknown => {
+            tracing::warn!(command = unknown, "unknown executeCommand");
+            let _ = connection.sender.send(Message::Response(Response::new_err(
+                id,
+                error_code(lsp_server::ErrorCode::InvalidParams),
+                format!("unknown command: {unknown}"),
+            )));
         }
     }
 }
@@ -496,6 +635,15 @@ fn exec_show_translation(
     state: &Arc<ServerState>,
     connection: &Connection,
 ) {
+    if args.is_empty() {
+        tracing::warn!("rstrans.showTranslation called with empty arguments");
+        let _ = connection.sender.send(Message::Response(Response::new_err(
+            id,
+            error_code(lsp_server::ErrorCode::InvalidParams),
+            "rstrans.showTranslation requires at least one argument".to_owned(),
+        )));
+        return;
+    }
     let original = args.first().and_then(Value::as_str).unwrap_or_default();
     let translated = args.get(1).and_then(Value::as_str).unwrap_or_default();
     let card_msg = if original.is_empty() {
@@ -557,7 +705,7 @@ fn exec_clear_cache(
                 }
                 Response::new_err(
                     id,
-                    lsp_server::ErrorCode::InternalError as i32,
+                    error_code(lsp_server::ErrorCode::InternalError),
                     err.to_string(),
                 )
             }
@@ -574,16 +722,16 @@ fn exec_cache_stats(
 ) {
     let sender = connection.sender.clone();
     let cache = state.cache.clone();
+    let db_label = state
+        .cache_db_path
+        .as_ref()
+        .map_or_else(|| "in-memory".to_owned(), |p| p.display().to_string());
     rt.spawn(async move {
         let resp = match cache.stats().await {
             Ok(report) => {
                 let text = format!(
-                    "RsTrans cache: memory={} disk={} hits={} misses={} db={}",
-                    report.memory_entries,
-                    report.disk_entries,
-                    report.hits,
-                    report.misses,
-                    default_cache_db_path().display()
+                    "RsTrans cache: memory={} disk={} hits={} misses={} db={db_label}",
+                    report.memory_entries, report.disk_entries, report.hits, report.misses,
                 );
                 if let Some(msg) = show_message_notification(MessageType::INFO, text) {
                     let _ = sender.send(msg);
@@ -599,7 +747,7 @@ fn exec_cache_stats(
                 }
                 Response::new_err(
                     id,
-                    lsp_server::ErrorCode::InternalError as i32,
+                    error_code(lsp_server::ErrorCode::InternalError),
                     err.to_string(),
                 )
             }
@@ -619,7 +767,7 @@ fn exec_reload_config(id: RequestId, state: &Arc<ServerState>, connection: &Conn
             }
             if let Some(msg) = show_message_notification(
                 MessageType::INFO,
-                format!("RsTrans: reloaded config from {source:?}."),
+                format!("RsTrans: reloaded config from {}.", describe_config_source(&source)),
             ) {
                 let _ = connection.sender.send(msg);
             }
@@ -634,7 +782,7 @@ fn exec_reload_config(id: RequestId, state: &Arc<ServerState>, connection: &Conn
             }
             Response::new_err(
                 id,
-                lsp_server::ErrorCode::InternalError as i32,
+                error_code(lsp_server::ErrorCode::InternalError),
                 err.to_string(),
             )
         }
@@ -642,43 +790,33 @@ fn exec_reload_config(id: RequestId, state: &Arc<ServerState>, connection: &Conn
     let _ = connection.sender.send(Message::Response(resp));
 }
 
-#[expect(
-    deprecated,
-    reason = "fallback to legacy LSP root_uri/root_path when workspace_folders is absent"
-)]
-fn extract_workspace_root(params: &InitializeParams) -> Option<PathBuf> {
-    if let Some(folders) = &params.workspace_folders
-        && let Some(first) = folders.first()
-        && let Some(path) = file_uri_to_path(first.uri.as_str())
-    {
-        return Some(path);
-    }
-    if let Some(root_uri) = &params.root_uri
-        && let Some(path) = file_uri_to_path(root_uri.as_str())
-    {
-        return Some(path);
-    }
-    params.root_path.as_ref().map(PathBuf::from)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lsp_types::{Uri, WorkspaceFolder};
-    use std::str::FromStr;
 
     #[test]
-    fn advertises_incremental_sync_hover_inlay_codelens_and_command() {
+    fn advertises_incremental_sync_hover_inlay_codelens_without_resolve_and_commands() {
         let caps = server_capabilities();
         assert_eq!(
             caps.text_document_sync,
             Some(TextDocumentSyncCapability::Kind(
                 TextDocumentSyncKind::INCREMENTAL
-            ))
+            )),
+            "must advertise incremental sync"
         );
-        assert!(caps.hover_provider.is_some());
-        assert!(caps.inlay_hint_provider.is_some());
-        assert!(caps.code_lens_provider.is_some());
+        assert!(caps.hover_provider.is_some(), "must advertise hover");
+        assert_eq!(
+            caps.inlay_hint_provider,
+            Some(OneOf::Left(true)),
+            "must advertise inlay hints without resolveProvider"
+        );
+        assert_eq!(
+            caps.code_lens_provider,
+            Some(CodeLensOptions {
+                resolve_provider: None,
+            }),
+            "must advertise code lens without resolveProvider"
+        );
         let cmd = caps.execute_command_provider.expect("executeCommand");
         assert_eq!(
             cmd.commands,
@@ -687,41 +825,20 @@ mod tests {
                 CLEAR_CACHE_COMMAND.to_owned(),
                 CACHE_STATS_COMMAND.to_owned(),
                 RELOAD_CONFIG_COMMAND.to_owned(),
-            ]
+            ],
+            "must advertise expected commands"
         );
     }
 
     #[test]
-    #[allow(deprecated)]
-    fn extracts_workspace_root_with_workspace_folders_precedence() {
-        let params = InitializeParams {
-            workspace_folders: Some(vec![WorkspaceFolder {
-                uri: Uri::from_str("file:///home/dev/project%20a").expect("uri"),
-                name: "project a".to_owned(),
-            }]),
-            root_uri: Some(Uri::from_str("file:///home/dev/fallback").expect("uri")),
-            ..InitializeParams::default()
-        };
-        assert_eq!(
-            extract_workspace_root(&params),
-            Some(PathBuf::from("/home/dev/project a"))
-        );
-
-        let fallback_only = InitializeParams {
-            root_uri: Some(Uri::from_str("file:///home/dev/fallback").expect("uri")),
-            ..InitializeParams::default()
-        };
-        assert_eq!(
-            extract_workspace_root(&fallback_only),
-            Some(PathBuf::from("/home/dev/fallback"))
-        );
-    }
-
-    #[test]
-    fn apply_config_reextracts_open_documents_when_merge_setting_toggles() {
+    fn apply_config_reextracts_open_documents_and_updates_cache_config() {
         let mut cfg = ZedConfig::default();
         cfg.extract.merge_adjacent_line_comments = true;
         let state = ServerState::new(CacheBackend::InMemory, cfg.clone()).expect("server state");
+        assert!(
+            format!("{state:?}").contains("ServerState"),
+            "Debug impl must format ServerState"
+        );
 
         let uri = "file:///tmp/reextract_hot_reload.rs";
         let src = "// first comment line\n// second comment line\nfn main() {}\n";
@@ -741,6 +858,7 @@ mod tests {
 
         // Toggling merge_adjacent_line_comments to false must immediately re-extract open docs.
         cfg.extract.merge_adjacent_line_comments = false;
+        cfg.cache.max_memory_entries = 128;
         state.apply_config(cfg.clone()).expect("apply disable");
         assert_eq!(
             state.docs.snapshot(uri).expect("snapshot").comments().len(),
@@ -755,6 +873,33 @@ mod tests {
             state.docs.snapshot(uri).expect("snapshot").comments().len(),
             1,
             "re-enabling merge should collapse adjacent line comments again"
+        );
+    }
+
+    #[test]
+    fn workspace_refresh_messages_respect_client_capabilities() {
+        let state = ServerState::new(CacheBackend::InMemory, ZedConfig::default()).expect("state");
+        assert_eq!(
+            workspace_refresh_messages(&state).len(),
+            2,
+            "default should emit both refresh requests"
+        );
+
+        let params: InitializeParams = serde_json::from_value(json!({
+            "capabilities": {
+                "workspace": {
+                    "inlayHint": { "refreshSupport": false },
+                    "codeLens": { "refreshSupport": true }
+                }
+            }
+        }))
+        .expect("init params");
+        state.set_refresh_capabilities(&params);
+        let msgs = workspace_refresh_messages(&state);
+        assert_eq!(msgs.len(), 1, "only supported refresh request should emit");
+        assert!(
+            matches!(&msgs[0], Message::Request(r) if r.method == CodeLensRefresh::METHOD),
+            "expected only codeLens/refresh"
         );
     }
 }

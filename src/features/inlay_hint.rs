@@ -1,4 +1,4 @@
-//! `textDocument/inlayHint` and `inlayHint/resolve` for read-only end-of-line comment contrast.
+//! `textDocument/inlayHint` for read-only end-of-line comment contrast.
 
 use lsp_types::{
     InlayHint, InlayHintLabel, InlayHintParams, InlayHintTooltip, MarkupContent, MarkupKind,
@@ -7,21 +7,29 @@ use lsp_types::{
 use rstrans_engine::TranslationEngine;
 use rstrans_engine::pipeline::{BatchTranslateRequest, SkipTargetLang};
 use rstrans_engine::providers::TranslateMode;
+use rstrans_protocol::types::{Position as RsPosition, Range as RsRange};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ZedConfig;
 use crate::doc::{DocumentManager, to_rstrans_range};
 use crate::features::{
-    fix_cjk_markdown_emphasis, resolve_payload_translation, trimmed_fingerprint,
-    truncate_single_line, unwrap_comment_soft_newlines,
+    fix_cjk_markdown_emphasis, trimmed_fingerprint, truncate_single_line,
+    unwrap_comment_soft_newlines,
 };
+
+const fn pos_le(a: RsPosition, b: RsPosition) -> bool {
+    a.line < b.line || (a.line == b.line && a.character <= b.character)
+}
+
+const fn pos_within_inclusive(pos: RsPosition, range: RsRange) -> bool {
+    pos_le(range.start, pos) && pos_le(pos, range.end)
+}
 
 /// Batch-translate comments inside the visible `params.range` and return ready-to-render
 /// read-only end-of-line inlay hints.
 ///
-/// Zed renders `label` directly from `textDocument/inlayHint` (and drops empty-label hints
-/// without calling `inlayHint/resolve`), so visible-range comments are batch-translated here
-/// and cached in SQLite/L1 for instant subsequent scrolls.
+/// Zed renders `label` directly from `textDocument/inlayHint`, so visible-range comments are
+/// batch-translated here and cached in SQLite/L1 for instant subsequent scrolls.
 pub async fn handle_inlay_hint(
     params: &InlayHintParams,
     docs: &DocumentManager,
@@ -39,11 +47,14 @@ pub async fn handle_inlay_hint(
     };
 
     let visible = to_rstrans_range(params.range);
-    let blocks = snapshot.comments_in_ranges(&[visible], 0);
+    let blocks = snapshot.comments_in_range(visible, 0);
 
     let mut meta = Vec::with_capacity(blocks.len());
     let mut texts = Vec::with_capacity(blocks.len());
     for block in blocks {
+        if !pos_within_inclusive(block.range.end, visible) {
+            continue;
+        }
         let clean = block.clean_text.trim();
         if clean.is_empty() {
             continue;
@@ -100,69 +111,15 @@ pub async fn handle_inlay_hint(
     hints
 }
 
-/// Fallback `inlayHint/resolve` handler for clients that pass unresolved hint payloads.
-pub async fn handle_inlay_hint_resolve(
-    mut hint: InlayHint,
-    engine: &TranslationEngine,
-    config: &ZedConfig,
-    cancel: CancellationToken,
-) -> InlayHint {
-    let Some((payload, translated)) =
-        resolve_payload_translation(hint.data.take(), engine, config, cancel).await
-    else {
-        return hint;
-    };
-    let cleaned = fix_cjk_markdown_emphasis(&translated);
-    let summary = truncate_single_line(&cleaned, payload.max_line_width);
-    hint.label = InlayHintLabel::String(summary);
-    hint.tooltip = Some(InlayHintTooltip::MarkupContent(MarkupContent {
-        kind: MarkupKind::Markdown,
-        value: cleaned.into_owned(),
-    }));
-    hint
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::BrowseMode;
+    use crate::test_support::make_test_engine;
     use lsp_types::{Range, TextDocumentIdentifier, Uri, WorkDoneProgressParams};
-    use rstrans_protocol::config::{ProviderConfig, ProviderType};
     use std::str::FromStr;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    fn make_engine(base_url: String) -> (ZedConfig, TranslationEngine) {
-        let cfg = ZedConfig {
-            providers: vec![ProviderConfig {
-                id: "mock".to_owned(),
-                r#type: ProviderType::OpenaiCompatible,
-                enabled: true,
-                mirror: None,
-                base_url: Some(base_url),
-                model: Some("test".to_owned()),
-                api_key_secret: None,
-                api_key_env: None,
-                api_key: Some("k".to_owned()),
-                rate_limit: None,
-                batch: None,
-                timeout_ms: Some(5_000),
-            }],
-            ..ZedConfig::default()
-        };
-        let rt_cfg = cfg.to_runtime_config().expect("rt cfg");
-        let cache = rstrans_cache::TranslationCache::open(
-            rstrans_cache::CacheBackend::InMemory,
-            rt_cfg.cache.clone(),
-        )
-        .expect("cache");
-        let engine = TranslationEngine::new(
-            rt_cfg,
-            std::sync::Arc::new(crate::store::CacheStoreAdapter::new(cache)),
-        )
-        .expect("engine");
-        (cfg, engine)
-    }
 
     #[tokio::test]
     async fn emits_populated_hints_only_when_inlay_mode_enabled_and_within_range() {
@@ -175,7 +132,7 @@ mod tests {
             .mount(&mock)
             .await;
 
-        let (mut cfg, engine) = make_engine(format!("{}/v1", mock.uri()));
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
         let docs = DocumentManager::new();
         let uri = "file:///tmp/hint.rs";
         docs.open(
@@ -199,19 +156,60 @@ mod tests {
         assert!(
             handle_inlay_hint(&params, &docs, &engine, &cfg, CancellationToken::new())
                 .await
-                .is_empty()
+                .is_empty(),
+            "inlay hints must be suppressed in CodeLens mode"
         );
 
         cfg.browse.mode = BrowseMode::InlayHint;
         let hints =
             handle_inlay_hint(&params, &docs, &engine, &cfg, CancellationToken::new()).await;
-        assert_eq!(hints.len(), 1);
+        assert_eq!(hints.len(), 1, "only visible comment should emit hint");
         assert_eq!(hints[0].position.line, 0);
         assert!(hints[0].text_edits.is_none());
         match &hints[0].label {
             InlayHintLabel::String(s) => assert_eq!(s, "第一条注释"),
             InlayHintLabel::LabelParts(_) => panic!("expected string inlay hint label"),
         }
+    }
+
+    #[tokio::test]
+    async fn filters_out_multiline_comment_whose_end_exceeds_visible_range() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "越界注释" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::InlayHint;
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/hint_oor.rs";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "// line 0\n// line 1\n// line 2\nfn a() {}\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        // Visible range ends at line 1, while merged comment ends on line 2.
+        let params = InlayHintParams {
+            text_document: TextDocumentIdentifier {
+                uri: Uri::from_str(uri).expect("uri"),
+            },
+            range: Range::new(Position::new(0, 0), Position::new(1, 0)),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        };
+        let hints =
+            handle_inlay_hint(&params, &docs, &engine, &cfg, CancellationToken::new()).await;
+        assert!(
+            hints.is_empty(),
+            "comment ending outside visible range must not emit out-of-range hint"
+        );
     }
 
     #[tokio::test]
@@ -225,7 +223,7 @@ mod tests {
             .mount(&mock)
             .await;
 
-        let (mut cfg, engine) = make_engine(format!("{}/v1", mock.uri()));
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
         cfg.browse.mode = BrowseMode::InlayHint;
         let docs = DocumentManager::new();
         let uri = "file:///tmp/echo.rs";
@@ -233,11 +231,7 @@ mod tests {
             uri.to_owned(),
             1,
             "rust".to_owned(),
-            "// First line
-// second line
-fn a() {}
-"
-            .to_owned(),
+            "// First line\n// second line\nfn a() {}\n".to_owned(),
             1_048_576,
             rstrans_extract::MergeLineComments::Enabled,
         );
@@ -257,37 +251,6 @@ fn a() {}
     }
 
     #[tokio::test]
-    async fn resolve_returns_hint_unchanged_when_data_missing_or_malformed() {
-        let cfg = ZedConfig::default();
-        let rt_cfg = cfg.to_runtime_config().expect("rt cfg");
-        let cache = rstrans_cache::TranslationCache::open(
-            rstrans_cache::CacheBackend::InMemory,
-            rt_cfg.cache.clone(),
-        )
-        .expect("cache");
-        let engine = TranslationEngine::new(
-            rt_cfg,
-            std::sync::Arc::new(crate::store::CacheStoreAdapter::new(cache)),
-        )
-        .expect("engine");
-
-        let bare = InlayHint {
-            position: Position::new(0, 0),
-            label: InlayHintLabel::String(String::new()),
-            kind: None,
-            text_edits: None,
-            tooltip: None,
-            padding_left: None,
-            padding_right: None,
-            data: Some(serde_json::json!({"bad": 1})),
-        };
-        let resolved =
-            handle_inlay_hint_resolve(bare, &engine, &cfg, CancellationToken::new()).await;
-        assert!(resolved.tooltip.is_none());
-        assert!(resolved.data.is_none());
-    }
-
-    #[tokio::test]
     async fn fixes_cjk_markdown_emphasis_in_inlay_hint_tooltip() {
         let mock = MockServer::start().await;
         Mock::given(method("POST"))
@@ -298,7 +261,7 @@ fn a() {}
             .mount(&mock)
             .await;
 
-        let (mut cfg, engine) = make_engine(format!("{}/v1", mock.uri()));
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
         cfg.browse.mode = BrowseMode::InlayHint;
         let docs = DocumentManager::new();
         let uri = "file:///tmp/bold_hint.rs";
@@ -306,10 +269,7 @@ fn a() {}
             uri.to_owned(),
             1,
             "rust".to_owned(),
-            "// **Example:** use channel
-fn a() {}
-"
-            .to_owned(),
+            "// **Example:** use channel\nfn a() {}\n".to_owned(),
             1_048_576,
             rstrans_extract::MergeLineComments::Enabled,
         );

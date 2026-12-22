@@ -8,21 +8,8 @@ use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use rstrans_engine::TranslationEngine;
-use rstrans_engine::pipeline::SkipTargetLang;
 use rstrans_protocol::config::HoverDisplayMode;
-use tokio_util::sync::CancellationToken;
-
-use crate::config::ZedConfig;
-use serde::{Deserialize, Serialize};
 use unicode_width::UnicodeWidthChar;
-
-/// Shared payload serialized into `InlayHint::data` and `CodeLens::data` for lazy resolution.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ResolvePayload {
-    pub text: String,
-    pub max_line_width: usize,
-}
 
 /// Compact `(hash, byte_len)` fingerprint of trimmed text so `inlayHint` can detect unchanged
 /// translations without cloning the full `Vec<String>` batch payload.
@@ -31,26 +18,6 @@ pub(crate) fn trimmed_fingerprint(text: &str) -> (u64, usize) {
     let mut hasher = DefaultHasher::new();
     trimmed.hash(&mut hasher);
     (hasher.finish(), trimmed.len())
-}
-
-/// Shared lazy-resolve translation helper for `inlayHint/resolve` and `codeLens/resolve`.
-pub(crate) async fn resolve_payload_translation(
-    data: Option<serde_json::Value>,
-    engine: &TranslationEngine,
-    config: &ZedConfig,
-    cancel: CancellationToken,
-) -> Option<(ResolvePayload, String)> {
-    let payload: ResolvePayload = serde_json::from_value(data?).ok()?;
-    let normalized = unwrap_comment_soft_newlines(&payload.text);
-    let skip = SkipTargetLang::from(config.languages.skip_if_target_lang);
-    let item = engine
-        .translate_single(&normalized, None, None, skip, cancel)
-        .await
-        .ok()?;
-    if item.skipped || item.text.trim().is_empty() || item.text.trim() == normalized.trim() {
-        return None;
-    }
-    Some((payload, item.text))
 }
 
 /// Format a translated hover body relative to the original text according to `mode`.
@@ -66,43 +33,93 @@ pub fn format_hover_markdown(
     }
 }
 
+/// Returns `true` for zero-width extending characters (combining marks, variation selectors,
+/// emoji skin-tone modifiers, ZWJ) that must not be split from their preceding base scalar.
+const fn is_grapheme_extend_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200D}'
+            | '\u{FE0E}'
+            | '\u{FE0F}'
+            | '\u{1F3FB}'..='\u{1F3FF}'
+            | '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+fn char_display_width(ch: char) -> usize {
+    if ch == '\t' {
+        1
+    } else if matches!(ch, '\u{1F3FB}'..='\u{1F3FF}') {
+        0
+    } else {
+        UnicodeWidthChar::width(ch).unwrap_or(0)
+    }
+}
+
 /// Collapse multiline text to a single line and truncate cleanly by terminal display columns
-/// (CJK characters count as 2 columns), appending `…` when truncated.
+/// (CJK characters count as 2 columns), appending `…` only when the text exceeds `max_cols`.
 ///
-/// Single-pass streaming avoids intermediate `Vec<&str>` and joined `String` allocations.
+/// Normalizes `\t` to a single space and avoids splitting combining marks or ZWJ sequences.
 pub fn truncate_single_line(text: &str, max_cols: usize) -> String {
     let unlimited = max_cols == 0;
-    let limit = if unlimited {
+    let effective_max = if unlimited {
         usize::MAX
     } else {
-        max_cols.max(8).saturating_sub(1)
+        max_cols.max(8)
     };
+    let ellipsis_limit = effective_max.saturating_sub(1);
     let cap = if unlimited {
         text.len()
     } else {
-        text.len().min(max_cols.max(8).saturating_mul(4))
+        text.len().min(effective_max.saturating_mul(4))
     };
     let mut out = String::with_capacity(cap);
     let mut width = 0_usize;
     let mut need_space = false;
+    let mut prev_was_zwj = false;
+    let mut last_ellipsis_end = 0_usize;
 
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if need_space {
-            if !unlimited && width + 1 > limit {
+            if !unlimited && width + 1 > effective_max {
+                out.truncate(last_ellipsis_end);
+                trim_trailing_ascii_space(&mut out);
                 out.push('…');
                 return out;
+            }
+            if width <= ellipsis_limit {
+                last_ellipsis_end = out.len();
             }
             out.push(' ');
             width += 1;
+            prev_was_zwj = false;
         }
         for ch in line.chars() {
-            let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-            if !unlimited && width + ch_width > limit {
+            let normalized_ch = if ch == '\t' { ' ' } else { ch };
+            let extends = prev_was_zwj || is_grapheme_extend_char(normalized_ch);
+            let ch_width = if prev_was_zwj {
+                // ZWJ-joined emoji sequence shares the base glyph width in terminals.
+                0
+            } else {
+                char_display_width(normalized_ch)
+            };
+
+            if !unlimited && !extends && width + ch_width > effective_max {
+                out.truncate(last_ellipsis_end);
+                trim_trailing_ascii_space(&mut out);
                 out.push('…');
                 return out;
             }
-            out.push(ch);
+            if !extends && width <= ellipsis_limit {
+                last_ellipsis_end = out.len();
+            }
+            out.push(normalized_ch);
             width += ch_width;
+            prev_was_zwj = normalized_ch == '\u{200D}';
         }
         need_space = true;
     }
@@ -110,11 +127,17 @@ pub fn truncate_single_line(text: &str, max_cols: usize) -> String {
     out
 }
 
+fn trim_trailing_ascii_space(buf: &mut String) {
+    let trimmed = buf.trim_end().len();
+    buf.truncate(trimmed);
+}
+
 /// Wrap translated text into at most `max_lines` display lines, each fitting within `max_cols`
 /// terminal columns (defaulting to `80` when `max_cols == 0`).
 ///
 /// Preserves paragraph breaks across lines when space permits; if the text still overflows the
-/// final available line, appends `…` (or keeps the full remainder when `max_cols == 0`).
+/// final available line, streams the remainder directly and appends `…` (or keeps the full
+/// remainder when `max_cols == 0`).
 pub fn wrap_to_lines(text: &str, max_cols: usize, max_lines: usize) -> Vec<String> {
     if max_lines == 0 {
         return Vec::new();
@@ -130,52 +153,137 @@ pub fn wrap_to_lines(text: &str, max_cols: usize, max_lines: usize) -> Vec<Strin
 
     let unlimited = max_cols == 0;
     let wrap_width = if unlimited { 80 } else { max_cols.max(12) };
-    let mut lines: Vec<String> = Vec::new();
+    let mut lines: Vec<String> = Vec::with_capacity(max_lines);
     let mut current = String::new();
     let mut current_width = 0_usize;
+    let mut overflow_started = false;
+    let mut overflow_ellipsis_end = 0_usize;
+    let mut overflow_prev_zwj = false;
 
     for raw_line in text.lines() {
         let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            if !current.is_empty() {
+        if !current.is_empty() {
+            if lines.len() + 1 < max_lines {
+                trim_trailing_ascii_space(&mut current);
                 lines.push(std::mem::take(&mut current));
                 current_width = 0;
+            } else {
+                overflow_started = true;
             }
+        }
+        if trimmed.is_empty() {
             continue;
         }
-        if !current.is_empty() {
-            lines.push(std::mem::take(&mut current));
-            current_width = 0;
+        if overflow_started && !current.is_empty() {
+            if !unlimited && current_width + 1 > wrap_width {
+                current.truncate(overflow_ellipsis_end);
+                trim_trailing_ascii_space(&mut current);
+                current.push('…');
+                lines.push(current);
+                return lines;
+            }
+            if current_width <= wrap_width.saturating_sub(1) {
+                overflow_ellipsis_end = current.len();
+            }
+            current.push(' ');
+            current_width += 1;
+            overflow_prev_zwj = false;
         }
+
         for ch in trimmed.chars() {
-            let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-            if current_width > 0 && current_width + ch_width > wrap_width {
+            let normalized_ch = if ch == '\t' { ' ' } else { ch };
+            let ch_width = if overflow_prev_zwj {
+                0
+            } else {
+                char_display_width(normalized_ch)
+            };
+            let extends = overflow_prev_zwj || is_grapheme_extend_char(normalized_ch);
+
+            if !overflow_started && current_width > 0 && current_width + ch_width > wrap_width {
+                trim_trailing_ascii_space(&mut current);
                 lines.push(std::mem::take(&mut current));
                 current_width = 0;
-                if ch.is_whitespace() {
+                if lines.len() + 1 >= max_lines {
+                    overflow_started = true;
+                }
+                if normalized_ch.is_whitespace() {
                     continue;
                 }
             }
-            current.push(ch);
+            if overflow_started {
+                if !unlimited && !extends && current_width + ch_width > wrap_width {
+                    current.truncate(overflow_ellipsis_end);
+                    trim_trailing_ascii_space(&mut current);
+                    current.push('…');
+                    lines.push(current);
+                    return lines;
+                }
+                if !extends && current_width <= wrap_width.saturating_sub(1) {
+                    overflow_ellipsis_end = current.len();
+                }
+                overflow_prev_zwj = normalized_ch == '\u{200D}';
+            }
+            current.push(normalized_ch);
             current_width += ch_width;
         }
     }
     if !current.is_empty() {
+        trim_trailing_ascii_space(&mut current);
         lines.push(current);
     }
-    if lines.len() <= max_lines {
-        return lines;
-    }
-
-    // Fold any overflow lines into the final slot cleanly.
-    let overflow = lines.split_off(max_lines - 1).join(" ");
-    let last = if unlimited {
-        overflow
-    } else {
-        truncate_single_line(&overflow, wrap_width)
-    };
-    lines.push(last);
     lines
+}
+
+/// Parse a `CommonMark` §4.5 opening code fence (0..=3 leading spaces, 3+ `` ` `` or `~`).
+/// Backtick fences forbid `` ` `` in the info string.
+pub(crate) fn opening_fence(line: &str) -> Option<(char, usize)> {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces >= 4 {
+        return None;
+    }
+    let rest = &line[leading_spaces..];
+    let first = rest.as_bytes().first()?;
+    if *first != b'`' && *first != b'~' {
+        return None;
+    }
+    let len = rest.bytes().take_while(|&b| b == *first).count();
+    if len < 3 {
+        return None;
+    }
+    let info = &rest[len..];
+    if *first == b'`' && info.contains('`') {
+        return None;
+    }
+    Some((char::from(*first), len))
+}
+
+/// Check whether `line` closes an open `CommonMark` §4.5 code fence (`0..=3` leading spaces,
+/// at least `min_len` of `fence_char`, followed only by spaces or tabs).
+pub(crate) fn is_closing_fence(line: &str, fence_char: char, min_len: usize) -> bool {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces >= 4 {
+        return false;
+    }
+    let rest = &line[leading_spaces..];
+    let fence_byte = if fence_char == '`' { b'`' } else { b'~' };
+    let len = rest.bytes().take_while(|&b| b == fence_byte).count();
+    len >= min_len && rest[len..].bytes().all(|b| b == b' ' || b == b'\t')
+}
+
+/// Split a `CommonMark` §4.2 ATX heading prefix (1..=6 `#` followed by space/tab or end-of-line).
+pub(crate) fn split_heading_prefix(trimmed: &str) -> Option<(&str, &str)> {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
+    }
+    let after = &trimmed[hashes..];
+    if after.is_empty() {
+        return Some((&trimmed[..hashes], ""));
+    }
+    if after.starts_with([' ', '\t']) {
+        return Some((&trimmed[..hashes], after.trim_start_matches([' ', '\t'])));
+    }
+    None
 }
 
 /// Unwrap soft single newlines inside 80-column wrapped comment paragraphs while preserving
@@ -185,15 +293,27 @@ pub(crate) fn unwrap_comment_soft_newlines(text: &str) -> Cow<'_, str> {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
-    let mut in_fence = false;
+    let mut fence: Option<(char, usize)> = None;
     let mut in_para = false;
 
     for raw in text.split('\n') {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         let trimmed = line.trim();
 
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
+        if let Some((fc, min_len)) = fence {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(line);
+            if is_closing_fence(line, fc, min_len) {
+                fence = None;
+                out.push('\n');
+                in_para = false;
+            }
+            continue;
+        }
+        if let Some((fc, min_len)) = opening_fence(line) {
+            fence = Some((fc, min_len));
             if !out.is_empty() && !out.ends_with('\n') {
                 out.push('\n');
             }
@@ -201,20 +321,26 @@ pub(crate) fn unwrap_comment_soft_newlines(text: &str) -> Cow<'_, str> {
             in_para = false;
             continue;
         }
-        if in_fence {
-            out.push('\n');
-            out.push_str(line);
-            continue;
-        }
         if trimmed.is_empty() {
             if !out.is_empty() && !out.ends_with("\n\n") {
-                out.push_str("\n\n");
+                if out.ends_with('\n') {
+                    out.push('\n');
+                } else {
+                    out.push_str("\n\n");
+                }
             }
             in_para = false;
             continue;
         }
-        let starts_block = trimmed.starts_with('#')
-            || trimmed.starts_with("- ")
+        if split_heading_prefix(trimmed).is_some() {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(trimmed);
+            in_para = false;
+            continue;
+        }
+        let starts_block = trimmed.starts_with("- ")
             || trimmed.starts_with("* ")
             || trimmed.starts_with("+ ")
             || trimmed.starts_with("> ")
@@ -231,17 +357,21 @@ pub(crate) fn unwrap_comment_soft_newlines(text: &str) -> Cow<'_, str> {
             out.push(' ');
             out.push_str(trimmed);
         } else {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
             out.push_str(trimmed);
             in_para = true;
         }
     }
 
-    let trimmed = out.trim();
-    if trimmed.len() == out.len() {
-        Cow::Owned(out)
-    } else {
-        Cow::Owned(trimmed.to_owned())
+    let trimmed_end = out.trim_end().len();
+    out.truncate(trimmed_end);
+    let trimmed_start = out.len() - out.trim_start().len();
+    if trimmed_start > 0 {
+        out.drain(..trimmed_start);
     }
+    Cow::Owned(out)
 }
 
 /// Return byte length of an ordered list prefix like `1. ` or `2) ` if present.
@@ -256,6 +386,48 @@ pub(crate) fn ordered_list_prefix_len(trimmed: &str) -> Option<usize> {
     .then_some(digits + 2)
 }
 
+/// Skip a `CommonMark` §6.1 inline code span starting at a backtick byte.
+///
+/// Only returns `Some(end_offset)` when a closing backtick run of the exact same length exists.
+pub(crate) fn skip_inline_code_span(bytes: &[u8], pos: usize) -> Option<usize> {
+    if bytes.get(pos) != Some(&b'`') {
+        return None;
+    }
+    let ticks = bytes[pos..].iter().take_while(|&&b| b == b'`').count();
+    let mut j = pos + ticks;
+    while j < bytes.len() {
+        if bytes[j] == b'`' {
+            let run = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+            j += run;
+            if run == ticks {
+                return Some(j);
+            }
+        } else {
+            j += 1;
+        }
+    }
+    None
+}
+
+/// Skip a Markdown link destination `](...)` starting at `bytes[pos] == b']'`.
+pub(crate) fn skip_markdown_link_dest(bytes: &[u8], pos: usize) -> Option<usize> {
+    if bytes.get(pos) != Some(&b']') || bytes.get(pos + 1) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 1_usize;
+    let mut j = pos + 2;
+    while j < bytes.len() && depth > 0 {
+        match bytes[j] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b'\n' => return None,
+            _ => {}
+        }
+        j += 1;
+    }
+    (depth == 0).then_some(j)
+}
+
 /// Fix `CommonMark` §6.2 right-flanking bold delimiter issues introduced when MT strips spaces
 /// after punctuation inside `**...**` (e.g. `**示例：**使用` -> `**示例：** 使用`), and
 /// normalize CJK punctuation spacing / unclosed `（` left by MT around protected code/link spans.
@@ -267,109 +439,162 @@ pub(crate) fn fix_cjk_markdown_emphasis(text: &str) -> Cow<'_, str> {
     }
 }
 
+fn push_bold_edit(
+    out: &mut Option<String>,
+    text: &str,
+    copied_up_to: &mut usize,
+    slice_end: usize,
+    prefix_space: bool,
+    suffix_space: bool,
+    next_copied: usize,
+) {
+    let buf = out.get_or_insert_with(|| {
+        let mut s = String::with_capacity(text.len() + 8);
+        s.push_str(&text[..*copied_up_to]);
+        s
+    });
+    buf.push_str(&text[*copied_up_to..slice_end]);
+    if prefix_space {
+        buf.push(' ');
+    }
+    buf.push_str("**");
+    if suffix_space {
+        buf.push(' ');
+    }
+    *copied_up_to = next_copied;
+}
+
 fn fix_cjk_bold_delimiters(text: &str) -> Cow<'_, str> {
     if !text.contains("**") {
         return Cow::Borrowed(text);
     }
-    let mut out = String::with_capacity(text.len() + 8);
-    let mut i = 0;
-    let mut code_ticks = 0_usize;
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied_up_to = 0_usize;
+    let mut i = 0_usize;
     let mut in_bold = false;
 
-    while i < text.len() {
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            i = skip_inline_code_span(bytes, i)
+                .unwrap_or_else(|| i + bytes[i..].iter().take_while(|&&b| b == b'`').count());
+            continue;
+        }
+        if let Some(end) = skip_markdown_link_dest(bytes, i) {
+            i = end;
+            continue;
+        }
         let rest = &text[i..];
-        if rest.starts_with('`') {
-            let ticks = rest.bytes().take_while(|&b| b == b'`').count();
-            if code_ticks == 0 {
-                code_ticks = ticks;
-            } else if ticks == code_ticks {
-                code_ticks = 0;
-            }
-            out.push_str(&rest[..ticks]);
-            i += ticks;
+        if rest.starts_with("***") {
+            i += bytes[i..].iter().take_while(|&&b| b == b'*').count();
             continue;
         }
-        if code_ticks == 0 && rest.starts_with("***") {
-            let stars = rest.bytes().take_while(|&b| b == b'*').count();
-            out.push_str(&rest[..stars]);
-            i += stars;
-            continue;
-        }
-        if code_ticks == 0 && rest.starts_with("**") {
-            let after = &rest[2..];
+        if let Some(after) = rest.strip_prefix("**") {
             if in_bold {
                 in_bold = false;
-                while out.ends_with(' ') {
-                    out.pop();
+                let end_ws_start = text[..i].trim_end_matches(' ').len();
+                let had_trailing_space = end_ws_start < i;
+                let need_space_after = matches!(
+                    (text[..end_ws_start].chars().next_back(), after.chars().next()),
+                    (Some(prev), Some(next))
+                        if is_cjk_or_ascii_punct(prev)
+                            && !next.is_whitespace()
+                            && !is_cjk_or_ascii_punct(next)
+                );
+                if had_trailing_space || need_space_after {
+                    push_bold_edit(
+                        &mut out,
+                        text,
+                        &mut copied_up_to,
+                        end_ws_start,
+                        false,
+                        need_space_after,
+                        i + 2,
+                    );
                 }
-                let prev_char = out.chars().next_back();
-                out.push_str("**");
                 i += 2;
-                let next_char = after.chars().next();
-                if let (Some(prev), Some(next)) = (prev_char, next_char)
-                    && is_cjk_or_ascii_punct(prev)
-                    && !next.is_whitespace()
-                    && !is_cjk_or_ascii_punct(next)
-                {
-                    out.push(' ');
-                }
-            } else if has_closing_double_star(after) {
-                in_bold = true;
+            } else if has_nonempty_closing_double_star(after) {
                 let ws_len = after.len() - after.trim_start_matches(' ').len();
-                let first_inner = after[ws_len..].chars().next();
-                let prev_char = out.chars().next_back();
-                if let (Some(prev), Some(next)) = (prev_char, first_inner)
-                    && !prev.is_whitespace()
-                    && !is_cjk_or_ascii_punct(prev)
-                    && is_cjk_or_ascii_punct(next)
-                {
-                    out.push(' ');
+                let need_space_before = matches!(
+                    (text[..i].chars().next_back(), after[ws_len..].chars().next()),
+                    (Some(prev), Some(next))
+                        if !prev.is_whitespace()
+                            && !is_cjk_or_ascii_punct(prev)
+                            && is_cjk_or_ascii_punct(next)
+                );
+                if need_space_before || ws_len > 0 {
+                    push_bold_edit(
+                        &mut out,
+                        text,
+                        &mut copied_up_to,
+                        i,
+                        need_space_before,
+                        false,
+                        i + 2 + ws_len,
+                    );
+                    i += 2 + ws_len;
+                } else {
+                    i += 2;
                 }
-                out.push_str("**");
-                i += 2 + ws_len;
+                in_bold = true;
             } else {
-                // Unmatched `**` (e.g. `2 ** 8 = 256`): leave untouched.
-                out.push_str("**");
+                // Unmatched `**` or empty `**  **` (e.g. `2 ** 8 = 256`): leave untouched.
                 i += 2;
             }
             continue;
         }
-        let ch = rest.chars().next().unwrap_or(' ');
-        out.push(ch);
-        i += ch.len_utf8();
+        i += rest.chars().next().map_or(1, char::len_utf8);
     }
-    Cow::Owned(out)
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[copied_up_to..]);
+            if buf == text {
+                Cow::Borrowed(text)
+            } else {
+                Cow::Owned(buf)
+            }
+        }
+        None => Cow::Borrowed(text),
+    }
 }
 
-/// Check whether `after` contains a matching closing `**` outside backtick code spans,
-/// `***+` runs, and before a blank-line paragraph break.
-fn has_closing_double_star(after: &str) -> bool {
-    let mut i = 0;
-    let mut code_ticks = 0_usize;
-    while i < after.len() {
+/// Check whether `after` contains a matching closing `**` with at least one non-whitespace
+/// character inside, outside inline code spans, `***+` runs, and before a blank-line break.
+fn has_nonempty_closing_double_star(after: &str) -> bool {
+    let bytes = after.as_bytes();
+    let mut i = 0_usize;
+    let mut saw_non_ws = false;
+    while i < bytes.len() {
         let rest = &after[i..];
-        if code_ticks == 0 && (rest.starts_with("\n\n") || rest.starts_with("\r\n\r\n")) {
+        if rest.starts_with("\n\n") || rest.starts_with("\r\n\r\n") {
             return false;
         }
-        if rest.starts_with('`') {
-            let ticks = rest.bytes().take_while(|&b| b == b'`').count();
-            if code_ticks == 0 {
-                code_ticks = ticks;
-            } else if ticks == code_ticks {
-                code_ticks = 0;
-            }
-            i += ticks;
+        if bytes[i] == b'`' {
+            let end = skip_inline_code_span(bytes, i)
+                .unwrap_or_else(|| i + bytes[i..].iter().take_while(|&&b| b == b'`').count());
+            i = end;
+            saw_non_ws = true;
             continue;
         }
-        if code_ticks == 0 && rest.starts_with("***") {
-            let stars = rest.bytes().take_while(|&b| b == b'*').count();
+        if let Some(end) = skip_markdown_link_dest(bytes, i) {
+            i = end;
+            saw_non_ws = true;
+            continue;
+        }
+        if rest.starts_with("***") {
+            let stars = bytes[i..].iter().take_while(|&&b| b == b'*').count();
             i += stars;
+            saw_non_ws = true;
             continue;
         }
-        if code_ticks == 0 && rest.starts_with("**") {
-            return true;
+        if rest.starts_with("**") {
+            return saw_non_ws;
         }
         let ch = rest.chars().next().unwrap_or(' ');
+        if !ch.is_whitespace() {
+            saw_non_ws = true;
+        }
         i += ch.len_utf8();
     }
     false
@@ -399,43 +624,45 @@ const fn is_cjk_or_ascii_punct(ch: char) -> bool {
                 | '「'
                 | '』'
                 | '『'
+                | '—'
+                | '…'
+                | '·'
+                | '～'
+                | '［'
+                | '］'
+                | '〈'
+                | '〉'
+                | '〔'
+                | '〕'
         )
 }
 
 const fn is_cjk_no_space_before(ch: char) -> bool {
     matches!(
         ch,
-        '，' | '。' | '：' | '；' | '、' | '！' | '？' | '）' | '】' | '》'
+        '，' | '。'
+            | '：'
+            | '；'
+            | '、'
+            | '！'
+            | '？'
+            | '）'
+            | '】'
+            | '》'
+            | '”'
+            | '’'
+            | '」'
+            | '』'
     )
 }
 
 const fn is_cjk_no_space_after(ch: char) -> bool {
-    matches!(ch, '（' | '【' | '《' | '、' | '：' | '，' | '；')
+    matches!(
+        ch,
+        '（' | '【' | '《' | '、' | '：' | '，' | '；' | '“' | '‘' | '「' | '『'
+    )
 }
 
-/// Skip a Markdown link destination `](...)` starting at `bytes[pos] == b']'`.
-fn skip_markdown_link_dest(bytes: &[u8], pos: usize) -> Option<usize> {
-    if bytes.get(pos) != Some(&b']') || bytes.get(pos + 1) != Some(&b'(') {
-        return None;
-    }
-    let mut depth = 1_usize;
-    let mut j = pos + 2;
-    while j < bytes.len() && depth > 0 {
-        match bytes[j] {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            b'\n' => return None,
-            _ => {}
-        }
-        j += 1;
-    }
-    (depth == 0).then_some(j)
-}
-
-/// Strip spurious ASCII spaces injected by MT around `<span class="notranslate">` next to CJK
-/// fullwidth punctuation (e.g. ``[`Arc`](url) ：`` -> ``[`Arc`](url)：``) and close unclosed `（`
-/// dropped by MT right after a protected code/link span (e.g.
-/// ``（如[`AtomicBool::new`](url)进行初始化。`` -> ``（如[`AtomicBool::new`](url)）进行初始化。``).
 /// Fast O(N) zero-allocation check for whether `text` has any ASCII space directly adjacent
 /// to CJK fullwidth punctuation.
 fn has_adjacent_cjk_punct_space(text: &str) -> bool {
@@ -450,6 +677,19 @@ fn has_adjacent_cjk_punct_space(text: &str) -> bool {
     false
 }
 
+/// Check if the current output line ends with a Markdown list/blockquote prefix (`- `, `* `,
+/// `+ `, `> `, `1. `) so we never eat the structural space before CJK opening quotes/punctuation.
+fn ends_with_markdown_line_prefix(out: &str) -> bool {
+    let line = out.rsplit('\n').next().unwrap_or(out);
+    let trimmed_start = line.trim_start();
+    matches!(trimmed_start, "- " | "* " | "+ " | "> ")
+        || ordered_list_prefix_len(trimmed_start).is_some_and(|n| n == trimmed_start.len())
+}
+
+/// Strip spurious ASCII spaces injected by MT around `<span class="notranslate">` next to CJK
+/// fullwidth punctuation (e.g. ``[`Arc`](url) ：`` -> ``[`Arc`](url)：``) and close unclosed `（`
+/// dropped by MT right after a protected code/link span (e.g.
+/// ``（如[`AtomicBool::new`](url)进行初始化。`` -> ``（如[`AtomicBool::new`](url)）进行初始化。``).
 pub(crate) fn normalize_cjk_translation_punctuation(text: &str) -> Cow<'_, str> {
     let needs_space_pass = has_adjacent_cjk_punct_space(text);
     if !needs_space_pass {
@@ -459,34 +699,29 @@ pub(crate) fn normalize_cjk_translation_punctuation(text: &str) -> Cow<'_, str> 
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0_usize;
-    let mut code_ticks = 0_usize;
     let mut changed = false;
 
     while i < bytes.len() {
         if bytes[i] == b'`' {
-            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-            if code_ticks == 0 {
-                code_ticks = ticks;
-            } else if ticks == code_ticks {
-                code_ticks = 0;
-            }
-            out.push_str(&text[i..i + ticks]);
-            i += ticks;
+            let end = skip_inline_code_span(bytes, i)
+                .unwrap_or_else(|| i + bytes[i..].iter().take_while(|&&b| b == b'`').count());
+            out.push_str(&text[i..end]);
+            i = end;
             continue;
         }
-        if code_ticks == 0
-            && let Some(end) = skip_markdown_link_dest(bytes, i)
-        {
+        if let Some(end) = skip_markdown_link_dest(bytes, i) {
             out.push_str(&text[i..end]);
             i = end;
             continue;
         }
 
         let ch = text[i..].chars().next().unwrap_or(' ');
-        if code_ticks == 0 && is_cjk_no_space_before(ch) {
-            while out.ends_with(' ') {
-                out.pop();
-                changed = true;
+        if is_cjk_no_space_before(ch) {
+            if !ends_with_markdown_line_prefix(&out) {
+                while out.ends_with(' ') {
+                    out.pop();
+                    changed = true;
+                }
             }
             out.push(ch);
             i += ch.len_utf8();
@@ -498,7 +733,7 @@ pub(crate) fn normalize_cjk_translation_punctuation(text: &str) -> Cow<'_, str> 
             }
             continue;
         }
-        if code_ticks == 0 && is_cjk_no_space_after(ch) {
+        if is_cjk_no_space_after(ch) {
             out.push(ch);
             i += ch.len_utf8();
             while bytes.get(i) == Some(&b' ') {
@@ -523,42 +758,34 @@ pub(crate) fn normalize_cjk_translation_punctuation(text: &str) -> Cow<'_, str> 
     }
 }
 
-/// Skip a Markdown link `[...](...)` or inline code span `` `...` `` starting at `pos`.
+/// Skip a Markdown inline/reference link `[...](...)`, `[foo][bar]`, or inline code span `` `...` ``.
 fn skip_code_or_link_span(text: &str, pos: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     if bytes.get(pos) == Some(&b'`') {
-        let ticks = bytes[pos..].iter().take_while(|&&b| b == b'`').count();
-        let mut j = pos + ticks;
-        while j < bytes.len() {
-            if bytes[j] == b'`' {
-                let run = bytes[j..].iter().take_while(|&&b| b == b'`').count();
-                j += run;
-                if run == ticks {
-                    return Some(j);
-                }
-            } else {
-                j += 1;
-            }
-        }
-        return None;
+        return skip_inline_code_span(bytes, pos);
     }
     if bytes.get(pos) == Some(&b'[') {
         let mut j = pos + 1;
-        let mut ticks = 0_usize;
         while j < bytes.len() {
             if bytes[j] == b'`' {
-                let run = bytes[j..].iter().take_while(|&&b| b == b'`').count();
-                if ticks == 0 {
-                    ticks = run;
-                } else if run == ticks {
-                    ticks = 0;
-                }
-                j += run;
+                let end = skip_inline_code_span(bytes, j)
+                    .unwrap_or_else(|| j + bytes[j..].iter().take_while(|&&b| b == b'`').count());
+                j = end;
                 continue;
             }
-            if ticks == 0 && bytes[j] == b']' {
+            if bytes[j] == b']' {
                 if let Some(end) = skip_markdown_link_dest(bytes, j) {
                     return Some(end);
+                }
+                // Full reference link `[foo][bar]`.
+                if bytes.get(j + 1) == Some(&b'[') {
+                    let mut k = j + 2;
+                    while k < bytes.len() && bytes[k] != b']' && bytes[k] != b'\n' {
+                        k += 1;
+                    }
+                    if bytes.get(k) == Some(&b']') {
+                        return Some(k + 1);
+                    }
                 }
                 return Some(j + 1);
             }
@@ -580,32 +807,23 @@ fn repair_unclosed_cjk_open_paren(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut stack: Vec<usize> = Vec::new();
     let mut i = 0_usize;
-    let mut code_ticks = 0_usize;
 
     while i < bytes.len() {
         if bytes[i] == b'`' {
-            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-            if code_ticks == 0 {
-                code_ticks = ticks;
-            } else if ticks == code_ticks {
-                code_ticks = 0;
-            }
-            i += ticks;
+            let end = skip_inline_code_span(bytes, i)
+                .unwrap_or_else(|| i + bytes[i..].iter().take_while(|&&b| b == b'`').count());
+            i = end;
             continue;
         }
-        if code_ticks == 0
-            && let Some(end) = skip_markdown_link_dest(bytes, i)
-        {
+        if let Some(end) = skip_markdown_link_dest(bytes, i) {
             i = end;
             continue;
         }
         let ch = text[i..].chars().next().unwrap_or(' ');
-        if code_ticks == 0 {
-            if ch == '（' {
-                stack.push(i);
-            } else if ch == '）' {
-                stack.pop();
-            }
+        if ch == '（' {
+            stack.push(i);
+        } else if ch == '）' {
+            stack.pop();
         }
         i += ch.len_utf8();
     }
@@ -621,24 +839,31 @@ fn repair_unclosed_cjk_open_paren(text: &str) -> Option<String> {
         .iter()
         .find_map(|prefix| rest.starts_with(prefix).then_some(prefix.len()))?;
     let mut cursor = after_open + intro_len;
-    while text.as_bytes().get(cursor) == Some(&b' ') {
-        cursor += 1;
+    loop {
+        let tail = &text[cursor..];
+        if let Some(p) = ["，", "：", ",", ":"].iter().find(|p| tail.starts_with(*p)) {
+            cursor += p.len();
+        } else if let Some(b' ') = bytes.get(cursor) {
+            cursor += 1;
+        } else {
+            break;
+        }
     }
     let mut end_of_items = skip_code_or_link_span(text, cursor)?;
     loop {
         let mut sep_start = end_of_items;
-        while text.as_bytes().get(sep_start) == Some(&b' ') {
+        while bytes.get(sep_start) == Some(&b' ') {
             sep_start += 1;
         }
         let tail = &text[sep_start..];
-        let sep_len = ["、", "或", "和", ", ", ","]
+        let sep_len = ["、", "，", "以及", "及", "或", "和", ", ", ","]
             .iter()
             .find_map(|sep| tail.starts_with(sep).then_some(sep.len()));
         let Some(sep) = sep_len else {
             break;
         };
         let mut next = sep_start + sep;
-        while text.as_bytes().get(next) == Some(&b' ') {
+        while bytes.get(next) == Some(&b' ') {
             next += 1;
         }
         if let Some(next_end) = skip_code_or_link_span(text, next) {
@@ -649,7 +874,7 @@ fn repair_unclosed_cjk_open_paren(text: &str) -> Option<String> {
     }
 
     let mut after_close = end_of_items;
-    while text.as_bytes().get(after_close) == Some(&b' ') {
+    while bytes.get(after_close) == Some(&b' ') {
         after_close += 1;
     }
     let mut repaired = String::with_capacity(text.len() + '）'.len_utf8());
@@ -666,19 +891,60 @@ mod tests {
     #[test]
     fn truncates_cjk_by_display_width() {
         let s = truncate_single_line("第一行注释\n第二行非常长非常长的中文描述", 12);
-        assert!(s.ends_with('…'));
-        assert!(s.starts_with("第一行"));
+        assert!(s.ends_with('…'), "long line must end with ellipsis: {s}");
+        assert!(s.starts_with("第一行"), "prefix should be kept: {s}");
+    }
+
+    #[test]
+    fn does_not_truncate_exact_fit_strings() {
+        assert_eq!(
+            truncate_single_line("1234567890", 10),
+            "1234567890",
+            "exact-fit ASCII string must not be truncated"
+        );
+        assert_eq!(
+            truncate_single_line("一二三四五", 10),
+            "一二三四五",
+            "exact-fit CJK string (10 cols) must not be truncated"
+        );
+    }
+
+    #[test]
+    fn truncate_normalizes_tabs_and_preserves_zwj_and_combining_marks() {
+        assert_eq!(
+            truncate_single_line("a\tb\tc", 20),
+            "a b c",
+            "tabs must normalize to spaces"
+        );
+        // Combining acute accent after 'e' must not be split off.
+        let combining = "1234567e\u{0301}tail";
+        let truncated = truncate_single_line(combining, 9);
+        assert!(
+            !truncated.ends_with("e…"),
+            "must not split combining mark from base char: {truncated:?}"
+        );
+        // ZWJ family/astronaut emoji must not be cut mid-sequence.
+        let zwj = "1234567\u{1F469}\u{200D}\u{1F680}end";
+        let trunc_zwj = truncate_single_line(zwj, 9);
+        assert!(
+            !trunc_zwj.contains("\u{1F469}…") && !trunc_zwj.contains("\u{200D}…"),
+            "must not split ZWJ sequence: {trunc_zwj:?}"
+        );
     }
 
     #[test]
     fn keeps_short_multiline_text_without_ellipsis() {
         let s = truncate_single_line("  line one  \n\n  line two  ", 40);
-        assert_eq!(s, "line one line two");
+        assert_eq!(s, "line one line two", "short multiline must join cleanly");
     }
 
     #[test]
     fn handles_empty_and_whitespace_only_text() {
-        assert_eq!(truncate_single_line("  \n\t\n  ", 20), "");
+        assert_eq!(
+            truncate_single_line("  \n\t\n  ", 20),
+            "",
+            "whitespace-only input should return empty string"
+        );
     }
 
     #[test]
@@ -702,43 +968,56 @@ mod tests {
     }
 
     #[test]
-    fn unwraps_soft_comment_newlines_while_preserving_paragraphs_lists_and_code() {
-        let input = "First line of
-wrapped sentence.
-
-- item one
-- item two
-
-```rust
-let x = 1;
-let y = 2;
-```";
+    fn unwraps_soft_comment_newlines_while_preserving_paragraphs_lists_headings_and_fences() {
+        let input = "# Title\nParagraph after heading.\n\nFirst line of\nwrapped sentence.\n\n- item one\n- item two\n\n```rust\nlet x = 1;\nlet y = 2;\n```\nParagraph after fence.";
         let unwrapped = unwrap_comment_soft_newlines(input);
         assert_eq!(
             unwrapped,
-            "First line of wrapped sentence.
-
-- item one
-- item two
-
-```rust
-let x = 1;
-let y = 2;
-```"
+            "# Title\nParagraph after heading.\n\nFirst line of wrapped sentence.\n\n- item one\n- item two\n\n```rust\nlet x = 1;\nlet y = 2;\n```\nParagraph after fence.",
+            "headings and fences must stay separated from following paragraphs"
         );
-        // Single-line input borrows with zero allocation.
-        assert!(matches!(
-            unwrap_comment_soft_newlines("Single line"),
-            Cow::Borrowed("Single line")
-        ));
+        assert!(
+            matches!(unwrap_comment_soft_newlines("Single line"), Cow::Borrowed("Single line")),
+            "single-line input must borrow without allocation"
+        );
+        assert!(
+            opening_fence("    ```rust").is_none(),
+            "4-space indented fence is not an opening fence"
+        );
+        assert!(
+            !is_closing_fence("    ```", '`', 3),
+            "4-space indented line is not a closing fence"
+        );
+        assert_eq!(
+            split_heading_prefix("## Heading"),
+            Some(("##", "Heading")),
+            "ATX heading should split cleanly"
+        );
+        assert_eq!(
+            split_heading_prefix("#not-a-heading"),
+            None,
+            "missing space after # is not an ATX heading"
+        );
     }
 
     #[test]
-    fn emphasis_fixer_preserves_unmatched_power_operator_and_double_backtick_code() {
-        assert_eq!(fix_cjk_markdown_emphasis("2 ** 8 = 256"), "2 ** 8 = 256");
+    fn emphasis_fixer_preserves_unmatched_power_operator_and_borrows_when_clean() {
+        assert!(
+            matches!(fix_cjk_markdown_emphasis("2 ** 8 = 256"), Cow::Borrowed("2 ** 8 = 256")),
+            "unmatched ** must borrow without allocating"
+        );
+        assert!(
+            matches!(fix_cjk_markdown_emphasis("**粗体** 文本"), Cow::Borrowed("**粗体** 文本")),
+            "already clean bold must borrow without allocating"
+        );
         assert_eq!(
             fix_cjk_markdown_emphasis("2 ** 8 and `**ptr`"),
             "2 ** 8 and `**ptr`"
+        );
+        assert_eq!(
+            fix_cjk_markdown_emphasis("a **  ** b"),
+            "a **  ** b",
+            "whitespace-only **  ** must be left untouched"
         );
         assert_eq!(
             fix_cjk_markdown_emphasis("2 ** 8\n\n**正常粗体**"),
@@ -769,6 +1048,11 @@ let y = 2;
             "- [`Arc`](file:///sync.rs)：原子引用计数指针，包括 `AtomicBool`、`AtomicIsize` 等（`thumbv6m-*`）。"
         );
         assert_eq!(
+            normalize_cjk_translation_punctuation("- 「保留前缀空格」"),
+            "- 「保留前缀空格」",
+            "list marker space before CJK quote must be preserved"
+        );
+        assert_eq!(
             normalize_cjk_translation_punctuation("保留 `a ： b` 和 [链接](https://example.com/a)"),
             "保留 `a ： b` 和 [链接](https://example.com/a)"
         );
@@ -778,32 +1062,40 @@ let y = 2;
     fn zero_max_cols_disables_truncation_and_wrap_to_lines_respects_budget() {
         let long = "第一段较长的中文说明用于测试不截断模式\n第二段内容紧随其后";
         let full = truncate_single_line(long, 0);
-        assert!(!full.ends_with('…'));
+        assert!(!full.ends_with('…'), "max_cols=0 must not truncate");
         assert!(full.contains("第一段") && full.contains("第二段"));
 
         let wrapped = wrap_to_lines("第一段中文说明\n\n第二段中文说明", 20, 4);
         assert_eq!(wrapped, vec!["第一段中文说明", "第二段中文说明"]);
 
         let folded = wrap_to_lines("一二三四五六七八九十\n\n第二段\n\n第三段", 16, 2);
-        assert_eq!(folded.len(), 2);
+        assert_eq!(folded.len(), 2, "must cap at max_lines=2");
         assert_eq!(folded[0], "一二三四五六七八");
+        assert!(folded[1].ends_with('…'), "overflow line must end with ellipsis");
     }
 
     #[test]
     fn normalize_cjk_punctuation_borrows_without_allocation_when_already_clean() {
         let clean = "线程安全的引用计数指针，包括 `AtomicBool`、`AtomicIsize` 等（详见 [`Arc`](file:///sync.rs)）。";
-        assert!(matches!(
-            normalize_cjk_translation_punctuation(clean),
-            Cow::Borrowed(_)
-        ));
+        assert!(
+            matches!(normalize_cjk_translation_punctuation(clean), Cow::Borrowed(_)),
+            "clean text must borrow without allocation"
+        );
     }
 
     #[test]
-    fn repair_unclosed_cjk_paren_handles_multiple_enumeration_spans_and_keeps_balanced() {
+    fn repair_unclosed_cjk_paren_handles_comma_intro_and_reference_links() {
         let multi = "支持多种原子类型（如 `AtomicBool`、`AtomicUsize` 和 [`AtomicPtr`](https://doc.rust-lang.org/stable/core/sync/atomic/struct.AtomicPtr.html)用于无锁编程。";
         assert_eq!(
             normalize_cjk_translation_punctuation(multi),
             "支持多种原子类型（如 `AtomicBool`、`AtomicUsize` 和 [`AtomicPtr`](https://doc.rust-lang.org/stable/core/sync/atomic/struct.AtomicPtr.html)）用于无锁编程。"
+        );
+
+        let comma_intro = "支持异步原语（例如，[`Mutex`][m]，`RwLock` 以及 `Notify`用于并发。";
+        assert_eq!(
+            normalize_cjk_translation_punctuation(comma_intro),
+            "支持异步原语（例如，[`Mutex`][m]，`RwLock` 以及 `Notify`）用于并发。",
+            "must support （例如，, full reference link [foo][bar], ，, and 以及"
         );
 
         let balanced = "原子类型（如 `AtomicBool`）可用于静态变量。";

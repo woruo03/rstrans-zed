@@ -24,9 +24,9 @@ use serde_json::Value;
 pub enum BrowseMode {
     /// Disable global comment contrast (hover translation still works).
     Off,
-    /// Show concise end-of-line translations via `textDocument/inlayHint` (`inlayHint/resolve`).
+    /// Show concise end-of-line translations via `textDocument/inlayHint`.
     InlayHint,
-    /// Show comment translations via `textDocument/codeLens` (`codeLens/resolve`).
+    /// Show comment translations via `textDocument/codeLens`.
     #[default]
     CodeLens,
     /// Enable both `inlayHint` and `codeLens`.
@@ -46,7 +46,7 @@ impl BrowseMode {
 }
 
 /// Hover translation settings.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ZedHoverConfig {
     /// Enable hover translation on comments and meaningful strings.
@@ -93,7 +93,7 @@ pub enum CodeLensLayout {
 }
 
 /// Global comment contrast settings.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ZedBrowseConfig {
     /// Active contrast display mode (`off` | `inlayHint` | `codeLens` | `both`).
@@ -121,7 +121,7 @@ impl Default for ZedBrowseConfig {
 }
 
 /// Transparent stdio proxy settings (`rstrans-lsp proxy -- <server> [args...]`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ProxyConfig {
     /// Translate hover documentation returned by the proxied native LSP.
@@ -149,7 +149,7 @@ impl Default for ProxyConfig {
 }
 
 /// Top-level user configuration for `rstrans-lsp` (both standalone LSP and proxy mode).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ZedConfig {
     /// Ordered list of translation providers (first enabled is primary, rest are fallbacks).
@@ -206,7 +206,7 @@ fn default_google_provider() -> ProviderConfig {
         api_key: None,
         rate_limit: None,
         batch: None,
-        timeout_ms: Some(15_000),
+        timeout_ms: None,
     }
 }
 
@@ -223,12 +223,25 @@ impl ZedConfig {
         };
 
         for provider in &mut providers {
-            if provider.api_key.as_deref().is_none_or(str::is_empty)
-                && let Some(env_name) = provider.api_key_env.as_deref()
-                && let Ok(val) = env::var(env_name)
-                && !val.trim().is_empty()
-            {
-                provider.api_key = Some(val);
+            if let Some(env_name) = provider.api_key_env.as_deref() {
+                let trimmed = env_name.trim();
+                provider.api_key_env = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            }
+            let existing_key = provider
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .map(str::to_owned);
+            if existing_key.is_some() {
+                provider.api_key = existing_key;
+            } else {
+                provider.api_key = provider
+                    .api_key_env
+                    .as_deref()
+                    .and_then(|name| env::var(name).ok())
+                    .map(|val| val.trim().to_owned())
+                    .filter(|val| !val.is_empty());
             }
         }
 
@@ -290,24 +303,47 @@ pub enum ConfigSource {
     Default,
 }
 
-/// Return the XDG config root on Linux (`$XDG_CONFIG_HOME` or `$HOME/.config`).
-pub fn xdg_config_home() -> Option<PathBuf> {
-    if let Some(dir) = env::var_os("XDG_CONFIG_HOME")
+fn xdg_dir_from(
+    xdg_val: Option<std::ffi::OsString>,
+    home_val: Option<std::ffi::OsString>,
+    home_subdir: &str,
+) -> Option<PathBuf> {
+    if let Some(dir) = xdg_val
         && !dir.is_empty()
     {
-        return Some(PathBuf::from(dir));
+        let path = PathBuf::from(dir);
+        if path.is_absolute() {
+            return Some(path);
+        }
     }
-    env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
+    home_val
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join(home_subdir))
+}
+
+/// Return the XDG config root on Linux (`$XDG_CONFIG_HOME` or `$HOME/.config`).
+pub fn xdg_config_home() -> Option<PathBuf> {
+    xdg_dir_from(env::var_os("XDG_CONFIG_HOME"), env::var_os("HOME"), ".config")
 }
 
 /// Return the XDG cache root on Linux (`$XDG_CACHE_HOME` or `$HOME/.cache`).
 pub fn xdg_cache_home() -> Option<PathBuf> {
-    if let Some(dir) = env::var_os("XDG_CACHE_HOME")
-        && !dir.is_empty()
-    {
-        return Some(PathBuf::from(dir));
-    }
-    env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache"))
+    xdg_dir_from(env::var_os("XDG_CACHE_HOME"), env::var_os("HOME"), ".cache")
+}
+
+fn fallback_cache_root() -> PathBuf {
+    let user = env::var("USER")
+        .or_else(|_| env::var("LOGNAME"))
+        .ok()
+        .filter(|u| {
+            !u.is_empty()
+                && u.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+        .unwrap_or_else(|| "default".to_owned());
+    env::temp_dir().join(format!("rstrans-{user}"))
 }
 
 /// Project-level standalone config path: `<workspace_root>/.zed/rstrans.json`.
@@ -328,23 +364,24 @@ pub fn global_zed_settings_path() -> Option<PathBuf> {
 /// Shared SQLite cache path: `$XDG_CACHE_HOME/rstrans/cache.sqlite3`.
 pub fn default_cache_db_path() -> PathBuf {
     xdg_cache_home()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("rstrans")
+        .map_or_else(fallback_cache_root, |dir| dir.join("rstrans"))
         .join("cache.sqlite3")
 }
 
-/// Parse a JSONC string (supporting `//`, `/* */` comments and trailing commas) into `serde_json::Value`.
+/// Parse a JSONC string (supporting `//`, `/* */` comments, trailing commas, and leading UTF-8 BOM)
+/// into `serde_json::Value`.
 ///
 /// # Errors
 /// Returns an error if `input` contains invalid JSONC syntax.
 pub fn parse_jsonc(input: &str) -> Result<Value> {
+    let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
     let parsed = jsonc_parser::parse_to_serde_value(input, &jsonc_parser::ParseOptions::default())
         .map_err(|err| anyhow::anyhow!("JSONC parse error: {err}"))?;
     Ok(parsed.unwrap_or(Value::Null))
 }
 
 /// Explicit candidate paths for deterministic config loading and testing.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ConfigPaths {
     /// `<project_root>/.zed/rstrans.json`
     pub project_standalone: Option<PathBuf>,
@@ -370,23 +407,39 @@ fn read_standalone_file(path: &Path) -> Result<ZedConfig> {
         fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
     let value = parse_jsonc(&raw).with_context(|| format!("failed to parse {}", path.display()))?;
     ZedConfig::from_json_value(value)
+        .with_context(|| format!("invalid config in {}", path.display()))
 }
 
-fn read_zed_settings_file(path: &Path) -> Result<Option<ZedConfig>> {
+fn read_zed_settings_section(path: &Path) -> Result<Option<Value>> {
     let raw =
         fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
     let root = parse_jsonc(&raw).with_context(|| format!("failed to parse {}", path.display()))?;
-    match extract_zed_lsp_section(root) {
-        Some(section) => Ok(Some(ZedConfig::from_json_value(section)?)),
-        None => Ok(None),
+    Ok(extract_zed_lsp_section(root))
+}
+
+fn merge_json_values(base: &mut Value, overlay: Value) {
+    match (base, overlay) {
+        (Value::Object(base_map), Value::Object(overlay_map)) => {
+            for (k, v) in overlay_map {
+                match base_map.get_mut(&k) {
+                    Some(existing) if existing.is_object() && v.is_object() => {
+                        merge_json_values(existing, v);
+                    }
+                    _ => {
+                        base_map.insert(k, v);
+                    }
+                }
+            }
+        }
+        (dst, src) => *dst = src,
     }
 }
 
 /// Load configuration using explicit candidate paths in strict precedence order:
-/// 1. `<project_root>/.zed/rstrans.json`
-/// 2. `<project_root>/.zed/settings.json` (`lsp.rstrans.settings`)
-/// 3. `~/.config/zed/settings.json` (`lsp.rstrans.settings`)
-/// 4. Built-in defaults.
+/// 1. `<project_root>/.zed/rstrans.json` (standalone override)
+/// 2. Deep-merge of `~/.config/zed/settings.json` <- `<project_root>/.zed/settings.json`
+///    (`lsp.rstrans.settings`, matching Zed's project settings merge behavior)
+/// 3. Built-in defaults.
 ///
 /// # Errors
 /// Returns an error if an existing candidate config file cannot be read, parsed as JSONC,
@@ -401,24 +454,47 @@ pub fn load_config_from_paths(paths: &ConfigPaths) -> Result<(ZedConfig, ConfigS
         ));
     }
 
-    if let Some(path) = paths.project_zed_settings.as_deref()
-        && path.is_file()
-        && let Some(cfg) = read_zed_settings_file(path)?
-    {
-        return Ok((
-            cfg,
-            ConfigSource::ProjectZedSettingsFile(path.to_path_buf()),
-        ));
-    }
+    load_zed_settings_layers(paths)
+}
 
-    if let Some(path) = paths.global_zed_settings.as_deref()
-        && path.is_file()
-        && let Some(cfg) = read_zed_settings_file(path)?
-    {
-        return Ok((cfg, ConfigSource::GlobalZedSettingsFile(path.to_path_buf())));
-    }
+fn load_zed_settings_layers(paths: &ConfigPaths) -> Result<(ZedConfig, ConfigSource)> {
+    let global_layer = match paths.global_zed_settings.as_deref() {
+        Some(path) if path.is_file() => read_zed_settings_section(path)?.map(|val| (path, val)),
+        _ => None,
+    };
+    let project_layer = match paths.project_zed_settings.as_deref() {
+        Some(path) if path.is_file() => read_zed_settings_section(path)?.map(|val| (path, val)),
+        _ => None,
+    };
 
-    Ok((ZedConfig::default(), ConfigSource::Default))
+    match (global_layer, project_layer) {
+        (Some((_, mut base)), Some((proj_path, overlay))) => {
+            merge_json_values(&mut base, overlay);
+            let cfg = ZedConfig::from_json_value(base)
+                .with_context(|| format!("invalid merged config with {}", proj_path.display()))?;
+            Ok((
+                cfg,
+                ConfigSource::ProjectZedSettingsFile(proj_path.to_path_buf()),
+            ))
+        }
+        (None, Some((proj_path, val))) => {
+            let cfg = ZedConfig::from_json_value(val)
+                .with_context(|| format!("invalid config in {}", proj_path.display()))?;
+            Ok((
+                cfg,
+                ConfigSource::ProjectZedSettingsFile(proj_path.to_path_buf()),
+            ))
+        }
+        (Some((global_path, val)), None) => {
+            let cfg = ZedConfig::from_json_value(val)
+                .with_context(|| format!("invalid config in {}", global_path.display()))?;
+            Ok((
+                cfg,
+                ConfigSource::GlobalZedSettingsFile(global_path.to_path_buf()),
+            ))
+        }
+        (None, None) => Ok((ZedConfig::default(), ConfigSource::Default)),
+    }
 }
 
 /// Load configuration for a given workspace root (or current working directory if `None`).
@@ -479,45 +555,101 @@ pub fn resolve_for_lsp_update(
         return Ok((cfg, ConfigSource::LspPayload));
     }
 
-    load_config_from_paths(&paths)
+    load_zed_settings_layers(&paths)
 }
 
 /// Convert a `file://` LSP URI string to a local Linux [`PathBuf`].
 pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
-    let stripped = uri.strip_prefix("file://")?;
-    let raw = stripped
-        .strip_prefix("localhost")
+    let scheme = uri.get(..7)?;
+    if !scheme.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let stripped = &uri[7..];
+    let with_host = stripped
+        .get(..9)
+        .filter(|h| h.eq_ignore_ascii_case("localhost"))
+        .and_then(|_| stripped.get(9..))
         .filter(|rest| rest.starts_with('/'))
         .unwrap_or(stripped);
+    let raw = with_host.split(['?', '#']).next().unwrap_or(with_host);
     if !raw.starts_with('/') {
         return None;
     }
     if !raw.contains('%') {
+        if raw.as_bytes().contains(&0) {
+            return None;
+        }
         return Some(PathBuf::from(raw));
     }
     let mut decoded = Vec::with_capacity(raw.len());
     let bytes = raw.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(byte) = u8::from_str_radix(hex, 16)
-        {
-            decoded.push(byte);
+        let byte = if bytes[i] == b'%' {
+            let b1 = *bytes.get(i + 1)?;
+            let b2 = *bytes.get(i + 2)?;
+            if !b1.is_ascii_hexdigit() || !b2.is_ascii_hexdigit() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            let val = u8::from_str_radix(hex, 16).ok()?;
             i += 3;
-            continue;
+            val
+        } else {
+            let val = bytes[i];
+            i += 1;
+            val
+        };
+        if byte == 0 {
+            return None;
         }
-        decoded.push(bytes[i]);
-        i += 1;
+        decoded.push(byte);
     }
-    String::from_utf8(decoded).ok().map(PathBuf::from)
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        Some(PathBuf::from(std::ffi::OsString::from_vec(decoded)))
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8(decoded).ok().map(PathBuf::from)
+    }
+}
+
+/// Extract the workspace root path from an LSP `initialize` params JSON value.
+///
+/// Checks all `workspaceFolders` entries for the first valid `file://` URI, then `rootUri`,
+/// then non-empty `rootPath`.
+pub fn extract_workspace_root_from_json(params: &Value) -> Option<PathBuf> {
+    if let Some(folders) = params.get("workspaceFolders").and_then(Value::as_array)
+        && let Some(path) = folders
+            .iter()
+            .filter_map(|folder| folder.get("uri").and_then(Value::as_str))
+            .find_map(file_uri_to_path)
+    {
+        return Some(path);
+    }
+    if let Some(path) = params
+        .get("rootUri")
+        .and_then(Value::as_str)
+        .and_then(file_uri_to_path)
+    {
+        return Some(path);
+    }
+    params
+        .get("rootPath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
 }
 
 fn unwrap_rstrans_envelope(mut value: Value) -> Value {
-    let is_envelope = value
-        .as_object()
-        .is_some_and(|map| map.len() == 1 && map.get("rstrans").is_some_and(Value::is_object));
+    let is_envelope = value.as_object().is_some_and(|map| {
+        map.len() == 1
+            && map
+                .get("rstrans")
+                .is_some_and(|v| v.is_object() || v.is_null())
+    });
     if is_envelope && let Some(inner) = value.as_object_mut().and_then(|m| m.remove("rstrans")) {
         return inner;
     }
@@ -533,7 +665,8 @@ fn extract_zed_lsp_section(mut root: Value) -> Option<Value> {
         .as_object_mut()?;
     rstrans
         .remove("settings")
-        .or_else(|| rstrans.remove("initialization_options"))
+        .filter(|v| !v.is_null())
+        .or_else(|| rstrans.remove("initialization_options").filter(|v| !v.is_null()))
 }
 
 #[cfg(test)]
@@ -710,17 +843,226 @@ mod tests {
     }
 
     #[test]
-    fn decodes_percent_encoded_file_uri_and_rejects_non_file_uri() {
-        let path = file_uri_to_path("file:///home/user/my%20repo").expect("path");
-        assert_eq!(path, PathBuf::from("/home/user/my repo"));
-        let localhost = file_uri_to_path("file://localhost/home/user/repo").expect("localhost");
-        assert_eq!(localhost, PathBuf::from("/home/user/repo"));
-        assert!(file_uri_to_path("file://remote-host/home/user/repo").is_none());
-        assert!(file_uri_to_path("https://example.com").is_none());
+    fn file_uri_to_path_handles_case_query_percent_validation_and_unix_bytes() {
+        assert_eq!(
+            file_uri_to_path("file:///home/dev/rstrans-zed"),
+            Some(PathBuf::from("/home/dev/rstrans-zed")),
+            "fast path"
+        );
+        assert_eq!(
+            file_uri_to_path("FILE://LOCALHOST/tmp/work?tab=1#L2"),
+            Some(PathBuf::from("/tmp/work")),
+            "case-insensitive scheme/localhost with query/fragment stripped"
+        );
+        assert_eq!(
+            file_uri_to_path("file:///home/user/my%20repo"),
+            Some(PathBuf::from("/home/user/my repo")),
+            "space decoding"
+        );
+        assert_eq!(
+            file_uri_to_path("file:///tmp/%E4%B8%AD%E6%96%87/a%20b.rs"),
+            Some(PathBuf::from("/tmp/中文/a b.rs")),
+            "utf8 decoding"
+        );
+        assert!(
+            file_uri_to_path("file://remote-host/home/user/repo").is_none(),
+            "remote host must be rejected"
+        );
+        assert!(
+            file_uri_to_path("https://example.com").is_none(),
+            "non-file scheme must be rejected"
+        );
+        assert!(
+            file_uri_to_path("file://relative/path").is_none(),
+            "relative file URI must be rejected"
+        );
+        assert!(
+            file_uri_to_path("file:///tmp/bad%+a.rs").is_none(),
+            "signed hex escape %+a must be rejected"
+        );
+        assert!(
+            file_uri_to_path("file:///tmp/nul%00file.rs").is_none(),
+            "percent-encoded NUL byte must be rejected"
+        );
+        assert!(
+            file_uri_to_path("file:///tmp/trunc%2").is_none(),
+            "truncated percent escape must be rejected"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let non_utf8 = file_uri_to_path("file:///tmp/bad%FFname").expect("non-utf8 unix path");
+            assert_eq!(
+                non_utf8.as_os_str().as_bytes(),
+                b"/tmp/bad\xffname",
+                "unix paths must preserve raw non-UTF-8 bytes"
+            );
+        }
     }
 
     #[test]
-    fn resolves_api_key_from_env_and_rejects_invalid_provider_url() {
+    fn parses_jsonc_with_leading_utf8_bom() {
+        let parsed = parse_jsonc("\u{FEFF}{ /* comment */ \"a\": 1, }").expect("bom jsonc");
+        assert_eq!(parsed["a"], 1, "BOM must be stripped before parsing");
+    }
+
+    #[test]
+    fn default_google_provider_inherits_network_timeout() {
+        let cfg = ZedConfig::default();
+        assert_eq!(
+            cfg.providers[0].timeout_ms, None,
+            "default google provider must leave timeout_ms unset so network.timeoutMs applies"
+        );
+    }
+
+    #[test]
+    fn settings_null_falls_back_to_init_options_and_envelope_unwraps_null() {
+        let root = serde_json::json!({
+            "lsp": {
+                "rstrans": {
+                    "settings": null,
+                    "initialization_options": { "languages": { "target": "fr" } }
+                }
+            }
+        });
+        let section = extract_zed_lsp_section(root).expect("fallback to init_options");
+        assert_eq!(section["languages"]["target"], "fr", "must fall back past null settings");
+
+        let dir = tempdir().expect("tempdir");
+        let (cfg, src) = resolve_for_lsp_update(
+            Some(dir.path()),
+            serde_json::json!({ "rstrans": null }),
+        )
+        .expect("null envelope");
+        assert_eq!(src, ConfigSource::Default, "rstrans: null must unwrap as empty payload");
+        assert_eq!(cfg, ZedConfig::default(), "null envelope yields defaults");
+    }
+
+    #[test]
+    fn deep_merges_global_and_project_zed_settings() {
+        let dir = tempdir().expect("tempdir");
+        let global_zed = dir.path().join("global.json");
+        let project_zed = dir.path().join("project.json");
+
+        fs::write(
+            &global_zed,
+            r#"{
+                "lsp": {
+                    "rstrans": {
+                        "settings": {
+                            "languages": { "target": "ja", "source": "en" },
+                            "hover": { "enabled": true }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("write global");
+        fs::write(
+            &project_zed,
+            r#"{
+                "lsp": {
+                    "rstrans": {
+                        "settings": {
+                            "languages": { "target": "de" }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("write project");
+
+        let (cfg, src) = load_config_from_paths(&ConfigPaths {
+            project_standalone: None,
+            project_zed_settings: Some(project_zed.clone()),
+            global_zed_settings: Some(global_zed),
+        })
+        .expect("merge");
+        assert_eq!(
+            src,
+            ConfigSource::ProjectZedSettingsFile(project_zed),
+            "project settings file is reported source"
+        );
+        assert_eq!(cfg.languages.target, "de", "project overrides target");
+        assert_eq!(cfg.languages.source, "en", "global source preserved");
+        assert!(cfg.hover.enabled, "global hover.enabled preserved");
+    }
+
+    #[test]
+    fn xdg_dir_rejects_relative_and_empty_paths() {
+        assert_eq!(
+            xdg_dir_from(
+                Some("relative/path".into()),
+                Some("/home/alice".into()),
+                ".config"
+            ),
+            Some(PathBuf::from("/home/alice/.config")),
+            "relative XDG path must fall back to HOME"
+        );
+        assert_eq!(
+            xdg_dir_from(Some("".into()), Some("relative/home".into()), ".cache"),
+            None,
+            "empty XDG and relative HOME must yield None"
+        );
+        assert_eq!(
+            xdg_dir_from(
+                Some("/custom/cache".into()),
+                Some("/home/alice".into()),
+                ".cache"
+            ),
+            Some(PathBuf::from("/custom/cache")),
+            "absolute XDG path wins"
+        );
+    }
+
+    #[test]
+    fn extracts_workspace_root_from_json_with_fallback_across_all_folders() {
+        let params = serde_json::json!({
+            "workspaceFolders": [
+                { "uri": "https://example.com/remote", "name": "remote" },
+                { "uri": "file:///home/dev/project%20a", "name": "local" }
+            ],
+            "rootUri": "file:///home/dev/fallback",
+            "rootPath": "/home/dev/legacy"
+        });
+        assert_eq!(
+            extract_workspace_root_from_json(&params),
+            Some(PathBuf::from("/home/dev/project a")),
+            "must skip non-file workspace folders and pick first file:// entry"
+        );
+
+        let fallback_uri = serde_json::json!({
+            "workspaceFolders": [{ "uri": "https://example.com/only-remote" }],
+            "rootUri": "file:///home/dev/fallback",
+            "rootPath": "/home/dev/legacy"
+        });
+        assert_eq!(
+            extract_workspace_root_from_json(&fallback_uri),
+            Some(PathBuf::from("/home/dev/fallback")),
+            "falls back to rootUri"
+        );
+
+        let fallback_path = serde_json::json!({
+            "rootPath": "/home/dev/legacy"
+        });
+        assert_eq!(
+            extract_workspace_root_from_json(&fallback_path),
+            Some(PathBuf::from("/home/dev/legacy")),
+            "falls back to non-empty rootPath"
+        );
+
+        let empty_path = serde_json::json!({
+            "rootPath": ""
+        });
+        assert_eq!(
+            extract_workspace_root_from_json(&empty_path),
+            None,
+            "empty rootPath must be ignored"
+        );
+    }
+
+    #[test]
+    fn resolves_trimmed_api_key_from_env_and_rejects_invalid_provider_url() {
         let mut cfg = ZedConfig {
             providers: vec![ProviderConfig {
                 id: "custom-llm".to_owned(),
@@ -730,8 +1072,8 @@ mod tests {
                 base_url: Some("https://api.example.com/v1".to_owned()),
                 model: Some("gpt-4o-mini".to_owned()),
                 api_key_secret: None,
-                api_key_env: Some("PATH".to_owned()),
-                api_key: None,
+                api_key_env: Some("  PATH  ".to_owned()),
+                api_key: Some("   ".to_owned()),
                 rate_limit: None,
                 batch: None,
                 timeout_ms: Some(5_000),
@@ -740,36 +1082,27 @@ mod tests {
         };
         // Empty provider id must be rejected by RuntimeConfig::validate().
         cfg.providers[0].id.clear();
-        assert!(cfg.to_runtime_config().is_err());
+        assert!(
+            cfg.to_runtime_config().is_err(),
+            "empty provider id must fail validation"
+        );
 
-        // Restoring provider id validates and resolves api_key from apiKeyEnv.
+        // Restoring provider id validates, trims apiKeyEnv, and ignores whitespace-only api_key.
         cfg.providers[0].id = "custom-llm".to_owned();
         let rt = cfg
             .to_runtime_config()
             .expect("valid config with env api key");
+        assert_eq!(
+            rt.providers[0].api_key_env.as_deref(),
+            Some("PATH"),
+            "api_key_env must be trimmed"
+        );
         assert!(
             rt.providers[0]
                 .api_key
                 .as_deref()
-                .is_some_and(|k| !k.is_empty())
+                .is_some_and(|k| !k.is_empty() && k == k.trim()),
+            "resolved api_key must be non-empty and trimmed"
         );
-    }
-
-    #[test]
-    fn file_uri_to_path_fast_path_localhost_and_utf8_percent_decoding() {
-        assert_eq!(
-            file_uri_to_path("file:///home/dev/rstrans-zed"),
-            Some(PathBuf::from("/home/dev/rstrans-zed"))
-        );
-        assert_eq!(
-            file_uri_to_path("file://localhost/tmp/work"),
-            Some(PathBuf::from("/tmp/work"))
-        );
-        assert_eq!(
-            file_uri_to_path("file:///tmp/%E4%B8%AD%E6%96%87/a%20b.rs"),
-            Some(PathBuf::from("/tmp/中文/a b.rs"))
-        );
-        assert_eq!(file_uri_to_path("https://example.com/a"), None);
-        assert_eq!(file_uri_to_path("file://relative/path"), None);
     }
 }

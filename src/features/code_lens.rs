@@ -1,17 +1,17 @@
-//! `textDocument/codeLens` and `codeLens/resolve` for above-comment summaries and full-text cards.
+//! `textDocument/codeLens` for above/below-comment summaries and full-text cards.
 
 use lsp_types::{CodeLens, CodeLensParams, Command, Position, Range};
 use rstrans_engine::TranslationEngine;
 use rstrans_engine::pipeline::{BatchTranslateRequest, SkipTargetLang};
 use rstrans_engine::providers::TranslateMode;
-use serde_json::json;
+use rstrans_extract::{CommentBlock, CommentLineRole};
+use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{CodeLensLayout, CodeLensPosition, ZedConfig};
 use crate::doc::{DocumentManager, to_lsp_range};
 use crate::features::{
-    fix_cjk_markdown_emphasis, resolve_payload_translation, truncate_single_line,
-    unwrap_comment_soft_newlines, wrap_to_lines,
+    fix_cjk_markdown_emphasis, truncate_single_line, unwrap_comment_soft_newlines, wrap_to_lines,
 };
 
 /// LSP `workspace/executeCommand` name triggered when clicking a translated `CodeLens` in Zed.
@@ -36,22 +36,24 @@ pub async fn handle_code_lens(
     };
 
     let comments = snapshot.comments();
-    let total_lines = docs.line_count(uri);
+    let total_lines = snapshot.line_count();
     let mut entries = Vec::with_capacity(comments.len());
     let mut texts = Vec::with_capacity(comments.len());
-    for (idx, block) in comments.iter().enumerate() {
+    for block in comments {
         let clean = block.clean_text.trim();
         if clean.is_empty() {
             continue;
         }
         // Skip trailing inline comments (`let x = 1; // note`) unless explicitly enabled.
         if !config.browse.inline_comment_lens
-            && docs.has_code_before(uri, block.range.start.line, block.range.start.character)
+            && snapshot.has_code_before(block.range.start.line, block.range.start.character)
         {
             continue;
         }
-        entries.push((to_lsp_range(block.range), idx));
-        texts.push(unwrap_comment_soft_newlines(clean).into_owned());
+        let normalized = unwrap_comment_soft_newlines(clean);
+        let owned_text = normalized.into_owned();
+        entries.push((to_lsp_range(block.range), owned_text.clone(), block));
+        texts.push(owned_text);
     }
     if texts.is_empty() {
         return Vec::new();
@@ -70,20 +72,17 @@ pub async fn handle_code_lens(
     };
 
     let mut lenses = Vec::with_capacity(entries.len());
-    for ((block_range, idx), item) in entries.into_iter().zip(batch.items) {
-        if item.skipped || item.text.trim().is_empty() {
-            continue;
-        }
-        let orig = unwrap_comment_soft_newlines(comments[idx].clean_text.trim());
-        if item.text.trim() == orig.trim() {
+    for ((block_range, orig, block), item) in entries.into_iter().zip(batch.items) {
+        if item.skipped || item.text.trim().is_empty() || item.text.trim() == orig.trim() {
             continue;
         }
         let cleaned = fix_cjk_markdown_emphasis(&item.text);
         push_block_lenses(
             &mut lenses,
             block_range,
-            &orig,
-            &cleaned,
+            block,
+            orig,
+            cleaned.into_owned(),
             total_lines,
             config,
         );
@@ -95,48 +94,67 @@ pub async fn handle_code_lens(
 fn push_block_lenses(
     lenses: &mut Vec<CodeLens>,
     block_range: Range,
-    orig: &str,
-    cleaned: &str,
+    block: &CommentBlock,
+    orig: String,
+    cleaned: String,
     total_lines: u32,
     config: &ZedConfig,
 ) {
     let max_width = config.browse.max_line_width;
-    let span_lines = usize::try_from(block_range.end.line.saturating_sub(block_range.start.line))
-        .unwrap_or(0)
-        .saturating_add(1);
-    let mut args = Some(vec![json!(orig), json!(cleaned)]);
+    let content_lines: Vec<u32> = block
+        .original_lines
+        .iter()
+        .filter(|meta| meta.role == CommentLineRole::Content)
+        .map(|meta| meta.line)
+        .collect();
+    let span_lines = content_lines.len().max(
+        usize::try_from(block_range.end.line.saturating_sub(block_range.start.line))
+            .unwrap_or(0)
+            .saturating_add(1),
+    );
 
     if config.browse.code_lens_layout == CodeLensLayout::PerLine && span_lines > 1 {
-        let wrapped = wrap_to_lines(cleaned, max_width, span_lines);
-        let wrapped_len = wrapped.len();
-        let base_line = match config.browse.code_lens_position {
-            CodeLensPosition::Above => block_range.start.line,
-            CodeLensPosition::Below => {
-                if block_range.end.line.saturating_add(1) < total_lines {
-                    block_range.start.line.saturating_add(1)
+        let wrapped = wrap_to_lines(&cleaned, max_width, span_lines);
+        if wrapped.len() > 1 {
+            let wrapped_len = wrapped.len();
+            let can_shift_below = config.browse.code_lens_position == CodeLensPosition::Below
+                && block_range
+                    .start
+                    .line
+                    .saturating_add(u32::try_from(wrapped_len).unwrap_or(u32::MAX))
+                    < total_lines;
+            let mut args = Some(vec![Value::String(orig), Value::String(cleaned)]);
+            for (offset, title) in wrapped.into_iter().enumerate() {
+                let raw_line = content_lines.get(offset).copied().unwrap_or_else(|| {
+                    block_range
+                        .start
+                        .line
+                        .saturating_add(u32::try_from(offset).unwrap_or(0))
+                });
+                let line = if can_shift_below {
+                    raw_line
+                        .saturating_add(1)
+                        .min(total_lines.saturating_sub(1))
                 } else {
-                    block_range.start.line
-                }
+                    raw_line.min(total_lines.saturating_sub(1))
+                };
+                let arguments = if offset + 1 == wrapped_len {
+                    args.take()
+                } else {
+                    args.clone()
+                };
+                lenses.push(CodeLens {
+                    range: Range::new(Position::new(line, 0), Position::new(line, 0)),
+                    command: Some(Command {
+                        title,
+                        command: SHOW_TRANSLATION_COMMAND.to_owned(),
+                        arguments,
+                    }),
+                    data: None,
+                });
             }
-        };
-        for (offset, title) in wrapped.into_iter().enumerate() {
-            let line = base_line.saturating_add(u32::try_from(offset).unwrap_or(0));
-            let arguments = if offset + 1 == wrapped_len {
-                args.take()
-            } else {
-                args.clone()
-            };
-            lenses.push(CodeLens {
-                range: Range::new(Position::new(line, 0), Position::new(line, 0)),
-                command: Some(Command {
-                    title,
-                    command: SHOW_TRANSLATION_COMMAND.to_owned(),
-                    arguments,
-                }),
-                data: None,
-            });
+            return;
         }
-        return;
     }
 
     let anchor_range = match config.browse.code_lens_position {
@@ -150,45 +168,25 @@ fn push_block_lenses(
             }
         }
     };
+    let title = truncate_single_line(&cleaned, max_width);
     lenses.push(CodeLens {
         range: anchor_range,
         command: Some(Command {
-            title: truncate_single_line(cleaned, max_width),
+            title,
             command: SHOW_TRANSLATION_COMMAND.to_owned(),
-            arguments: args,
+            arguments: Some(vec![Value::String(orig), Value::String(cleaned)]),
         }),
         data: None,
     });
-}
-
-/// Fallback `codeLens/resolve` handler for clients passing unresolved lens payloads.
-pub async fn handle_code_lens_resolve(
-    mut lens: CodeLens,
-    engine: &TranslationEngine,
-    config: &ZedConfig,
-    cancel: CancellationToken,
-) -> CodeLens {
-    let Some((payload, translated)) =
-        resolve_payload_translation(lens.data.take(), engine, config, cancel).await
-    else {
-        return lens;
-    };
-    let cleaned = fix_cjk_markdown_emphasis(&translated);
-    let title = truncate_single_line(&cleaned, payload.max_line_width);
-    lens.command = Some(Command {
-        title,
-        command: SHOW_TRANSLATION_COMMAND.to_owned(),
-        arguments: Some(vec![json!(payload.text), json!(cleaned.as_ref())]),
-    });
-    lens
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::BrowseMode;
+    use crate::test_support::make_test_engine;
     use lsp_types::{PartialResultParams, TextDocumentIdentifier, Uri, WorkDoneProgressParams};
-    use rstrans_protocol::config::{ProviderConfig, ProviderType};
+    use serde_json::json;
     use std::str::FromStr;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -203,38 +201,6 @@ mod tests {
         }
     }
 
-    fn make_engine(base_url: String) -> (ZedConfig, TranslationEngine) {
-        let cfg = ZedConfig {
-            providers: vec![ProviderConfig {
-                id: "mock".to_owned(),
-                r#type: ProviderType::OpenaiCompatible,
-                enabled: true,
-                mirror: None,
-                base_url: Some(base_url),
-                model: Some("test".to_owned()),
-                api_key_secret: None,
-                api_key_env: None,
-                api_key: Some("k".to_owned()),
-                rate_limit: None,
-                batch: None,
-                timeout_ms: Some(5_000),
-            }],
-            ..ZedConfig::default()
-        };
-        let rt_cfg = cfg.to_runtime_config().expect("rt cfg");
-        let cache = rstrans_cache::TranslationCache::open(
-            rstrans_cache::CacheBackend::InMemory,
-            rt_cfg.cache.clone(),
-        )
-        .expect("cache");
-        let engine = TranslationEngine::new(
-            rt_cfg,
-            std::sync::Arc::new(crate::store::CacheStoreAdapter::new(cache)),
-        )
-        .expect("engine");
-        (cfg, engine)
-    }
-
     #[tokio::test]
     async fn skips_inline_comments_by_default_and_includes_when_enabled() {
         let mock = MockServer::start().await;
@@ -246,7 +212,7 @@ mod tests {
             .mount(&mock)
             .await;
 
-        let (mut cfg, engine) = make_engine(format!("{}/v1", mock.uri()));
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
         let docs = DocumentManager::new();
         let uri = "file:///tmp/lens.rs";
         docs.open(
@@ -269,7 +235,8 @@ mod tests {
             )
             .await
             .len(),
-            0
+            0,
+            "mode=Off must emit no lenses"
         );
 
         cfg.browse.mode = BrowseMode::CodeLens;
@@ -317,32 +284,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_returns_lens_unchanged_when_data_missing_or_malformed() {
-        let cfg = ZedConfig::default();
-        let rt_cfg = cfg.to_runtime_config().expect("rt cfg");
-        let cache = rstrans_cache::TranslationCache::open(
-            rstrans_cache::CacheBackend::InMemory,
-            rt_cfg.cache.clone(),
-        )
-        .expect("cache");
-        let engine = TranslationEngine::new(
-            rt_cfg,
-            std::sync::Arc::new(crate::store::CacheStoreAdapter::new(cache)),
-        )
-        .expect("engine");
-
-        let bare = CodeLens {
-            range: lsp_types::Range::default(),
-            command: None,
-            data: Some(serde_json::json!("not-a-payload")),
-        };
-        let resolved =
-            handle_code_lens_resolve(bare, &engine, &cfg, CancellationToken::new()).await;
-        assert!(resolved.command.is_none());
-        assert!(resolved.data.is_none());
-    }
-
-    #[tokio::test]
     async fn per_line_layout_spreads_multiline_comment_translation_across_lines() {
         let mock = MockServer::start().await;
         Mock::given(method("POST"))
@@ -353,7 +294,7 @@ mod tests {
             .mount(&mock)
             .await;
 
-        let (mut cfg, engine) = make_engine(format!("{}/v1", mock.uri()));
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
         cfg.browse.mode = BrowseMode::CodeLens;
         cfg.browse.code_lens_layout = CodeLensLayout::PerLine;
         cfg.browse.code_lens_position = CodeLensPosition::Below;
@@ -390,6 +331,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn per_line_single_wrapped_line_falls_back_to_block_anchor() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "单行译文" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        cfg.browse.code_lens_layout = CodeLensLayout::PerLine;
+        cfg.browse.code_lens_position = CodeLensPosition::Below;
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/block_fallback.rs";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "/*\n * body\n */\nfn demo() {}\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let lenses = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(lenses.len(), 1, "single wrapped line emits one block lens");
+        assert_eq!(
+            lenses[0].range.start.line, 3,
+            "block fallback anchors below closing */ line (line 3)"
+        );
+    }
+
+    #[tokio::test]
     async fn per_line_below_at_eof_stays_within_document_line_bounds() {
         let mock = MockServer::start().await;
         Mock::given(method("POST"))
@@ -400,7 +382,7 @@ mod tests {
             .mount(&mock)
             .await;
 
-        let (mut cfg, engine) = make_engine(format!("{}/v1", mock.uri()));
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
         cfg.browse.mode = BrowseMode::CodeLens;
         cfg.browse.code_lens_layout = CodeLensLayout::PerLine;
         cfg.browse.code_lens_position = CodeLensPosition::Below;
@@ -416,7 +398,7 @@ mod tests {
             rstrans_extract::MergeLineComments::Enabled,
         );
 
-        let total_lines = docs.line_count(uri);
+        let total_lines = docs.snapshot(uri).expect("snapshot").line_count();
         let lenses = handle_code_lens(
             &make_params(uri),
             &docs,

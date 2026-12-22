@@ -41,6 +41,7 @@ impl DocumentManager {
         max_file_size_bytes: usize,
         merge_line_comments: MergeLineComments,
     ) {
+        let oversized = text.len() > max_file_size_bytes;
         let rope = Rope::from_str(&text);
         self.buffers.insert(
             uri.clone(),
@@ -50,7 +51,11 @@ impl DocumentManager {
                 rope,
             },
         );
-        self.store.sync_with_options(
+        if oversized {
+            self.store.evict_if_not_newer(&uri, version);
+            return;
+        }
+        self.store.replace_with_options(
             DocSyncParams {
                 uri,
                 version,
@@ -91,6 +96,11 @@ impl DocumentManager {
             }
         }
         entry.version = version;
+        if entry.rope.len_bytes() > max_file_size_bytes {
+            drop(entry);
+            self.store.evict_if_not_newer(uri, version);
+            return;
+        }
         let language_id = entry.language_id.clone();
         let text = entry.rope.to_string();
         drop(entry);
@@ -118,37 +128,6 @@ impl DocumentManager {
         self.store.get_snapshot(uri).ok()
     }
 
-    /// Return `true` if `line` has any non-whitespace code before `start_utf16` without allocating.
-    pub fn has_code_before(&self, uri: &str, line: u32, start_utf16: u32) -> bool {
-        let Some(entry) = self.buffers.get(uri) else {
-            return false;
-        };
-        let Ok(idx) = usize::try_from(line) else {
-            return false;
-        };
-        if idx >= entry.rope.len_lines() {
-            return false;
-        }
-        let mut utf16 = 0_u32;
-        for ch in entry.rope.line(idx).chars() {
-            if utf16 >= start_utf16 || ch == '\n' || ch == '\r' {
-                break;
-            }
-            if !ch.is_whitespace() {
-                return true;
-            }
-            utf16 = utf16.saturating_add(u32::try_from(ch.len_utf16()).unwrap_or(1));
-        }
-        false
-    }
-
-    /// Return the total number of lines in the open document (`0` if not open).
-    pub fn line_count(&self, uri: &str) -> u32 {
-        self.buffers.get(uri).map_or(0, |entry| {
-            u32::try_from(entry.rope.len_lines()).unwrap_or(u32::MAX)
-        })
-    }
-
     /// Re-extract all open documents when `merge_adjacent_line_comments` changes on config reload.
     pub fn reextract_all(&self, merge_line_comments: MergeLineComments) {
         self.store.reextract_all(merge_line_comments);
@@ -156,7 +135,7 @@ impl DocumentManager {
 
     /// Return the current text of a single 0-based line (without trailing newline).
     #[cfg(test)]
-    pub fn line_text(&self, uri: &str, line: u32) -> Option<String> {
+    fn line_text(&self, uri: &str, line: u32) -> Option<String> {
         let entry = self.buffers.get(uri)?;
         let idx = usize::try_from(line).ok()?;
         if idx >= entry.rope.len_lines() {
@@ -204,10 +183,8 @@ pub const fn to_lsp_range(range: Range) -> LspRange {
 fn apply_incremental_edit(rope: &mut Rope, range: LspRange, replacement: &str) {
     let start_char = lsp_pos_to_char_idx(rope, range.start);
     let end_char = lsp_pos_to_char_idx(rope, range.end).max(start_char);
-    if start_char <= end_char && end_char <= rope.len_chars() {
-        rope.remove(start_char..end_char);
-        rope.insert(start_char, replacement);
-    }
+    rope.remove(start_char..end_char);
+    rope.insert(start_char, replacement);
 }
 
 fn lsp_pos_to_char_idx(rope: &Rope, pos: LspPosition) -> usize {
@@ -219,13 +196,13 @@ fn lsp_pos_to_char_idx(rope: &Rope, pos: LspPosition) -> usize {
     let line_start_char = rope.line_to_char(line_idx);
     let line_slice = rope.line(line_idx);
     // Per LSP spec, character offsets past end-of-line clamp to the line content length
-    // (before any trailing `\r\n` or `\n`), so single-line edits never eat the newline.
+    // (before any trailing `\r\n`, `\n`, or standalone `\r`), so edits never eat line breaks.
     let mut content_chars = line_slice.len_chars();
     if content_chars > 0 && line_slice.char(content_chars - 1) == '\n' {
         content_chars -= 1;
-        if content_chars > 0 && line_slice.char(content_chars - 1) == '\r' {
-            content_chars -= 1;
-        }
+    }
+    if content_chars > 0 && line_slice.char(content_chars - 1) == '\r' {
+        content_chars -= 1;
     }
     let content_slice = line_slice.slice(..content_chars);
     let target_utf16 = usize::try_from(pos.character).unwrap_or(usize::MAX);
@@ -316,8 +293,9 @@ mod tests {
             1_048_576,
             MergeLineComments::Enabled,
         );
-        assert!(!mgr.has_code_before(&uri, 0, 4));
-        assert!(mgr.has_code_before(&uri, 1, 11));
+        let snap6 = mgr.snapshot(&uri).expect("snap v6");
+        assert!(!snap6.has_code_before(0, 4), "line 0 has only indent before //");
+        assert!(snap6.has_code_before(1, 11), "line 1 has code before //");
         assert_eq!(
             mgr.line_text(&uri, 1).as_deref(),
             Some("let x = 1; // Inline")
@@ -417,8 +395,174 @@ mod tests {
 
         assert_eq!(
             mgr.snapshot(&uri_merged).expect("merged").comments().len(),
-            1
+            1,
+            "merged mode must combine adjacent line comments"
         );
-        assert_eq!(mgr.snapshot(&uri_split).expect("split").comments().len(), 2);
+        assert_eq!(
+            mgr.snapshot(&uri_split).expect("split").comments().len(),
+            2,
+            "split mode must keep adjacent line comments separate"
+        );
+    }
+
+    #[test]
+    fn form_feed_and_unicode_line_separators_do_not_split_lsp_lines() {
+        let mgr = DocumentManager::new();
+        let uri = "file:///tmp/unicode_sep.rs".to_owned();
+        mgr.open(
+            uri.clone(),
+            1,
+            "rust".to_owned(),
+            "// a\u{000C}b\u{2028}c\u{2029}d\n// second line\n".to_owned(),
+            1_048_576,
+            MergeLineComments::Disabled,
+        );
+        let snap = mgr.snapshot(&uri).expect("snap");
+        assert_eq!(snap.line_count(), 3, "only LF should start a new line");
+        assert_eq!(
+            mgr.line_text(&uri, 1).as_deref(),
+            Some("// second line"),
+            "line 1 must remain aligned with LSP line numbering"
+        );
+    }
+
+    #[test]
+    fn standalone_cr_line_ending_is_preserved_when_clamping_past_eol() {
+        let mgr = DocumentManager::new();
+        let uri = "file:///tmp/cr_only.rs".to_owned();
+        mgr.open(
+            uri.clone(),
+            1,
+            "rust".to_owned(),
+            "// old\rfn keep() {}\r".to_owned(),
+            1_048_576,
+            MergeLineComments::Enabled,
+        );
+        mgr.apply_changes(
+            &uri,
+            2,
+            &[TextDocumentContentChangeEvent {
+                range: Some(LspRange {
+                    start: LspPosition::new(0, 3),
+                    end: LspPosition::new(0, 999),
+                }),
+                range_length: None,
+                text: "new".to_owned(),
+            }],
+            1_048_576,
+            MergeLineComments::Enabled,
+        );
+        assert_eq!(mgr.line_text(&uri, 0).as_deref(), Some("// new"));
+        assert_eq!(mgr.line_text(&uri, 1).as_deref(), Some("fn keep() {}"));
+    }
+
+    #[test]
+    fn reopen_with_lower_version_and_same_version_edit_both_sync_store() {
+        let mgr = DocumentManager::new();
+        let uri = "file:///tmp/reopen.rs".to_owned();
+        mgr.open(
+            uri.clone(),
+            10,
+            "rust".to_owned(),
+            "// Old high version\n".to_owned(),
+            1_048_576,
+            MergeLineComments::Enabled,
+        );
+        // Re-open with lower version 1 must replace stale snapshot.
+        mgr.open(
+            uri.clone(),
+            1,
+            "rust".to_owned(),
+            "// Reopened version\n".to_owned(),
+            1_048_576,
+            MergeLineComments::Enabled,
+        );
+        assert_eq!(
+            mgr.snapshot(&uri).expect("reopened").comments()[0].clean_text,
+            "Reopened version",
+            "re-open with lower version must replace store entry"
+        );
+        // Same-version edit with different text must also sync.
+        mgr.apply_changes(
+            &uri,
+            1,
+            &[TextDocumentContentChangeEvent {
+                range: None,
+                range_length: None,
+                text: "// Same version updated\n".to_owned(),
+            }],
+            1_048_576,
+            MergeLineComments::Enabled,
+        );
+        assert_eq!(
+            mgr.snapshot(&uri).expect("same ver").comments()[0].clean_text,
+            "Same version updated",
+            "same-version edit must update snapshot"
+        );
+    }
+
+    #[test]
+    fn oversized_documents_evict_store_without_syncing_until_shrunk() {
+        let mgr = DocumentManager::new();
+        let uri = "file:///tmp/big.rs".to_owned();
+        mgr.open(
+            uri.clone(),
+            1,
+            "rust".to_owned(),
+            "// Small\n".to_owned(),
+            64,
+            MergeLineComments::Enabled,
+        );
+        assert!(mgr.snapshot(&uri).is_some(), "small doc should be indexed");
+
+        // Grow past max_file_size_bytes -> evicted from DocStore.
+        mgr.apply_changes(
+            &uri,
+            2,
+            &[TextDocumentContentChangeEvent {
+                range: None,
+                range_length: None,
+                text: format!("// {}\n", "x".repeat(128)),
+            }],
+            64,
+            MergeLineComments::Enabled,
+        );
+        assert!(
+            mgr.snapshot(&uri).is_none(),
+            "oversized doc must be evicted from DocStore"
+        );
+
+        // Shrink back below limit -> re-indexed cleanly.
+        mgr.apply_changes(
+            &uri,
+            3,
+            &[TextDocumentContentChangeEvent {
+                range: None,
+                range_length: None,
+                text: "// Back to small\n".to_owned(),
+            }],
+            64,
+            MergeLineComments::Enabled,
+        );
+        assert_eq!(
+            mgr.snapshot(&uri).expect("shrunk").comments()[0].clean_text,
+            "Back to small",
+            "shrunk doc must be indexed again"
+        );
+
+        // Opening already-oversized doc skips DocStore immediately.
+        let uri2 = "file:///tmp/already_big.rs".to_owned();
+        mgr.open(
+            uri2.clone(),
+            1,
+            "rust".to_owned(),
+            format!("// {}\n", "y".repeat(128)),
+            64,
+            MergeLineComments::Enabled,
+        );
+        assert!(
+            mgr.snapshot(&uri2).is_none(),
+            "opening oversized doc must not index into DocStore"
+        );
     }
 }

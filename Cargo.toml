@@ -131,7 +131,7 @@ jsonc-parser = { version = "0.26", features = ["serde"] }
 libc = "0.2"
 lsp-server = "0.7"
 lsp-types = "0.97"
-ropey = "1.6"
+ropey = { version = "1.6", default-features = false, features = ["cr_lines", "simd"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

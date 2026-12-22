@@ -4,12 +4,13 @@ use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use rstrans_cache::{CacheKey, TranslationCache};
+use rstrans_cache::{CacheBackend, CacheError, CacheKeyRef, CachePutOwned, TranslationCache};
 use rstrans_engine::error::EngineError;
 use rstrans_engine::store::{BoxFuture, StoreEntry, StoreKey, TranslationStore};
+use rstrans_protocol::config::CacheConfig;
 
-fn to_cache_key(key: &StoreKey) -> CacheKey {
-    CacheKey::new(
+fn as_cache_key_ref(key: &StoreKey) -> CacheKeyRef<'_> {
+    CacheKeyRef::new(
         &key.provider_id,
         &key.source_lang,
         &key.target_lang,
@@ -20,25 +21,106 @@ fn to_cache_key(key: &StoreKey) -> CacheKey {
     .with_glossary_hash(&key.glossary_hash)
 }
 
-/// Remove the SQLite cache database and its WAL/SHM sidecar files (`cache.sqlite3*`).
+fn is_corrupt_sqlite_error(err: &CacheError) -> bool {
+    if !matches!(err, CacheError::Sqlite(_)) {
+        return false;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("not a database")
+        || msg.contains("malformed")
+        || msg.contains("corrupt")
+        || msg.contains("sqlite_corrupt")
+        || msg.contains("sqlite_notadb")
+        || msg.contains("file is encrypted")
+}
+
+/// Open the shared persistent SQLite translation cache with automatic recovery.
 ///
-/// Returns the number of files actually removed. Missing files are ignored.
+/// If the on-disk database appears corrupt (`SQLITE_CORRUPT` / `SQLITE_NOTADB`), the cache and
+/// its sidecar files are removed and creation is retried once. If opening still fails (or fails
+/// for another reason such as permissions), falls back to an in-memory cache so neither
+/// `rstrans-lsp` nor `rstrans-lsp proxy` prevents Zed from starting.
+pub fn open_shared_cache(db_path: &Path, cfg: CacheConfig) -> TranslationCache {
+    match TranslationCache::open(CacheBackend::Persistent(db_path.to_path_buf()), cfg.clone()) {
+        Ok(cache) => cache,
+        Err(err) if is_corrupt_sqlite_error(&err) => {
+            tracing::warn!(
+                path = %db_path.display(),
+                error = %err,
+                "corrupt translation cache detected; clearing disk cache and retrying"
+            );
+            if let Err(clear_err) = clear_disk_cache_files(db_path) {
+                tracing::warn!(
+                    path = %db_path.display(),
+                    error = %clear_err,
+                    "failed to remove corrupt cache files before retry"
+                );
+            }
+            match TranslationCache::open(
+                CacheBackend::Persistent(db_path.to_path_buf()),
+                cfg.clone(),
+            ) {
+                Ok(cache) => cache,
+                Err(retry_err) => {
+                    tracing::warn!(
+                        path = %db_path.display(),
+                        error = %retry_err,
+                        "retrying persistent cache failed; falling back to in-memory cache"
+                    );
+                    TranslationCache::open(CacheBackend::InMemory, cfg)
+                        .expect("in-memory SQLite translation cache must open")
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = %db_path.display(),
+                error = %err,
+                "failed to open persistent translation cache; falling back to in-memory cache"
+            );
+            TranslationCache::open(CacheBackend::InMemory, cfg)
+                .expect("in-memory SQLite translation cache must open")
+        }
+    }
+}
+
+/// Remove the SQLite cache database and its sidecar files (`""`, `"-wal"`, `"-shm"`, `"-journal"`).
+///
+/// Returns the number of files actually removed. Missing files are ignored. If `db_path` has no
+/// file name component (e.g. `""` or `"/"`), returns `Ok(0)` without touching the filesystem.
 ///
 /// # Errors
-/// Returns an I/O error if removing an existing cache file fails for a reason other than `NotFound`.
+/// Returns the first non-`NotFound` I/O error encountered after attempting all four files.
 pub fn clear_disk_cache_files(db_path: &Path) -> std::io::Result<usize> {
+    if db_path.file_name().is_none() {
+        return Ok(0);
+    }
+
     let mut removed = 0_usize;
-    for suffix in ["", "-wal", "-shm"] {
+    let mut first_err: Option<std::io::Error> = None;
+
+    let mut remove_candidate = |candidate: &Path| match std::fs::remove_file(candidate) {
+        Ok(()) => removed += 1,
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+    };
+
+    remove_candidate(db_path);
+    for suffix in ["-wal", "-shm", "-journal"] {
         let mut os = OsString::from(db_path.as_os_str());
         os.push(suffix);
         let candidate = PathBuf::from(os);
-        match std::fs::remove_file(&candidate) {
-            Ok(()) => removed += 1,
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
-        }
+        remove_candidate(&candidate);
     }
-    Ok(removed)
+
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(removed),
+    }
 }
 
 /// Thread-safe adapter bridging [`TranslationCache`] into [`rstrans_engine::TranslationEngine`].
@@ -60,25 +142,35 @@ impl TranslationStore for CacheStoreAdapter {
         keys: &'a [StoreKey],
     ) -> BoxFuture<'a, Result<Vec<Option<String>>, EngineError>> {
         Box::pin(async move {
-            let cache_keys: Vec<CacheKey> = keys.iter().map(to_cache_key).collect();
+            let key_refs: Vec<CacheKeyRef<'_>> = keys.iter().map(as_cache_key_ref).collect();
             self.cache
-                .get_batch(&cache_keys)
+                .get_batch_refs(&key_refs)
                 .await
                 .map_err(|err| EngineError::Store(err.to_string()))
         })
     }
 
-    fn put_batch<'a>(
-        &'a self,
-        entries: &'a [StoreEntry],
-    ) -> BoxFuture<'a, Result<(), EngineError>> {
+    fn put_batch(&self, entries: Vec<StoreEntry>) -> BoxFuture<'_, Result<(), EngineError>> {
         Box::pin(async move {
-            let pairs: Vec<(CacheKey, String)> = entries
-                .iter()
-                .map(|entry| (to_cache_key(&entry.key), entry.translation.clone()))
+            let prehashed: Vec<CachePutOwned> = entries
+                .into_iter()
+                .map(|entry| {
+                    let key_hash = as_cache_key_ref(&entry.key).digest_hash();
+                    let mode = entry.key.mode.as_str().to_owned();
+                    CachePutOwned {
+                        key_hash,
+                        provider_id: entry.key.provider_id,
+                        provider_fingerprint: entry.key.provider_fingerprint,
+                        source_lang: entry.key.source_lang,
+                        target_lang: entry.key.target_lang,
+                        mode,
+                        glossary_hash: entry.key.glossary_hash,
+                        translated: entry.translation,
+                    }
+                })
                 .collect();
             self.cache
-                .put_batch_owned(pairs)
+                .put_batch_prehashed(prehashed)
                 .await
                 .map_err(|err| EngineError::Store(err.to_string()))
         })
@@ -88,9 +180,7 @@ impl TranslationStore for CacheStoreAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rstrans_cache::CacheBackend;
     use rstrans_engine::providers::TranslateMode;
-    use rstrans_protocol::config::CacheConfig;
 
     #[tokio::test]
     async fn put_and_get_batch_round_trips_entries() {
@@ -112,34 +202,100 @@ mod tests {
             .get_batch(std::slice::from_ref(&key))
             .await
             .expect("get");
-        assert_eq!(miss, vec![None]);
+        assert_eq!(miss, vec![None], "cache should miss before put");
 
         store
-            .put_batch(&[StoreEntry {
+            .put_batch(vec![StoreEntry {
                 key: key.clone(),
-                provider_id: "google".to_owned(),
                 translation: "你好世界".to_owned(),
             }])
             .await
             .expect("put");
 
         let hit = store.get_batch(&[key]).await.expect("get after put");
-        assert_eq!(hit, vec![Some("你好世界".to_owned())]);
+        assert_eq!(
+            hit,
+            vec![Some("你好世界".to_owned())],
+            "cache should return stored translation"
+        );
     }
 
     #[test]
-    fn clear_disk_cache_files_removes_db_and_wal_sidecars() {
+    fn clear_disk_cache_files_removes_db_and_all_sidecars() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = dir.path().join("cache.sqlite3");
         let wal = dir.path().join("cache.sqlite3-wal");
         let shm = dir.path().join("cache.sqlite3-shm");
+        let journal = dir.path().join("cache.sqlite3-journal");
         std::fs::write(&db, b"db").expect("write db");
         std::fs::write(&wal, b"wal").expect("write wal");
         std::fs::write(&shm, b"shm").expect("write shm");
+        std::fs::write(&journal, b"journal").expect("write journal");
 
-        assert_eq!(clear_disk_cache_files(&db).expect("clear"), 3);
-        assert!(!db.exists() && !wal.exists() && !shm.exists());
-        // Second call is idempotent when files do not exist.
-        assert_eq!(clear_disk_cache_files(&db).expect("clear empty"), 0);
+        assert_eq!(
+            clear_disk_cache_files(&db).expect("clear"),
+            4,
+            "must remove db, -wal, -shm, and -journal"
+        );
+        assert!(
+            !db.exists() && !wal.exists() && !shm.exists() && !journal.exists(),
+            "all cache files should be deleted"
+        );
+        assert_eq!(
+            clear_disk_cache_files(&db).expect("clear empty"),
+            0,
+            "second call must be idempotent"
+        );
+    }
+
+    #[test]
+    fn clear_disk_cache_files_ignores_paths_without_filename() {
+        assert_eq!(
+            clear_disk_cache_files(Path::new("")).expect("empty path"),
+            0,
+            "empty path must return 0"
+        );
+        assert_eq!(
+            clear_disk_cache_files(Path::new("/")).expect("root path"),
+            0,
+            "root path without filename must return 0"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_shared_cache_recovers_from_corrupt_sqlite_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("cache.sqlite3");
+        let journal = dir.path().join("cache.sqlite3-journal");
+        std::fs::write(&db, b"definitely not a valid sqlite database header!!!").expect("corrupt");
+        std::fs::write(&journal, b"stale journal").expect("journal");
+
+        let cache = open_shared_cache(&db, CacheConfig::default());
+        let key = rstrans_cache::CacheKey::new("g", "auto", "zh-CN", "standard", "hello");
+        cache.put(&key, "你好").await.expect("put after recovery");
+        assert_eq!(
+            cache.get(&key).await.expect("get after recovery"),
+            Some("你好".to_owned()),
+            "recovered cache must round-trip entries"
+        );
+        assert!(
+            !journal.exists(),
+            "stale journal should have been cleared during recovery"
+        );
+        cache.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn open_shared_cache_falls_back_to_in_memory_when_db_path_is_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = open_shared_cache(dir.path(), CacheConfig::default());
+        let key = rstrans_cache::CacheKey::new("g", "auto", "zh-CN", "standard", "fallback");
+        cache.put(&key, "回退").await.expect("put in-memory");
+        assert_eq!(
+            cache.get(&key).await.expect("get in-memory"),
+            Some("回退".to_owned()),
+            "in-memory fallback cache must remain usable"
+        );
+        cache.shutdown().await.expect("shutdown");
     }
 }
