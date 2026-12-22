@@ -1443,8 +1443,6 @@ dependencies = [
  "lru",
  "rstrans-protocol",
  "rusqlite",
- "serde",
- "serde_json",
  "thiserror",
  "tokio",
  "tracing",
