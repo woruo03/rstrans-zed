@@ -13,7 +13,8 @@ pub mod ts_parser;
 pub use doc_store::{DocStore, DocumentSnapshot, SyncOutcome};
 pub use error::ExtractError;
 pub use filter::{
-    format_string_replacement_for_language, is_meaningful_string, strip_string_quotes,
+    format_string_replacement_for_language, is_meaningful_content, is_meaningful_string,
+    strip_string_quotes,
 };
 pub use lexer_fallback::extract_with_fallback;
 pub use line_index::LineIndex;

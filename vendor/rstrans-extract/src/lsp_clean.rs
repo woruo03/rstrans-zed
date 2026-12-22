@@ -26,7 +26,7 @@ static KEYWORD_SIGNATURE_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// `___`), and standalone code signature lines.
 pub fn extract_lsp_prose_segments(markdown: &str) -> Vec<String> {
     let mut segments: Vec<String> = Vec::new();
-    let mut current: Vec<String> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
 
     let mut active_fence: Option<(char, usize)> = None;
     let mut prev_blank = true;
@@ -44,14 +44,6 @@ pub fn extract_lsp_prose_segments(markdown: &str) -> Vec<String> {
             continue;
         }
 
-        if let Some((fence_char, fence_len)) = opening_fence(trimmed) {
-            flush_segment(&mut current, &mut segments);
-            active_fence = Some((fence_char, fence_len));
-            prev_blank = false;
-            in_indented_code = false;
-            continue;
-        }
-
         if trimmed.is_empty() {
             flush_segment(&mut current, &mut segments);
             prev_blank = true;
@@ -59,7 +51,10 @@ pub fn extract_lsp_prose_segments(markdown: &str) -> Vec<String> {
             continue;
         }
 
-        if is_indented_code_line(line) && !is_list_item(trimmed) && (prev_blank || in_indented_code)
+        let is_indented = is_indented_code_line(line);
+        if is_indented
+            && !crate::merge::is_markdown_list_item(trimmed)
+            && (prev_blank || in_indented_code)
         {
             flush_segment(&mut current, &mut segments);
             in_indented_code = true;
@@ -68,13 +63,22 @@ pub fn extract_lsp_prose_segments(markdown: &str) -> Vec<String> {
         }
         in_indented_code = false;
 
+        if !is_indented
+            && let Some((fence_char, fence_len)) = opening_fence(trimmed)
+        {
+            flush_segment(&mut current, &mut segments);
+            active_fence = Some((fence_char, fence_len));
+            prev_blank = false;
+            continue;
+        }
+
         if is_horizontal_rule(trimmed) || is_standalone_signature(trimmed) {
             flush_segment(&mut current, &mut segments);
             prev_blank = false;
             continue;
         }
 
-        current.push(trimmed.to_owned());
+        current.push(trimmed);
         prev_blank = false;
     }
 
@@ -88,7 +92,7 @@ pub fn clean_lsp_markdown(markdown: &str) -> String {
     extract_lsp_prose_segments(markdown).join("\n\n")
 }
 
-fn flush_segment(current: &mut Vec<String>, segments: &mut Vec<String>) {
+fn flush_segment(current: &mut Vec<&str>, segments: &mut Vec<String>) {
     if !current.is_empty() {
         segments.push(current.join("\n"));
         current.clear();
@@ -148,10 +152,6 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
         count += 1;
     }
     count >= 3
-}
-
-fn is_list_item(trimmed: &str) -> bool {
-    crate::merge::is_markdown_list_item(trimmed)
 }
 
 fn is_standalone_signature(trimmed: &str) -> bool {
@@ -315,6 +315,29 @@ static methods cannot access this
         assert!(
             cleaned_mixed.contains("type 参数: 用于配置选项。"),
             "CJK sentence ending with 。 preserved: {cleaned_mixed}"
+        );
+    }
+
+    #[test]
+    fn indented_code_fence_does_not_swallow_following_prose() {
+        let md = "\
+Intro paragraph.
+
+    ```rust
+    let x = 1;
+
+Following prose must not be swallowed.
+
+More prose here.";
+        let segments = extract_lsp_prose_segments(md);
+        assert_eq!(
+            segments,
+            vec![
+                "Intro paragraph.",
+                "Following prose must not be swallowed.",
+                "More prose here.",
+            ],
+            "4-space indented fence must be treated as indented code, not open a fence"
         );
     }
 }

@@ -8,8 +8,8 @@ use crate::error::ExtractError;
 
 #[derive(Debug, Clone, Copy)]
 struct WideChar {
-    byte_start: usize,
-    byte_end: usize,
+    byte_start: u32,
+    byte_end: u32,
     utf16_start: u32,
     utf16_end: u32,
 }
@@ -26,9 +26,10 @@ struct LineMeta {
 
 /// Precomputed line and UTF-16 surrogate index for a UTF-8 document.
 ///
-/// Supports LF (`\n`) and CRLF (`\r\n`) line endings, multi-byte BMP characters
-/// such as CJK (3 UTF-8 bytes / 1 UTF-16 code unit), and supplementary-plane
-/// characters such as emoji (4 UTF-8 bytes / 2 UTF-16 surrogate code units).
+/// Supports LF (`\n`), CRLF (`\r\n`), and standalone CR (`\r`) line endings,
+/// multi-byte BMP characters such as CJK (3 UTF-8 bytes / 1 UTF-16 code unit),
+/// and supplementary-plane characters such as emoji (4 UTF-8 bytes / 2 UTF-16
+/// surrogate code units).
 #[derive(Debug, Clone)]
 pub struct LineIndex {
     lines: Vec<LineMeta>,
@@ -47,30 +48,32 @@ impl LineIndex {
 
         loop {
             let line_start = pos;
-            let mut content_end = pos;
-            let mut full_end = pos;
-            let mut has_newline = false;
-
-            while pos < bytes.len() {
-                let b = bytes[pos];
-                if b == b'\n' {
-                    content_end = if pos > line_start && bytes[pos - 1] == b'\r' {
-                        pos - 1
-                    } else {
-                        pos
-                    };
-                    full_end = pos + 1;
+            let (content_end, full_end, has_newline) = {
+                let mut found = None;
+                while pos < bytes.len() {
+                    let b = bytes[pos];
+                    if b == b'\r' {
+                        let c_end = pos;
+                        let f_end = if bytes.get(pos + 1) == Some(&b'\n') {
+                            pos + 2
+                        } else {
+                            pos + 1
+                        };
+                        pos = f_end;
+                        found = Some((c_end, f_end, true));
+                        break;
+                    }
+                    if b == b'\n' {
+                        let c_end = pos;
+                        let f_end = pos + 1;
+                        pos = f_end;
+                        found = Some((c_end, f_end, true));
+                        break;
+                    }
                     pos += 1;
-                    has_newline = true;
-                    break;
                 }
-                pos += 1;
-            }
-
-            if !has_newline {
-                content_end = bytes.len();
-                full_end = bytes.len();
-            }
+                found.unwrap_or((bytes.len(), bytes.len(), false))
+            };
 
             let wide_start = wide_chars.len();
             let line_slice = &text[line_start..content_end];
@@ -82,10 +85,15 @@ impl LineIndex {
                 for ch in line_slice.chars() {
                     let utf8_len = ch.len_utf8();
                     let utf16_unit_len = u32::try_from(ch.len_utf16()).unwrap_or(1);
-                    if utf8_len > 1 {
+                    if utf8_len > 1
+                        && let (Ok(byte_start), Ok(byte_end)) = (
+                            u32::try_from(byte_rel),
+                            u32::try_from(byte_rel + utf8_len),
+                        )
+                    {
                         wide_chars.push(WideChar {
-                            byte_start: byte_rel,
-                            byte_end: byte_rel + utf8_len,
+                            byte_start,
+                            byte_end,
                             utf16_start: utf16_rel,
                             utf16_end: utf16_rel.saturating_add(utf16_unit_len),
                         });
@@ -213,20 +221,23 @@ impl LineIndex {
 
     fn byte_rel_to_utf16(&self, meta: LineMeta, byte_rel: usize) -> u32 {
         let wide = &self.wide_chars[meta.wide_start..meta.wide_end];
+        let Ok(byte_rel_u32) = u32::try_from(byte_rel) else {
+            return meta.utf16_len;
+        };
         if wide.is_empty() {
-            return u32::try_from(byte_rel).unwrap_or(u32::MAX);
+            return byte_rel_u32;
         }
-        let idx = wide.partition_point(|w| w.byte_end <= byte_rel);
+        let idx = wide.partition_point(|w| w.byte_end <= byte_rel_u32);
         if let Some(cur) = wide.get(idx)
-            && byte_rel >= cur.byte_start
+            && byte_rel_u32 >= cur.byte_start
         {
             return cur.utf16_start;
         }
         if idx == 0 {
-            return u32::try_from(byte_rel).unwrap_or(u32::MAX);
+            return byte_rel_u32;
         }
         let prev = wide[idx - 1];
-        let ascii_after = u32::try_from(byte_rel.saturating_sub(prev.byte_end)).unwrap_or(u32::MAX);
+        let ascii_after = byte_rel_u32.saturating_sub(prev.byte_end);
         prev.utf16_end.saturating_add(ascii_after)
     }
 
@@ -253,15 +264,17 @@ impl LineIndex {
         if let Some(cur) = wide.get(idx)
             && utf16_rel >= cur.utf16_start
         {
+            let byte_start = usize::try_from(cur.byte_start).ok()?;
             return match policy {
-                SurrogatePolicy::Clamp => Some(cur.byte_start),
-                SurrogatePolicy::Strict => (utf16_rel == cur.utf16_start).then_some(cur.byte_start),
+                SurrogatePolicy::Clamp => Some(byte_start),
+                SurrogatePolicy::Strict => (utf16_rel == cur.utf16_start).then_some(byte_start),
             };
         }
         if idx == 0 {
             return usize::try_from(utf16_rel).ok();
         }
         let prev = wide[idx - 1];
+        let byte_end = usize::try_from(prev.byte_end).ok()?;
         let ascii_after = match policy {
             SurrogatePolicy::Clamp => {
                 usize::try_from(utf16_rel.saturating_sub(prev.utf16_end)).unwrap_or(0)
@@ -270,7 +283,7 @@ impl LineIndex {
                 usize::try_from(utf16_rel.saturating_sub(prev.utf16_end)).ok()?
             }
         };
-        Some(prev.byte_end + ascii_after)
+        Some(byte_end + ascii_after)
     }
 }
 
@@ -660,6 +673,128 @@ mod tests {
             }),
             1,
             "non-strict lookup still clamps to emoji start"
+        );
+    }
+
+    #[test]
+    fn standalone_cr_and_mixed_line_endings() {
+        let text = "ab\rcd\r\nef\n\rgh\r";
+        let idx = LineIndex::new(text);
+        assert_eq!(idx.line_count(), 6, "mixed CR/CRLF/LF/empty CR lines");
+        assert_eq!(idx.line_byte_range(0), Some(0..2), "line 0 content");
+        assert_eq!(idx.line_full_byte_range(0), Some(0..3), "line 0 full CR");
+        assert_eq!(idx.line_byte_range(1), Some(3..5), "line 1 content");
+        assert_eq!(idx.line_full_byte_range(1), Some(3..7), "line 1 full CRLF");
+        assert_eq!(idx.line_byte_range(2), Some(7..9), "line 2 content");
+        assert_eq!(idx.line_full_byte_range(2), Some(7..10), "line 2 full LF");
+        assert_eq!(idx.line_byte_range(3), Some(10..10), "line 3 empty CR");
+        assert_eq!(idx.line_byte_range(4), Some(11..13), "line 4 content");
+        assert_eq!(idx.line_byte_range(5), Some(14..14), "line 5 trailing CR");
+
+        assert_eq!(
+            idx.offset_to_position(2),
+            Position {
+                line: 0,
+                character: 2
+            },
+            "CR clamps to end of line 0"
+        );
+        assert_eq!(
+            idx.offset_to_position(3),
+            Position {
+                line: 1,
+                character: 0
+            },
+            "byte after standalone CR starts line 1"
+        );
+        assert_eq!(
+            idx.position_to_offset(Position {
+                line: 4,
+                character: 1
+            }),
+            12,
+            "line 4 col 1 maps to h's predecessor g+1"
+        );
+    }
+
+    #[test]
+    fn mixed_two_three_four_byte_utf8_round_trip() {
+        // 'é' = 2B/1U16, '中' = 3B/1U16, '😀' = 4B/2U16
+        let text = "aé中😀z";
+        let idx = LineIndex::new(text);
+        assert_eq!(idx.line_utf16_len(0), Some(6), "1+1+1+2+1 = 6 UTF-16 units");
+        for (byte_off, expected_ch) in [(0, 0), (1, 1), (3, 2), (6, 3), (10, 5), (11, 6)] {
+            let pos = Position {
+                line: 0,
+                character: expected_ch,
+            };
+            assert_eq!(
+                idx.offset_to_position(byte_off),
+                pos,
+                "offset_to_position({byte_off})"
+            );
+            assert_eq!(
+                idx.position_to_offset(pos),
+                byte_off,
+                "position_to_offset({pos:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn slice_range_handles_inverted_and_empty_ranges() {
+        let text = "hello\nworld";
+        let idx = LineIndex::new(text);
+        assert_eq!(
+            idx.slice_range(
+                text,
+                Range {
+                    start: Position {
+                        line: 0,
+                        character: 2
+                    },
+                    end: Position {
+                        line: 0,
+                        character: 2
+                    },
+                }
+            ),
+            Ok(""),
+            "empty range returns empty slice"
+        );
+        assert_eq!(
+            idx.slice_range(
+                text,
+                Range {
+                    start: Position {
+                        line: 1,
+                        character: 0
+                    },
+                    end: Position {
+                        line: 0,
+                        character: 3
+                    },
+                }
+            ),
+            Err(ExtractError::OutOfBounds),
+            "inverted cross-line range returns OutOfBounds"
+        );
+        assert_eq!(
+            idx.slice_range(
+                text,
+                Range {
+                    start: Position {
+                        line: 0,
+                        character: 4
+                    },
+                    end: Position {
+                        line: 0,
+                        character: 1
+                    },
+                }
+            ),
+            Err(ExtractError::OutOfBounds),
+            "inverted same-line range returns OutOfBounds"
         );
     }
 }
