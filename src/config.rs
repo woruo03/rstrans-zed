@@ -4,7 +4,7 @@
 //! 1. `<project_root>/.zed/rstrans.json` (project-level standalone file, JSONC supported)
 //! 2. `<project_root>/.zed/settings.json` (`lsp.rstrans.settings`, Zed official project settings)
 //! 3. `~/.config/zed/settings.json` (`lsp.rstrans.settings`, Zed global settings)
-//! 4. Built-in defaults (`google2` -> `zh-CN`).
+//! 4. Built-in defaults (free Google Translate -> `zh-CN`).
 
 use std::env;
 use std::fs;
@@ -197,15 +197,15 @@ impl Default for ZedConfig {
 
 fn default_google_provider() -> ProviderConfig {
     ProviderConfig {
-        id: "google2".to_owned(),
-        r#type: ProviderType::Google2,
+        id: "google-free".to_owned(),
+        r#type: ProviderType::Google,
         enabled: true,
         mirror: None,
         base_url: None,
         model: None,
         api_key_secret: None,
         api_key_env: None,
-        api_key: Some("AIzaSyATBXajvzQLTDHEQbcpq0Ihe0vWDHmO520".to_owned()),
+        api_key: None,
         rate_limit: None,
         batch: None,
         timeout_ms: None,
@@ -524,6 +524,38 @@ pub fn load_config_for_workspace(
 /// Returns an error if an existing discovered config file fails to read, parse, or deserialize.
 pub fn load_config() -> Result<(ZedConfig, ConfigSource)> {
     load_config_for_workspace(None)
+}
+
+/// Load and semantically validate configuration from explicit paths, logging a warning and
+/// falling back to built-in defaults if loading or validation fails.
+pub fn load_validated_config_from_paths_or_default(
+    paths: &ConfigPaths,
+) -> (ZedConfig, RuntimeConfig, ConfigSource) {
+    let loaded = load_config_from_paths(paths).and_then(|(cfg, source)| {
+        let runtime_cfg = cfg.to_runtime_config()?;
+        Ok((cfg, runtime_cfg, source))
+    });
+    match loaded {
+        Ok(tuple) => tuple,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "invalid or unreadable config, falling back to built-in defaults"
+            );
+            let default_cfg = ZedConfig::default();
+            let default_runtime = default_cfg
+                .to_runtime_config()
+                .unwrap_or_else(|_| RuntimeConfig::default());
+            (default_cfg, default_runtime, ConfigSource::Default)
+        }
+    }
+}
+
+/// Load and semantically validate configuration from the current working directory + global Zed
+/// `settings.json`, falling back to built-in defaults on any load or validation failure.
+pub fn load_validated_config_or_default() -> (ZedConfig, RuntimeConfig, ConfigSource) {
+    let paths = ConfigPaths::discover(env::current_dir().ok().as_deref());
+    load_validated_config_from_paths_or_default(&paths)
 }
 
 /// Resolve configuration when LSP receives `initialization_options` or `didChangeConfiguration` from Zed:
@@ -849,6 +881,23 @@ mod tests {
             .to_runtime_config()
             .expect("valid default runtime config");
         assert_eq!(runtime.providers.len(), 1);
+        assert_eq!(
+            runtime.providers[0].id, "google-free",
+            "empty providers must fall back to google-free"
+        );
+        assert_eq!(
+            runtime.providers[0].r#type,
+            ProviderType::Google,
+            "empty providers must fall back to free ProviderType::Google"
+        );
+        assert!(
+            runtime.providers[0].api_key.is_none(),
+            "default google provider must not embed an API key"
+        );
+        assert!(
+            runtime.providers[0].api_key_env.is_none(),
+            "default google provider must not set api_key_env"
+        );
         assert!(!runtime.glossary.enabled);
     }
 
@@ -919,6 +968,28 @@ mod tests {
     #[test]
     fn default_google_provider_inherits_network_timeout() {
         let cfg = ZedConfig::default();
+        assert_eq!(
+            cfg.providers.len(),
+            1,
+            "default config must contain one provider"
+        );
+        assert_eq!(
+            cfg.providers[0].id, "google-free",
+            "default provider id must be google-free"
+        );
+        assert_eq!(
+            cfg.providers[0].r#type,
+            ProviderType::Google,
+            "default provider type must be free ProviderType::Google"
+        );
+        assert!(
+            cfg.providers[0].api_key.is_none(),
+            "default provider must not contain a hardcoded API key"
+        );
+        assert!(
+            cfg.providers[0].api_key_env.is_none(),
+            "default provider must not set api_key_env"
+        );
         assert_eq!(
             cfg.providers[0].timeout_ms, None,
             "default google provider must leave timeout_ms unset so network.timeoutMs applies"
@@ -1118,6 +1189,30 @@ mod tests {
                 .as_deref()
                 .is_some_and(|k| !k.is_empty() && k == k.trim()),
             "resolved api_key must be non-empty and trimmed"
+        );
+    }
+
+    #[test]
+    fn load_validated_config_or_default_falls_back_on_semantic_validation_error() {
+        let dir = tempdir().expect("tempdir");
+        let standalone = dir.path().join("rstrans.json");
+        fs::write(&standalone, r#"{ "network": { "timeoutMs": 0 } }"#).expect("write");
+
+        let paths = ConfigPaths {
+            project_standalone: Some(standalone),
+            project_zed_settings: None,
+            global_zed_settings: None,
+        };
+        assert!(
+            load_config_from_paths(&paths).is_ok(),
+            "JSON syntax should parse successfully"
+        );
+        let (cfg, rt_cfg, source) = load_validated_config_from_paths_or_default(&paths);
+        assert_eq!(source, ConfigSource::Default);
+        assert_eq!(cfg, ZedConfig::default());
+        assert_eq!(
+            rt_cfg.network.timeout_ms,
+            ZedConfig::default().network.timeout_ms
         );
     }
 }

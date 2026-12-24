@@ -350,16 +350,29 @@ fn finalize_line_group(group: &mut Vec<PendingLine<'_>>) -> Option<CommentBlock>
     if group.is_empty() {
         return None;
     }
-    let filtered_bodies: Vec<&str> = group
-        .iter()
-        .map(|line| {
-            if is_decorative_comment_line(line.body) {
-                ""
-            } else {
-                line.body
+    let mut active_fence: Option<(char, usize)> = None;
+    let mut filtered_bodies: Vec<&str> = Vec::with_capacity(group.len());
+    let mut decorative_outside_fence: Vec<bool> = Vec::with_capacity(group.len());
+    for line in group.iter() {
+        let trimmed = line.body.trim();
+        if let Some((fc, min_len)) = active_fence {
+            if is_closing_fence_delim(trimmed, fc, min_len) {
+                active_fence = None;
             }
-        })
-        .collect();
+            filtered_bodies.push(line.body);
+            decorative_outside_fence.push(false);
+        } else if let Some(fence) = opening_fence_delim(trimmed) {
+            active_fence = Some(fence);
+            filtered_bodies.push(line.body);
+            decorative_outside_fence.push(false);
+        } else if is_decorative_comment_line(line.body) {
+            filtered_bodies.push("");
+            decorative_outside_fence.push(true);
+        } else {
+            filtered_bodies.push(line.body);
+            decorative_outside_fence.push(false);
+        }
+    }
     let clean_text = join_paragraphs(filtered_bodies.iter().copied());
     if clean_text.trim().is_empty() {
         group.clear();
@@ -387,10 +400,9 @@ fn finalize_line_group(group: &mut Vec<PendingLine<'_>>) -> Option<CommentBlock>
         .drain(..)
         .enumerate()
         .map(|(idx, line)| {
+            let is_decorative = decorative_outside_fence.get(idx).copied().unwrap_or(false);
             let role = match (first_content, last_content) {
-                (Some(lo), Some(hi))
-                    if idx >= lo && idx <= hi && !is_decorative_comment_line(line.body) =>
-                {
+                (Some(lo), Some(hi)) if idx >= lo && idx <= hi && !is_decorative => {
                     CommentLineRole::Content
                 }
                 _ => CommentLineRole::DelimiterOnly,
@@ -455,6 +467,7 @@ fn build_block_from_raw(
         raw.byte_range.end,
     );
     let range = line_index.byte_range_to_range(start_byte..raw.byte_range.end);
+    let mut active_fence: Option<(char, usize)> = None;
     let original_lines = (raw.start_line..=raw.end_line)
         .enumerate()
         .filter_map(|(offset, line_no)| {
@@ -470,7 +483,15 @@ fn build_block_from_raw(
                 lb.end
             };
             let body = stripped_bodies.get(offset).copied().unwrap_or("");
-            let role = if body.is_empty() || is_decorative_comment_line(body) {
+            let role = if let Some((fc, min_len)) = active_fence {
+                if is_closing_fence_delim(body, fc, min_len) {
+                    active_fence = None;
+                }
+                CommentLineRole::Content
+            } else if let Some(fence) = opening_fence_delim(body) {
+                active_fence = Some(fence);
+                CommentLineRole::Content
+            } else if body.is_empty() || is_decorative_comment_line(body) {
                 CommentLineRole::DelimiterOnly
             } else {
                 CommentLineRole::Content
@@ -566,6 +587,7 @@ fn split_block_comment_lines<'a>(
     let split_lines: Vec<&'a str> = inner.split('\n').collect();
     let total = split_lines.len();
 
+    let mut active_fence: Option<(char, usize)> = None;
     for (idx, piece) in split_lines.into_iter().enumerate() {
         let piece = piece.strip_suffix('\r').unwrap_or(piece);
         let trimmed = piece.trim();
@@ -576,7 +598,11 @@ fn split_block_comment_lines<'a>(
             } else {
                 trimmed
             };
-            if !head.is_empty() && !is_decorative_comment_line(head) {
+            if let Some(fence) = opening_fence_delim(head) {
+                active_fence = Some(fence);
+                bodies.push(head);
+                line_roles.push(CommentLineRole::Content);
+            } else if !head.is_empty() && !is_decorative_comment_line(head) {
                 bodies.push(head);
                 line_roles.push(CommentLineRole::Content);
             } else {
@@ -587,23 +613,29 @@ fn split_block_comment_lines<'a>(
         {
             line_prefixes.push(close.to_owned());
             line_roles.push(CommentLineRole::DelimiterOnly);
-        } else if allow_stars && let Some(after_star) = trimmed.strip_prefix('*') {
-            line_prefixes.push("*".to_owned());
-            let body = after_star.trim();
-            if is_decorative_comment_line(body) {
+        } else {
+            let body = if allow_stars && let Some(after_star) = trimmed.strip_prefix('*') {
+                line_prefixes.push("*".to_owned());
+                after_star.trim()
+            } else {
+                line_prefixes.push(String::new());
+                trimmed
+            };
+            if let Some((fc, min_len)) = active_fence {
+                if is_closing_fence_delim(body, fc, min_len) {
+                    active_fence = None;
+                }
+                bodies.push(body);
+                line_roles.push(CommentLineRole::Content);
+            } else if let Some(fence) = opening_fence_delim(body) {
+                active_fence = Some(fence);
+                bodies.push(body);
+                line_roles.push(CommentLineRole::Content);
+            } else if is_decorative_comment_line(body) {
                 bodies.push("");
                 line_roles.push(CommentLineRole::DelimiterOnly);
             } else {
                 bodies.push(body);
-                line_roles.push(CommentLineRole::Content);
-            }
-        } else {
-            line_prefixes.push(String::new());
-            if is_decorative_comment_line(trimmed) {
-                bodies.push("");
-                line_roles.push(CommentLineRole::DelimiterOnly);
-            } else {
-                bodies.push(trimmed);
                 line_roles.push(CommentLineRole::Content);
             }
         }
@@ -651,6 +683,31 @@ fn build_block_line_metas(
         });
     }
     original_lines
+}
+
+/// Parse a `CommonMark` §4.5 opening code fence delimiter on an already-trimmed line
+/// (3+ `` ` `` or `~`; backtick fences forbid `` ` `` in the info string).
+fn opening_fence_delim(trimmed: &str) -> Option<(char, usize)> {
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let len = trimmed.bytes().take_while(|&b| b == first).count();
+    if len < 3 {
+        return None;
+    }
+    let info = &trimmed[len..];
+    if first == b'`' && info.contains('`') {
+        return None;
+    }
+    Some((char::from(first), len))
+}
+
+/// Return `true` when an already-trimmed line closes an open `CommonMark` §4.5 code fence
+/// (`>= min_len` repetitions of `fence_char` and nothing else).
+fn is_closing_fence_delim(trimmed: &str, fence_char: char, min_len: usize) -> bool {
+    let fence_byte = if fence_char == '`' { b'`' } else { b'~' };
+    trimmed.len() >= min_len && trimmed.bytes().all(|b| b == fence_byte)
 }
 
 /// Return `true` when a non-empty comment line consists solely of decorative
@@ -722,21 +779,50 @@ fn ends_with_hard_line_break(text: &str) -> bool {
 fn join_paragraphs<'a>(lines: impl IntoIterator<Item = &'a str>) -> String {
     let mut paragraphs: Vec<String> = Vec::new();
     let mut current = String::new();
+    let mut active_fence: Option<(char, usize)> = None;
+    let mut just_closed_fence = false;
 
     for line in lines {
         let trimmed = line.trim();
+        if let Some((fc, min_len)) = active_fence {
+            if !current.is_empty() {
+                current.push('\n');
+            }
+            current.push_str(trimmed);
+            if is_closing_fence_delim(trimmed, fc, min_len) {
+                active_fence = None;
+                just_closed_fence = true;
+            }
+            continue;
+        }
+        if let Some(fence) = opening_fence_delim(trimmed) {
+            active_fence = Some(fence);
+            just_closed_fence = false;
+            if !current.is_empty() {
+                current.push('\n');
+            }
+            current.push_str(trimmed);
+            continue;
+        }
         if trimmed.is_empty() || is_decorative_comment_line(trimmed) {
             if !current.is_empty() {
                 paragraphs.push(std::mem::take(&mut current));
             }
+            just_closed_fence = false;
         } else if current.is_empty() {
             current.push_str(trimmed);
-        } else if starts_structured_comment_line(trimmed) || ends_with_hard_line_break(&current) {
+            just_closed_fence = false;
+        } else if just_closed_fence
+            || starts_structured_comment_line(trimmed)
+            || ends_with_hard_line_break(&current)
+        {
             current.push('\n');
             current.push_str(trimmed);
+            just_closed_fence = false;
         } else {
             current.push(' ');
             current.push_str(trimmed);
+            just_closed_fence = false;
         }
     }
     if !current.is_empty() {
@@ -1456,6 +1542,117 @@ mod tests {
         assert_eq!(
             bom_blocks[0].byte_range.start, 3,
             "block byte_range starts after leading BOM"
+        );
+    }
+
+    #[test]
+    fn line_comments_preserve_fenced_code_blocks_and_symbol_only_lines() {
+        let src = "\
+/// Example usage:
+/// ```rust
+/// fn main() {
+///
+/// {
+/// }
+/// }
+/// ```
+/// After fence prose.
+fn main() {}
+";
+        let idx = LineIndex::new(src);
+        let raws: Vec<RawComment> = src
+            .lines()
+            .enumerate()
+            .take(9)
+            .map(|(line_no, line)| {
+                let start = idx
+                    .line_byte_range(u32::try_from(line_no).expect("line"))
+                    .expect("range")
+                    .start;
+                RawComment {
+                    byte_range: start..start + line.len(),
+                    start_line: u32::try_from(line_no).expect("line"),
+                    end_line: u32::try_from(line_no).expect("line"),
+                    kind: CommentKind::Line {
+                        prefix: "///".to_owned(),
+                    },
+                    text: line.to_owned(),
+                }
+            })
+            .collect();
+
+        let blocks = merge_comments(raws, src, &idx);
+        assert_eq!(blocks.len(), 1, "expected single merged doc block");
+        assert_eq!(
+            blocks[0].clean_text,
+            "Example usage:\n```rust\nfn main() {\n\n{\n}\n}\n```\nAfter fence prose.",
+            "fenced code delimiters, blank lines, and symbol-only lines must remain intact"
+        );
+        assert!(
+            blocks[0]
+                .original_lines
+                .iter()
+                .all(|m| m.role == CommentLineRole::Content),
+            "every line including fence delimiters and symbol-only code lines must stay Content"
+        );
+    }
+
+    #[test]
+    fn build_block_from_raw_and_block_comment_preserve_fenced_code_blocks() {
+        let raw_src = "/// ```\n/// {\n/// }\n/// ```\n";
+        let raw_idx = LineIndex::new(raw_src);
+        let raw = RawComment {
+            byte_range: 0..raw_src.trim_end_matches('\n').len(),
+            start_line: 0,
+            end_line: 3,
+            kind: CommentKind::Line {
+                prefix: "///".to_owned(),
+            },
+            text: raw_src.trim_end_matches('\n').to_owned(),
+        };
+        let raw_block = build_block_from_raw(&raw, raw_src, &raw_idx).expect("raw block");
+        assert_eq!(raw_block.clean_text, "```\n{\n}\n```");
+        assert!(
+            raw_block
+                .original_lines
+                .iter()
+                .all(|m| m.role == CommentLineRole::Content),
+            "raw line block with fence must mark fence and symbol-only lines as Content"
+        );
+
+        let block_src = "/**\n * Intro:\n * ```rust\n * {\n * \n * }\n * ```\n * Outro.\n */\n";
+        let block_idx = LineIndex::new(block_src);
+        let block_end = block_src.trim_end_matches('\n').len();
+        let block_raw = RawComment {
+            byte_range: 0..block_end,
+            start_line: 0,
+            end_line: 8,
+            kind: CommentKind::Block {
+                open: "/**".to_owned(),
+                close: "*/".to_owned(),
+            },
+            text: block_src.trim_end_matches('\n').to_owned(),
+        };
+        let blocks = merge_comments(vec![block_raw], block_src, &block_idx);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            blocks[0].clean_text, "Intro:\n```rust\n{\n\n}\n```\nOutro.",
+            "block comment fenced code must preserve delimiters, blank lines, and symbols"
+        );
+        assert_eq!(
+            blocks[0]
+                .original_lines
+                .last()
+                .expect("closing line meta")
+                .role,
+            CommentLineRole::DelimiterOnly,
+            "closing */ line must remain DelimiterOnly"
+        );
+        assert!(
+            blocks[0].original_lines[1..8]
+                .iter()
+                .all(|m| m.role == CommentLineRole::Content),
+            "middle fenced lines and prose must remain Content"
         );
     }
 }

@@ -263,10 +263,9 @@ mod tests {
                 "invalid google2 payload should fail: {body}"
             );
         }
-        assert!(
-            parse_google2_response("[[]]", 0)
-                .expect("zero expected items")
-                .is_empty()
+        assert_eq!(
+            parse_google2_response("[[]]", 0).expect("zero expected items"),
+            Vec::<String>::new()
         );
     }
 

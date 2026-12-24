@@ -187,7 +187,6 @@ fn wrap_to_lines_with_overflow(
     let mut current_width = 0_usize;
     let mut overflow_started = false;
     let mut overflow_ellipsis_end = 0_usize;
-    let mut overflow_prev_zwj = false;
 
     for raw_line in text.lines() {
         let trimmed = raw_line.trim();
@@ -199,12 +198,12 @@ fn wrap_to_lines_with_overflow(
                 if lines.len() + 1 >= max_lines {
                     overflow_started = true;
                     overflow_ellipsis_end = 0;
-                    overflow_prev_zwj = false;
                 }
             } else {
                 overflow_started = true;
             }
         }
+        let mut prev_zwj = false;
         if trimmed.is_empty() {
             continue;
         }
@@ -214,7 +213,7 @@ fn wrap_to_lines_with_overflow(
             }
             current.push(' ');
             current_width += 1;
-            overflow_prev_zwj = false;
+            prev_zwj = false;
             if current_width <= ellipsis_limit {
                 overflow_ellipsis_end = current.len();
             }
@@ -222,21 +221,25 @@ fn wrap_to_lines_with_overflow(
 
         for ch in trimmed.chars() {
             let normalized_ch = if ch == '\t' { ' ' } else { ch };
-            let ch_width = if overflow_prev_zwj {
+            let ch_width = if prev_zwj {
                 0
             } else {
                 char_display_width(normalized_ch)
             };
-            let extends = overflow_prev_zwj || is_grapheme_extend_char(normalized_ch);
+            let extends = prev_zwj || is_grapheme_extend_char(normalized_ch);
 
-            if !overflow_started && current_width > 0 && current_width + ch_width > wrap_width {
+            if !overflow_started
+                && !extends
+                && current_width > 0
+                && current_width + ch_width > wrap_width
+            {
                 trim_trailing_ascii_space(&mut current);
                 lines.push(std::mem::take(&mut current));
                 current_width = 0;
+                prev_zwj = false;
                 if lines.len() + 1 >= max_lines {
                     overflow_started = true;
                     overflow_ellipsis_end = 0;
-                    overflow_prev_zwj = false;
                 }
                 if normalized_ch.is_whitespace() {
                     continue;
@@ -247,11 +250,9 @@ fn wrap_to_lines_with_overflow(
             }
             current.push(normalized_ch);
             current_width += ch_width;
-            if overflow_started {
-                overflow_prev_zwj = normalized_ch == '\u{200D}';
-                if !overflow_prev_zwj && current_width <= ellipsis_limit {
-                    overflow_ellipsis_end = current.len();
-                }
+            prev_zwj = normalized_ch == '\u{200D}';
+            if overflow_started && !prev_zwj && current_width <= ellipsis_limit {
+                overflow_ellipsis_end = current.len();
             }
         }
     }
@@ -353,14 +354,12 @@ pub(crate) fn unwrap_comment_soft_newlines(text: &str) -> Cow<'_, str> {
         let trimmed = line.trim();
 
         if let Some((fc, min_len)) = fence {
-            if !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
-            }
+            out.push('\n');
             out.push_str(line);
             if is_closing_fence(line, fc, min_len) {
                 fence = None;
-                out.push('\n');
                 in_para = false;
+                prev_hard_break = false;
             }
             continue;
         }
@@ -371,6 +370,7 @@ pub(crate) fn unwrap_comment_soft_newlines(text: &str) -> Cow<'_, str> {
             }
             out.push_str(line);
             in_para = false;
+            prev_hard_break = false;
             continue;
         }
         if trimmed.is_empty() {
@@ -507,10 +507,17 @@ pub(crate) enum LineSplitMode {
 }
 
 /// Zero-allocation byte-range slice descriptor referencing a normalized comment string.
-pub(crate) struct LineSpec {
-    prefix: ByteRange<usize>,
-    body: ByteRange<usize>,
-    has_batch_item: bool,
+pub(crate) enum LineSpec {
+    /// A translatable line with optional verbatim prefix (such as a Doxygen tag).
+    Translatable {
+        prefix: ByteRange<usize>,
+        body: ByteRange<usize>,
+        has_batch_item: bool,
+    },
+    /// A verbatim line (such as a fenced code block line) excluded from translation.
+    Verbatim(ByteRange<usize>),
+    /// An empty line inside a fenced code block, preserved verbatim.
+    VerbatimBlank,
 }
 
 fn subslice_range(base: &str, sub: &str) -> ByteRange<usize> {
@@ -573,31 +580,61 @@ pub(crate) fn build_line_specs(
     mode: LineSplitMode,
     texts: &mut Vec<String>,
 ) -> Vec<LineSpec> {
-    let has_doxygen = normalized
-        .lines()
-        .any(|l| split_doxygen_tag_prefix(l.trim()).is_some());
+    let mut fence_scan: Option<(char, usize)> = None;
+    let has_doxygen = normalized.split('\n').any(|raw| {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if let Some((fc, min_len)) = fence_scan {
+            if is_closing_fence(line, fc, min_len) {
+                fence_scan = None;
+            }
+            return false;
+        }
+        if let Some(fence) = opening_fence(line) {
+            fence_scan = Some(fence);
+            return false;
+        }
+        split_doxygen_tag_prefix(line.trim()).is_some()
+    });
     if (mode == LineSplitMode::PerLine && normalized.contains('\n')) || has_doxygen {
         let mut specs = Vec::new();
-        for raw in normalized.lines() {
-            let line = raw.trim();
-            if line.is_empty() {
+        let mut fence: Option<(char, usize)> = None;
+        for raw in normalized.split('\n') {
+            let line = raw.strip_suffix('\r').unwrap_or(raw);
+            if let Some((fc, min_len)) = fence {
+                if is_closing_fence(line, fc, min_len) {
+                    fence = None;
+                }
+                if line.is_empty() {
+                    specs.push(LineSpec::VerbatimBlank);
+                } else {
+                    specs.push(LineSpec::Verbatim(subslice_range(normalized, line)));
+                }
                 continue;
             }
-            if let Some((prefix, body)) = split_doxygen_tag_prefix(line) {
+            if let Some(f) = opening_fence(line) {
+                fence = Some(f);
+                specs.push(LineSpec::Verbatim(subslice_range(normalized, line)));
+                continue;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((prefix, body)) = split_doxygen_tag_prefix(trimmed) {
                 let has_body = !body.is_empty();
                 if has_body {
                     texts.push(body.to_owned());
                 }
-                specs.push(LineSpec {
+                specs.push(LineSpec::Translatable {
                     prefix: subslice_range(normalized, prefix),
                     body: subslice_range(normalized, body),
                     has_batch_item: has_body,
                 });
             } else {
-                texts.push(line.to_owned());
-                specs.push(LineSpec {
+                texts.push(trimmed.to_owned());
+                specs.push(LineSpec::Translatable {
                     prefix: 0..0,
-                    body: subslice_range(normalized, line),
+                    body: subslice_range(normalized, trimmed),
                     has_batch_item: true,
                 });
             }
@@ -605,7 +642,7 @@ pub(crate) fn build_line_specs(
         specs
     } else {
         texts.push(normalized.to_owned());
-        vec![LineSpec {
+        vec![LineSpec::Translatable {
             prefix: 0..0,
             body: 0..normalized.len(),
             has_batch_item: true,
@@ -621,40 +658,64 @@ pub(crate) fn collect_block_translation(
     item_iter: &mut std::vec::IntoIter<rstrans_engine::pipeline::BatchTranslateItem>,
 ) -> Option<String> {
     let mut any_translated = false;
+    let mut has_emitted = false;
     let mut merged = String::with_capacity(orig.len());
     for spec in specs {
-        let prefix = &orig[spec.prefix.clone()];
-        let orig_body = &orig[spec.body.clone()];
-        if spec.has_batch_item {
-            let Some(item) = item_iter.next() else {
-                break;
-            };
-            let trimmed = item.text.trim();
-            let translated_body: Cow<'_, str> = if item.skipped || trimmed.is_empty() {
-                Cow::Borrowed(orig_body)
-            } else {
-                if trimmed != orig_body.trim() {
-                    any_translated = true;
+        match spec {
+            LineSpec::VerbatimBlank => {
+                if has_emitted {
+                    merged.push('\n');
                 }
-                fix_cjk_markdown_emphasis(trimmed)
-            };
-            if prefix.is_empty() && translated_body.is_empty() {
-                continue;
+                has_emitted = true;
             }
-            if !merged.is_empty() {
-                merged.push('\n');
+            LineSpec::Verbatim(range) => {
+                if has_emitted {
+                    merged.push('\n');
+                }
+                merged.push_str(&orig[range.clone()]);
+                has_emitted = true;
             }
-            merged.push_str(prefix);
-            merged.push_str(&translated_body);
-        } else {
-            let bare = prefix.trim_end();
-            if bare.is_empty() {
-                continue;
+            LineSpec::Translatable {
+                prefix,
+                body,
+                has_batch_item,
+            } => {
+                let prefix = &orig[prefix.clone()];
+                let orig_body = &orig[body.clone()];
+                if *has_batch_item {
+                    let Some(item) = item_iter.next() else {
+                        break;
+                    };
+                    let trimmed = item.text.trim();
+                    let translated_body: Cow<'_, str> = if item.skipped || trimmed.is_empty() {
+                        Cow::Borrowed(orig_body)
+                    } else {
+                        if trimmed != orig_body.trim() {
+                            any_translated = true;
+                        }
+                        fix_cjk_markdown_emphasis(trimmed)
+                    };
+                    if prefix.is_empty() && translated_body.is_empty() {
+                        continue;
+                    }
+                    if has_emitted {
+                        merged.push('\n');
+                    }
+                    merged.push_str(prefix);
+                    merged.push_str(&translated_body);
+                    has_emitted = true;
+                } else {
+                    let bare = prefix.trim_end();
+                    if bare.is_empty() {
+                        continue;
+                    }
+                    if has_emitted {
+                        merged.push('\n');
+                    }
+                    merged.push_str(bare);
+                    has_emitted = true;
+                }
             }
-            if !merged.is_empty() {
-                merged.push('\n');
-            }
-            merged.push_str(bare);
         }
     }
     (any_translated && !merged.is_empty()).then_some(merged)
@@ -1530,7 +1591,7 @@ mod tests {
 
     #[test]
     fn wrap_to_lines_boundary_limits_zero_and_one() {
-        assert!(wrap_to_lines_full("hello", 80, 0).is_empty());
+        assert_eq!(wrap_to_lines_full("hello", 80, 0), Vec::<String>::new());
         assert_eq!(wrap_to_lines_full("a\nb\nc", 80, 1), vec!["a b c"]);
         assert_eq!(wrap_to_lines("   \n  ", 80, 1), Vec::<String>::new());
     }
@@ -1565,6 +1626,92 @@ mod tests {
         assert_eq!(
             format_markdown_hard_breaks(input).as_ref(),
             "@brief 构造草图  \n@param width 宽度\n\n```cpp\nint a = 1;\nint b = 2;\n```"
+        );
+    }
+
+    #[test]
+    fn unwrap_comment_soft_newlines_preserves_blank_lines_inside_fences() {
+        let input = "Intro paragraph\nwraps here.\n```rust\nfn main() {\n\n    let x = 1;\n}\n```\nAfter fence\nwraps cleanly.";
+        assert_eq!(
+            unwrap_comment_soft_newlines(input),
+            "Intro paragraph wraps here.\n```rust\nfn main() {\n\n    let x = 1;\n}\n```\nAfter fence wraps cleanly."
+        );
+    }
+
+    #[test]
+    fn build_and_collect_fenced_code_stays_verbatim_in_per_line_and_doxygen_modes() {
+        let normalized = String::from(
+            "Intro line\n```python\n@decorator\ndef foo():\n\n    return 1\n```\nOutro line",
+        );
+        let mut texts = Vec::new();
+        let specs = build_line_specs(&normalized, LineSplitMode::PerLine, &mut texts);
+        assert_eq!(
+            texts,
+            vec!["Intro line", "Outro line"],
+            "fenced code lines must not be queued for translation"
+        );
+        let items = vec![
+            rstrans_engine::pipeline::BatchTranslateItem {
+                text: "介绍行".to_owned(),
+                provider_id: "mock".to_owned(),
+                from_cache: false,
+                skipped: false,
+            },
+            rstrans_engine::pipeline::BatchTranslateItem {
+                text: "结尾行".to_owned(),
+                provider_id: "mock".to_owned(),
+                from_cache: false,
+                skipped: false,
+            },
+        ];
+        let merged =
+            collect_block_translation(&normalized, &specs, &mut items.into_iter()).expect("merged");
+        assert_eq!(
+            merged,
+            "介绍行\n```python\n@decorator\ndef foo():\n\n    return 1\n```\n结尾行"
+        );
+
+        let doxygen =
+            String::from("@brief Summary\n```py\n@staticmethod\ndef bar():\n    pass\n```");
+        let mut d_texts = Vec::new();
+        let d_specs = build_line_specs(&doxygen, LineSplitMode::DoxygenOnly, &mut d_texts);
+        assert_eq!(
+            d_texts,
+            vec!["Summary"],
+            "DoxygenOnly mode must keep fenced @decorator code verbatim"
+        );
+        let d_items = vec![rstrans_engine::pipeline::BatchTranslateItem {
+            text: "摘要".to_owned(),
+            provider_id: "mock".to_owned(),
+            from_cache: false,
+            skipped: false,
+        }];
+        let d_merged = collect_block_translation(&doxygen, &d_specs, &mut d_items.into_iter())
+            .expect("doxygen merged");
+        assert_eq!(
+            d_merged,
+            "@brief 摘要\n```py\n@staticmethod\ndef bar():\n    pass\n```"
+        );
+
+        let fence_only = String::from("```rust\nlet x = 1;\n```");
+        let mut f_texts = Vec::new();
+        let f_specs = build_line_specs(&fence_only, LineSplitMode::PerLine, &mut f_texts);
+        assert_eq!(f_texts, Vec::<String>::new());
+        assert_eq!(
+            collect_block_translation(&fence_only, &f_specs, &mut Vec::new().into_iter()),
+            None,
+            "fence-only block with no prose must return None"
+        );
+    }
+
+    #[test]
+    fn wrap_to_lines_keeps_zwj_emoji_intact_on_non_overflow_line() {
+        let input = format!("{}👩‍🚀 end", "a".repeat(10));
+        let wrapped = wrap_to_lines_full(&input, 12, 3);
+        assert_eq!(
+            wrapped,
+            vec![format!("{}👩‍🚀", "a".repeat(10)), "end".to_owned()],
+            "ZWJ emoji at wrap_width on a non-overflow line must not split after U+200D"
         );
     }
 }

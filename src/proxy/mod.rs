@@ -20,7 +20,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{
-    ConfigPaths, ZedConfig, default_cache_db_path, extract_workspace_root_from_json, load_config,
+    ConfigPaths, default_cache_db_path, extract_workspace_root_from_json,
+    load_validated_config_or_default,
 };
 use crate::proxy::intercept::{ProxyInterceptor, RpcId};
 use crate::store::{CacheStoreAdapter, open_shared_cache};
@@ -48,13 +49,9 @@ pub async fn run_proxy(target: Vec<OsString>) -> Result<()> {
         bail!("proxy requires a target language server command after `--`");
     };
 
-    let (cfg, source) = load_config().unwrap_or_else(|err| {
-        tracing::warn!(error = %err, "proxy failed to load config, falling back to defaults");
-        (ZedConfig::default(), crate::config::ConfigSource::Default)
-    });
+    let (cfg, runtime_cfg, source) = load_validated_config_or_default();
     tracing::info!(?source, program = ?program, "starting rstrans-lsp proxy");
 
-    let runtime_cfg = cfg.to_runtime_config()?;
     let cache = open_shared_cache(&default_cache_db_path(), runtime_cfg.cache.clone());
     let engine =
         TranslationEngine::new(runtime_cfg, Arc::new(CacheStoreAdapter::new(cache.clone())))
@@ -529,6 +526,7 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ZedConfig;
     use crate::test_support::{make_test_cache, make_test_engine};
 
     fn make_default_interceptor(cfg: ZedConfig) -> ProxyInterceptor {
@@ -998,6 +996,25 @@ mod tests {
         assert!(
             state.originals.is_empty(),
             "stale originals must be cleared when new diagnostics arrive"
+        );
+        drop(state);
+
+        // An untracked URI arriving while translateDiagnostics is off must NOT allocate a dead entry.
+        let untracked_uri = "file:///tmp/untracked_while_off.rs";
+        let untracked_diag = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": untracked_uri,
+                "diagnostics": [{ "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } }, "message": "ignored" }]
+            }
+        }))
+        .expect("json");
+        handle_downlink_frame(&interceptor, untracked_diag.clone(), &tx).await;
+        assert_eq!(rx.recv().await.expect("forwarded"), untracked_diag);
+        assert!(
+            interceptor.diag_states.get(untracked_uri).is_none(),
+            "untracked URI must not be inserted into diag_states when translateDiagnostics is off"
         );
     }
 

@@ -448,32 +448,52 @@ impl ProxyInterceptor {
             return;
         };
 
-        // ALWAYS bump generation, cancel any previous in-flight URI task, and clear this URI's
-        // restore entries immediately — even when `diags` is empty or translation was toggled off.
+        let cfg = self.current_config();
+        if !cfg.proxy.translate_diagnostics {
+            // Only bump/clear already-tracked URIs so stale restore entries are invalidated
+            // without allocating dead entries for untracked URIs while disabled.
+            if let Some(mut existing) = self.diag_states.get_mut(uri_str) {
+                let seq = self.diag_seq.fetch_add(1, Ordering::Relaxed);
+                let uri_cancel = self.child_shutdown_token();
+                existing.generation = existing.generation.saturating_add(1);
+                existing.seq = seq;
+                existing.originals.clear();
+                let old_cancel = std::mem::replace(&mut existing.cancel, uri_cancel);
+                drop(existing);
+                old_cancel.cancel();
+            }
+            return;
+        }
+
+        // Bump generation, cancel any previous in-flight URI task, and clear this URI's
+        // restore entries atomically under the shard lock — even when `diags` is empty.
         self.evict_oldest_diag_uri(uri_str);
         let seq = self.diag_seq.fetch_add(1, Ordering::Relaxed);
         let uri_cancel = self.child_shutdown_token();
-        let generation = if let Some(mut existing) = self.diag_states.get_mut(uri_str) {
-            existing.generation = existing.generation.saturating_add(1);
-            existing.seq = seq;
-            existing.originals.clear();
-            let old_cancel = std::mem::replace(&mut existing.cancel, uri_cancel.clone());
-            drop(existing);
-            old_cancel.cancel();
-            self.diag_states.get(uri_str).map_or(1, |s| s.generation)
-        } else {
-            let state = DiagUriState {
-                generation: 1,
-                seq,
-                cancel: uri_cancel.clone(),
-                originals: Vec::new(),
-            };
-            self.diag_states.insert(uri_str.to_owned(), state);
-            1
+        let (generation, old_cancel) = match self.diag_states.entry(uri_str.to_owned()) {
+            dashmap::Entry::Occupied(mut occ) => {
+                let entry = occ.get_mut();
+                entry.generation = entry.generation.saturating_add(1);
+                entry.seq = seq;
+                entry.originals.clear();
+                let old = std::mem::replace(&mut entry.cancel, uri_cancel.clone());
+                (entry.generation, Some(old))
+            }
+            dashmap::Entry::Vacant(vac) => {
+                vac.insert(DiagUriState {
+                    generation: 1,
+                    seq,
+                    cancel: uri_cancel.clone(),
+                    originals: Vec::new(),
+                });
+                (1, None)
+            }
         };
+        if let Some(old) = old_cancel {
+            old.cancel();
+        }
 
-        let cfg = self.current_config();
-        if !cfg.proxy.translate_diagnostics || diags.is_empty() {
+        if diags.is_empty() {
             return;
         }
         let uri = uri_str.to_owned();

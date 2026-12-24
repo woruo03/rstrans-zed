@@ -33,8 +33,8 @@ use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{
-    ConfigSource, ZedConfig, default_cache_db_path, extract_workspace_root_from_json, load_config,
-    load_config_for_workspace, resolve_for_lsp_update,
+    ConfigSource, ZedConfig, default_cache_db_path, extract_workspace_root_from_json,
+    load_config_for_workspace, load_validated_config_or_default, resolve_for_lsp_update,
 };
 use crate::doc::DocumentManager;
 use crate::features::code_lens::{SHOW_TRANSLATION_COMMAND, handle_code_lens};
@@ -237,10 +237,15 @@ impl ServerState {
             .map_err(|err| anyhow::anyhow!("failed to hot-reload engine config: {err}"))?;
         self.cache.update_config_now(next_cache_cfg);
         let next_mode = merge_line_comments_mode(&next);
+        let next_max_bytes = next.extract.max_file_size_bytes;
         let mut guard = write_lock(&self.config, "config");
         let prev_mode = merge_line_comments_mode(&guard);
+        let prev_max_bytes = guard.extract.max_file_size_bytes;
         *guard = Arc::new(next);
         drop(guard);
+        if next_max_bytes != prev_max_bytes {
+            self.docs.reconcile_max_file_size(next_max_bytes, next_mode);
+        }
         if next_mode != prev_mode {
             self.docs.reextract_all(next_mode);
         }
@@ -285,13 +290,9 @@ pub fn server_capabilities() -> ServerCapabilities {
 /// or stdio I/O thread shutdown fails.
 pub fn run_stdio() -> Result<()> {
     let (connection, io_threads) = Connection::stdio();
-    let (cfg, source) = load_config().unwrap_or_else(|err| {
-        tracing::warn!(error = %err, "failed to load config, falling back to defaults");
-        (ZedConfig::default(), ConfigSource::Default)
-    });
+    let (cfg, runtime_cfg, source) = load_validated_config_or_default();
     tracing::info!(?source, "loaded initial rstrans-lsp config");
 
-    let runtime_cfg = cfg.to_runtime_config()?;
     let db_path = default_cache_db_path();
     let cache = open_shared_cache(&db_path, runtime_cfg.cache);
     let state = Arc::new(ServerState::from_shared_cache(
@@ -890,6 +891,44 @@ mod tests {
             state.docs.snapshot(uri).expect("snapshot").comments().len(),
             1,
             "re-enabling merge should collapse adjacent line comments again"
+        );
+    }
+
+    #[test]
+    fn apply_config_reconciles_max_file_size_bytes_up_and_down() {
+        let mut cfg = ZedConfig::default();
+        cfg.extract.max_file_size_bytes = 1024;
+        let state = ServerState::new(CacheBackend::InMemory, cfg.clone()).expect("server state");
+
+        let uri = "file:///tmp/size_reconcile.rs";
+        let src = format!("// {}\nfn main() {{}}\n", "x".repeat(1200));
+        state.docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            src,
+            cfg.extract.max_file_size_bytes,
+            MergeLineComments::Enabled,
+        );
+        assert!(
+            state.docs.snapshot(uri).is_none(),
+            "doc exceeding initial max_file_size_bytes must not be indexed"
+        );
+
+        // Growing the limit indexes the previously skipped open document.
+        cfg.extract.max_file_size_bytes = 4096;
+        state.apply_config(cfg.clone()).expect("apply grow");
+        assert!(
+            state.docs.snapshot(uri).is_some(),
+            "raising max_file_size_bytes must index previously skipped open doc"
+        );
+
+        // Shrinking the limit evicts the now-oversized document.
+        cfg.extract.max_file_size_bytes = 1024;
+        state.apply_config(cfg).expect("apply shrink");
+        assert!(
+            state.docs.snapshot(uri).is_none(),
+            "lowering max_file_size_bytes must evict newly oversized open doc"
         );
     }
 

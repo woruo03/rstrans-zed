@@ -54,7 +54,7 @@ impl DocumentManager {
             },
         );
         if oversized {
-            self.store.evict_if_not_newer(&uri, version);
+            self.store.close(&uri);
             return;
         }
         self.store.replace_with_options(
@@ -135,6 +135,47 @@ impl DocumentManager {
         self.store.reextract_all(merge_line_comments);
     }
 
+    /// Reconcile indexed documents against an updated `max_file_size_bytes` limit without
+    /// holding `DashMap` guards across `DocStore` calls.
+    pub fn reconcile_max_file_size(
+        &self,
+        max_file_size_bytes: usize,
+        merge_line_comments: MergeLineComments,
+    ) {
+        let entries: Vec<(String, i32, usize)> = self
+            .buffers
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.version, entry.rope.len_bytes()))
+            .collect();
+
+        for (uri, version, len_bytes) in entries {
+            if len_bytes > max_file_size_bytes {
+                self.store.evict_if_not_newer(&uri, version);
+            } else if self.store.get_snapshot(&uri).is_err() {
+                let Some(buf) = self.buffers.get(&uri) else {
+                    continue;
+                };
+                if buf.rope.len_bytes() > max_file_size_bytes {
+                    continue;
+                }
+                let sync_version = buf.version;
+                let language_id = buf.language_id.clone();
+                let text = buf.rope.to_string();
+                drop(buf);
+                self.store.sync_with_options(
+                    DocSyncParams {
+                        uri,
+                        version: sync_version,
+                        language_id,
+                        text,
+                    },
+                    max_file_size_bytes,
+                    merge_line_comments,
+                );
+            }
+        }
+    }
+
     /// Collect 0-based line numbers for `CommentLineRole::Content` lines whose body after the
     /// comment marker prefix is non-empty, scanning the rope in-place under a single read guard.
     pub(crate) fn non_blank_content_lines(&self, uri: &str, lines: &[CommentLineMeta]) -> Vec<u32> {
@@ -151,7 +192,7 @@ impl DocumentManager {
                 if idx >= buf.rope.len_lines() {
                     return false;
                 }
-                is_rope_comment_line_blank(buf.rope.line(idx), &meta.prefix)
+                is_rope_comment_line_blank(buf.rope.line(idx), &meta.prefix, meta.line)
             });
             if !is_blank {
                 out.push(meta.line);
@@ -177,8 +218,12 @@ impl DocumentManager {
     }
 }
 
-fn is_rope_comment_line_blank(line: ropey::RopeSlice<'_>, prefix: &str) -> bool {
-    let mut chars = line.chars().skip_while(|c| c.is_whitespace());
+fn is_rope_comment_line_blank(line: ropey::RopeSlice<'_>, prefix: &str, line_no: u32) -> bool {
+    let mut raw_chars = line.chars().peekable();
+    if line_no == 0 && raw_chars.peek() == Some(&'\u{FEFF}') {
+        let _ = raw_chars.next();
+    }
+    let mut chars = raw_chars.skip_while(|c| c.is_whitespace());
     if !prefix.is_empty() {
         let mut probe = chars.clone();
         let matched = prefix
@@ -607,6 +652,84 @@ mod tests {
         assert!(
             mgr.snapshot(&uri2).is_none(),
             "opening oversized doc must not index into DocStore"
+        );
+    }
+
+    #[test]
+    fn lower_version_oversized_reopen_evicts_stale_snapshot_and_bom_blank_line_detected() {
+        let mgr = DocumentManager::new();
+        let uri = "file:///tmp/reopen_evict.rs".to_owned();
+        mgr.open(
+            uri.clone(),
+            10,
+            "rust".to_owned(),
+            "// Initial comment\n".to_owned(),
+            64,
+            MergeLineComments::Enabled,
+        );
+        assert!(mgr.snapshot(&uri).is_some(), "v10 must be indexed");
+
+        // Reopening at a lower version with oversized text must still evict the stale v10 entry.
+        mgr.open(
+            uri.clone(),
+            1,
+            "rust".to_owned(),
+            format!("// {}\n", "z".repeat(128)),
+            64,
+            MergeLineComments::Enabled,
+        );
+        assert!(
+            mgr.snapshot(&uri).is_none(),
+            "lower-version oversized reopen must evict stale higher-version snapshot"
+        );
+
+        let bom_uri = "file:///tmp/bom_blank.rs".to_owned();
+        mgr.open(
+            bom_uri.clone(),
+            1,
+            "rust".to_owned(),
+            "\u{FEFF}//   \n// actual text\n".to_owned(),
+            1024,
+            MergeLineComments::Enabled,
+        );
+        let metas = vec![
+            CommentLineMeta {
+                line: 0,
+                indent: String::new(),
+                prefix: "//".to_owned(),
+                range: Range {
+                    start: Position {
+                        line: 0,
+                        character: 0,
+                    },
+                    end: Position {
+                        line: 0,
+                        character: 6,
+                    },
+                },
+                role: CommentLineRole::Content,
+            },
+            CommentLineMeta {
+                line: 1,
+                indent: String::new(),
+                prefix: "//".to_owned(),
+                range: Range {
+                    start: Position {
+                        line: 1,
+                        character: 0,
+                    },
+                    end: Position {
+                        line: 1,
+                        character: 14,
+                    },
+                },
+                role: CommentLineRole::Content,
+            },
+        ];
+        assert_eq!(
+            mgr.non_blank_content_lines(&bom_uri, &metas),
+            vec![1],
+            "line 0 with leading BOM and empty comment body must be treated as blank"
         );
     }
 }
