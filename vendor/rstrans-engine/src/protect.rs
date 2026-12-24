@@ -476,26 +476,121 @@ fn match_ascii_ci(text: &str, cursor: usize, expected: &str) -> Option<usize> {
     slice.eq_ignore_ascii_case(expected).then_some(end)
 }
 
-fn contains_ascii_ci_str(haystack: &str, needle: &str) -> bool {
-    let n = needle.as_bytes();
-    if n.is_empty() {
-        return true;
+/// Return the end byte offset (exclusive of line terminator) of a `CommonMark` §4.5 fenced
+/// code block starting at `fence_start` (opening backtick/tilde run), or `None` if invalid.
+/// Supports `\r\n`, `\n`, and standalone `\r` line breaks.
+pub(crate) fn find_fenced_code_block_end(bytes: &[u8], fence_start: usize) -> Option<usize> {
+    let ch = *bytes.get(fence_start)?;
+    if ch != b'`' && ch != b'~' {
+        return None;
     }
-    haystack
-        .as_bytes()
-        .windows(n.len())
-        .any(|window| window.eq_ignore_ascii_case(n))
+    let fence_len = bytes[fence_start..]
+        .iter()
+        .take_while(|&&b| b == ch)
+        .count();
+    if fence_len < 3 {
+        return None;
+    }
+    let after_fence = fence_start + fence_len;
+    let line_end = bytes[after_fence..]
+        .iter()
+        .position(|&b| matches!(b, b'\n' | b'\r'))
+        .map_or(bytes.len(), |rel| after_fence + rel);
+    if ch == b'`' && bytes[after_fence..line_end].contains(&b'`') {
+        return None;
+    }
+    if line_end == bytes.len() {
+        return Some(bytes.len());
+    }
+
+    let mut scan = advance_eol(bytes, line_end);
+    while scan < bytes.len() {
+        let mut lp = scan;
+        while lp < bytes.len() && matches!(bytes[lp], b' ' | b'\t') {
+            lp += 1;
+        }
+        let close_len = bytes[lp..].iter().take_while(|&&b| b == ch).count();
+        let close_after = lp + close_len;
+        let close_line_end = bytes[close_after..]
+            .iter()
+            .position(|&b| matches!(b, b'\n' | b'\r'))
+            .map_or(bytes.len(), |rel| close_after + rel);
+        if close_len >= fence_len
+            && bytes[close_after..close_line_end]
+                .iter()
+                .all(|&b| matches!(b, b' ' | b'\t'))
+        {
+            return Some(close_line_end);
+        }
+        scan = advance_eol(bytes, close_line_end);
+    }
+    // CommonMark §4.5: an unclosed fenced code block extends to EOF.
+    Some(bytes.len())
+}
+
+pub(crate) fn advance_eol(bytes: &[u8], pos: usize) -> usize {
+    match bytes.get(pos) {
+        Some(b'\r') if bytes.get(pos + 1) == Some(&b'\n') => pos + 2,
+        Some(b'\r' | b'\n') => pos + 1,
+        _ => pos,
+    }
+}
+
+/// Match a single-line `CommonMark` inline code span starting at `start` (stopping on `\n`/`\r`).
+pub(crate) fn try_skip_inline_code_span(bytes: &[u8], start: usize) -> Option<usize> {
+    if *bytes.get(start)? != b'`' {
+        return None;
+    }
+    let open_ticks = bytes[start..].iter().take_while(|&&b| b == b'`').count();
+    let mut j = start + open_ticks;
+    while j < bytes.len() {
+        if matches!(bytes[j], b'\n' | b'\r') {
+            return None;
+        }
+        if bytes[j] == b'`' {
+            let close_ticks = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+            if close_ticks == open_ticks {
+                return (j > start + open_ticks).then_some(j + close_ticks);
+            }
+            j += close_ticks;
+            continue;
+        }
+        j += 1;
+    }
+    None
+}
+
+fn contains_token_stem_ci(haystack: &str, prefix: &str) -> bool {
+    let stem = prefix.strip_prefix("__").unwrap_or(prefix);
+    let stem_bytes = stem.as_bytes();
+    if stem_bytes.is_empty() {
+        return false;
+    }
+    let mut search = 0_usize;
+    while let Some(rel) = haystack.get(search..).and_then(|s| s.find("__")) {
+        let start = search + rel;
+        let after_ws = skip_ws(haystack, start + 2);
+        if haystack
+            .as_bytes()
+            .get(after_ws..after_ws + stem_bytes.len())
+            .is_some_and(|slice| slice.eq_ignore_ascii_case(stem_bytes))
+        {
+            return true;
+        }
+        search = start + 1;
+    }
+    false
 }
 
 fn contains_prefix_ci(text: &str, glossary: &Glossary, prefix: &str) -> bool {
-    if contains_ascii_ci_str(text, prefix) {
+    if contains_token_stem_ci(text, prefix) {
         return true;
     }
     glossary.is_enabled()
         && glossary
             .terms()
             .iter()
-            .any(|(_, dst)| contains_ascii_ci_str(dst, prefix))
+            .any(|(_, dst)| contains_token_stem_ci(dst, prefix))
 }
 
 fn unique_token_prefix(text: &str, glossary: &Glossary) -> Cow<'static, str> {
@@ -565,68 +660,21 @@ fn apply_fenced_code_rule<'a>(
             let bytes = text.as_bytes();
             let mut i = cursor;
             while i < bytes.len() {
-                let at_line_start = i == 0 || bytes[i - 1] == b'\n';
+                let at_line_start = i == 0 || matches!(bytes[i - 1], b'\n' | b'\r');
                 if at_line_start {
                     let mut p = i;
                     while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
                         p += 1;
                     }
-                    if let Some(&ch) = bytes.get(p)
-                        && (ch == b'`' || ch == b'~')
-                    {
-                        let fence_start = p;
-                        let fence_len = bytes[p..].iter().take_while(|&&b| b == ch).count();
-                        if fence_len >= 3 {
-                            let after_fence = p + fence_len;
-                            let line_end = bytes[after_fence..]
-                                .iter()
-                                .position(|&b| b == b'\n')
-                                .map_or(bytes.len(), |rel| after_fence + rel);
-                            let info_ok =
-                                ch == b'~' || !bytes[after_fence..line_end].contains(&b'`');
-                            if info_ok && line_end < bytes.len() {
-                                let mut scan = line_end + 1;
-                                while scan < bytes.len() {
-                                    let mut lp = scan;
-                                    while lp < bytes.len() && matches!(bytes[lp], b' ' | b'\t') {
-                                        lp += 1;
-                                    }
-                                    let close_len =
-                                        bytes[lp..].iter().take_while(|&&b| b == ch).count();
-                                    let close_after = lp + close_len;
-                                    let close_line_end = bytes[close_after..]
-                                        .iter()
-                                        .position(|&b| b == b'\n')
-                                        .map_or(bytes.len(), |rel| close_after + rel);
-                                    if close_len >= fence_len
-                                        && bytes[close_after..close_line_end]
-                                            .iter()
-                                            .all(|&b| matches!(b, b' ' | b'\t' | b'\r'))
-                                    {
-                                        let end = close_line_end
-                                            .checked_sub(1)
-                                            .filter(|&prev| bytes[prev] == b'\r')
-                                            .unwrap_or(close_line_end);
-                                        return Some((
-                                            fence_start,
-                                            end,
-                                            text[fence_start..end].to_owned(),
-                                        ));
-                                    }
-                                    scan = if close_line_end < bytes.len() {
-                                        close_line_end + 1
-                                    } else {
-                                        bytes.len()
-                                    };
-                                }
-                            }
-                        }
+                    if let Some(end) = find_fenced_code_block_end(bytes, p) {
+                        return Some((p, end, text[p..end].to_owned()));
                     }
                 }
-                i = bytes[i..]
+                let next_eol = bytes[i..]
                     .iter()
-                    .position(|&b| b == b'\n')
-                    .map_or(bytes.len(), |rel| i + rel + 1);
+                    .position(|&b| matches!(b, b'\n' | b'\r'))
+                    .map_or(bytes.len(), |rel| i + rel);
+                i = advance_eol(bytes, next_eol);
             }
             None
         },
@@ -654,29 +702,10 @@ fn apply_inline_code_rule<'a>(
                     i += 1;
                     continue;
                 }
-                let open_ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-                let mut j = i + open_ticks;
-                let mut found_end = None;
-                while j < bytes.len() {
-                    if bytes[j] == b'\n' {
-                        break;
-                    }
-                    if bytes[j] == b'`' {
-                        let close_ticks = bytes[j..].iter().take_while(|&&b| b == b'`').count();
-                        if close_ticks == open_ticks {
-                            if j > i + open_ticks {
-                                found_end = Some(j + close_ticks);
-                            }
-                            break;
-                        }
-                        j += close_ticks;
-                        continue;
-                    }
-                    j += 1;
-                }
-                if let Some(end) = found_end {
+                if let Some(end) = try_skip_inline_code_span(bytes, i) {
                     return Some((i, end, text[i..end].to_owned()));
                 }
+                let open_ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
                 i += open_ticks;
             }
             None
@@ -973,5 +1002,17 @@ mod tests {
             matches!(decode_html_fragment("纯中文普通译文"), Cow::Borrowed(_)),
             "plain text decode must borrow without allocating"
         );
+    }
+
+    #[test]
+    fn protect_extends_unclosed_fenced_code_block_to_eof() {
+        let glossary = Glossary::from_config(&rstrans_protocol::config::GlossaryConfig::default());
+        let input = "Intro.\n```rust\nlet x = 1;";
+        let protected = protect(input, ProtectionStyle::OpaqueToken, &glossary);
+        assert_eq!(protected.placeholders.len(), 1);
+        assert_eq!(protected.placeholders[0].original, "```rust\nlet x = 1;");
+        let restored = restore(&protected, &protected.masked);
+        assert_eq!(restored.text, input);
+        assert_eq!(restored.missing_tokens, Vec::<String>::new());
     }
 }

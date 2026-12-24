@@ -41,6 +41,9 @@ const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 /// Spawn the target language server on Linux (with `PR_SET_PDEATHSIG(SIGKILL)` orphan protection)
 /// and transparently proxy LSP frames between Zed (`stdin`/`stdout`) and the child process.
 ///
+/// Must be run on a process/thread whose lifetime matches the proxy session because Linux
+/// `PR_SET_PDEATHSIG` triggers `SIGKILL` on the child when the spawning parent thread exits.
+///
 /// # Errors
 /// Returns an error if `target` is empty, configuration/cache/engine initialization fails,
 /// spawning the child language server fails, or the proxy I/O loop exits with an error.
@@ -166,14 +169,14 @@ where
         loop {
             match read_lsp_frame_with_buf(&mut reader, &mut line_buf).await {
                 Ok(Some(raw)) => {
-                    let outbound = handle_uplink_frame(&up_interceptor, raw);
+                    let outbound = handle_uplink_frame(&up_interceptor, raw).await;
                     if to_server_tx.send(outbound).await.is_err() {
                         break;
                     }
                 }
                 Ok(None) => break,
                 Err(err) => {
-                    tracing::debug!(error = %err, "proxy uplink frame reader stopped");
+                    tracing::warn!(error = %err, "proxy uplink frame reader stopped");
                     break;
                 }
             }
@@ -185,22 +188,25 @@ where
         let mut reader = BufReader::new(server_out);
         let mut line_buf = Vec::with_capacity(64);
         loop {
+            if to_client_tx.is_closed() {
+                break;
+            }
             match read_lsp_frame_with_buf(&mut reader, &mut line_buf).await {
                 Ok(Some(raw)) => {
                     handle_downlink_frame(&down_interceptor, raw, &to_client_tx).await;
                 }
                 Ok(None) => break,
                 Err(err) => {
-                    tracing::debug!(error = %err, "proxy downlink frame reader stopped");
+                    tracing::warn!(error = %err, "proxy downlink frame reader stopped");
                     break;
                 }
             }
         }
     });
 
-    let losing = tokio::select! {
-        _ = &mut uplink => downlink,
-        _ = &mut downlink => uplink,
+    let (winner_res, losing) = tokio::select! {
+        res = &mut uplink => (res, downlink),
+        res = &mut downlink => (res, uplink),
     };
     shutdown.cancel();
     interceptor.cancel_all_in_flight();
@@ -215,19 +221,22 @@ where
         .is_err()
     {
         writer_to_server.abort();
+        let _ = writer_to_server.await;
     }
     if tokio::time::timeout(WRITER_DRAIN_TIMEOUT, &mut writer_to_client)
         .await
         .is_err()
     {
         writer_to_client.abort();
+        let _ = writer_to_client.await;
     }
+    winner_res.context("proxy frame reader task panicked")?;
     Ok(())
 }
 
 /// Inspect an uplink (Zed -> backend LSP) frame with short-circuit zero-parse passthrough.
 /// Uses slash-free suffix needles so JSON-escaped `"textDocument\/hover"` etc. are never missed.
-fn handle_uplink_frame(interceptor: &ProxyInterceptor, raw: Vec<u8>) -> Vec<u8> {
+async fn handle_uplink_frame(interceptor: &ProxyInterceptor, raw: Vec<u8>) -> Vec<u8> {
     let track_hover = interceptor.current_config().proxy.translate_hover;
     let check_init = !interceptor.initialized_seen.load(Ordering::Relaxed)
         && contains_bytes(&raw, b"\"initialize\"");
@@ -294,6 +303,7 @@ fn handle_uplink_frame(interceptor: &ProxyInterceptor, raw: Vec<u8>) -> Vec<u8> 
                 .and_then(|td| td.get("uri"))
                 .and_then(Value::as_str)
             {
+                let _commit_guard = interceptor.diag_commit_lock.lock().await;
                 interceptor.clear_diagnostics_for_uri(uri);
             }
             raw
@@ -324,12 +334,13 @@ async fn handle_downlink_frame(
         return;
     };
 
-    // Case 1: publishDiagnostics notification -> phase-1 immediate passthrough + phase-2 async update.
+    // Case 1: publishDiagnostics notification -> serialized phase-1 passthrough + phase-2 async update.
     if maybe_diag
         && msg.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics")
     {
-        let _ = to_client.send(raw).await;
-        interceptor.spawn_diagnostics_translation(msg, to_client.clone());
+        interceptor
+            .handle_publish_diagnostics(raw, msg, to_client)
+            .await;
         return;
     }
 
@@ -537,6 +548,27 @@ mod tests {
         ProxyInterceptor::new(engine, cfg)
     }
 
+    fn make_file_backed_interceptor(
+        initial_json: &str,
+    ) -> (tempfile::TempDir, std::path::PathBuf, Arc<ProxyInterceptor>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_file = dir.path().join("rstrans.json");
+        std::fs::write(&cfg_file, initial_json).expect("write");
+
+        let paths = ConfigPaths {
+            project_standalone: Some(cfg_file.clone()),
+            project_zed_settings: None,
+            global_zed_settings: None,
+        };
+        let (cfg, _) = crate::config::load_config_from_paths(&paths).expect("load");
+        let rt_cfg = cfg.to_runtime_config().expect("rt");
+        let cache = make_test_cache(rt_cfg.cache.clone());
+        let engine =
+            TranslationEngine::new(rt_cfg, Arc::new(CacheStoreAdapter::new(cache))).expect("eng");
+        let interceptor = Arc::new(ProxyInterceptor::with_config_paths(engine, cfg, paths));
+        (dir, cfg_file, interceptor)
+    }
+
     #[tokio::test]
     async fn lsp_frame_write_and_read_round_trips_with_extra_headers() {
         let payload = br#"{"jsonrpc":"2.0","id":1,"method":"textDocument/hover"}"#;
@@ -637,38 +669,32 @@ mod tests {
         assert!(err.to_string().contains("too many LSP header lines"));
     }
 
-    #[test]
-    fn uplink_and_downlink_match_json_escaped_slash_methods() {
+    #[tokio::test]
+    async fn uplink_and_downlink_match_json_escaped_slash_methods() {
         let cfg = ZedConfig::default();
         let interceptor = Arc::new(make_default_interceptor(cfg));
 
         // JSON-escaped `textDocument\/hover` must still register hover tracking.
         let escaped_hover =
             br#"{"jsonrpc":"2.0","id":12,"method":"textDocument\/hover","params":{}}"#;
-        let _ = handle_uplink_frame(&interceptor, escaped_hover.to_vec());
+        let _ = handle_uplink_frame(&interceptor, escaped_hover.to_vec()).await;
         assert!(interceptor.hover_cancels.contains_key(&RpcId::Num(12)));
 
         // JSON-escaped `$\/cancelRequest` must cancel and remove it.
         let escaped_cancel = br#"{"jsonrpc":"2.0","method":"$\/cancelRequest","params":{"id":12}}"#;
-        let _ = handle_uplink_frame(&interceptor, escaped_cancel.to_vec());
+        let _ = handle_uplink_frame(&interceptor, escaped_cancel.to_vec()).await;
         assert!(interceptor.hover_cancels.is_empty());
 
         // JSON-escaped `textDocument\/publishDiagnostics` must trigger generation bump.
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("rt");
-        rt.block_on(async {
-            let (tx, mut rx) = mpsc::channel(4);
-            let escaped_diag = br#"{"jsonrpc":"2.0","method":"textDocument\/publishDiagnostics","params":{"uri":"file:///tmp/esc.rs","diagnostics":[]}}"#.to_vec();
-            handle_downlink_frame(&interceptor, escaped_diag.clone(), &tx).await;
-            assert_eq!(rx.recv().await.expect("forwarded"), escaped_diag);
-            assert!(interceptor.diag_states.contains_key("file:///tmp/esc.rs"));
-        });
+        let (tx, mut rx) = mpsc::channel(4);
+        let escaped_diag = br#"{"jsonrpc":"2.0","method":"textDocument\/publishDiagnostics","params":{"uri":"file:///tmp/esc.rs","diagnostics":[]}}"#.to_vec();
+        handle_downlink_frame(&interceptor, escaped_diag.clone(), &tx).await;
+        assert_eq!(rx.recv().await.expect("forwarded"), escaped_diag);
+        assert!(interceptor.diag_states.contains_key("file:///tmp/esc.rs"));
     }
 
-    #[test]
-    fn uplink_tracks_and_cancels_hover_without_leaking_when_disabled() {
+    #[tokio::test]
+    async fn uplink_tracks_and_cancels_hover_without_leaking_when_disabled() {
         let mut cfg = ZedConfig::default();
         cfg.proxy.translate_hover = false;
         let rt_cfg = cfg.to_runtime_config().expect("rt cfg");
@@ -680,14 +706,14 @@ mod tests {
         let hover_raw =
             br#"{"jsonrpc":"2.0","id":9,"method":"textDocument/hover","params":{}}"#.to_vec();
         assert_eq!(
-            handle_uplink_frame(&interceptor, hover_raw.clone()),
+            handle_uplink_frame(&interceptor, hover_raw.clone()).await,
             hover_raw
         );
         assert!(interceptor.hover_cancels.is_empty());
 
         // When enabled, hover inserts a token and $/cancelRequest cancels & removes it.
         let enabled_interceptor = ProxyInterceptor::new(engine, ZedConfig::default());
-        handle_uplink_frame(&enabled_interceptor, hover_raw);
+        handle_uplink_frame(&enabled_interceptor, hover_raw).await;
         let token = enabled_interceptor
             .hover_cancels
             .get(&RpcId::Num(9))
@@ -699,7 +725,7 @@ mod tests {
 
         let cancel_raw =
             br#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":9}}"#.to_vec();
-        handle_uplink_frame(&enabled_interceptor, cancel_raw);
+        handle_uplink_frame(&enabled_interceptor, cancel_raw).await;
         assert!(token.is_cancelled());
         assert!(enabled_interceptor.hover_cancels.is_empty());
 
@@ -715,7 +741,7 @@ mod tests {
             },
         );
         let close_raw = br#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///tmp/closed.rs"}}}"#.to_vec();
-        handle_uplink_frame(&enabled_interceptor, close_raw);
+        handle_uplink_frame(&enabled_interceptor, close_raw).await;
         assert!(diag_token.is_cancelled());
         assert!(enabled_interceptor.diag_states.is_empty());
     }
@@ -726,7 +752,7 @@ mod tests {
 
         let hover_req =
             br#"{"jsonrpc":"2.0","id":77,"method":"textDocument/hover","params":{}}"#.to_vec();
-        let _ = handle_uplink_frame(&interceptor, hover_req);
+        let _ = handle_uplink_frame(&interceptor, hover_req).await;
         assert!(interceptor.hover_cancels.contains_key(&RpcId::Num(77)));
 
         let (tx, mut rx) = mpsc::channel(4);
@@ -760,7 +786,7 @@ mod tests {
 
         let hover_req =
             br#"{"jsonrpc":"2.0","id":99,"method":"textDocument/hover","params":{}}"#.to_vec();
-        let _ = handle_uplink_frame(&interceptor, hover_req);
+        let _ = handle_uplink_frame(&interceptor, hover_req).await;
         assert!(interceptor.hover_cancels.contains_key(&RpcId::Num(99)));
 
         let (tx, mut rx) = mpsc::channel(4);
@@ -770,7 +796,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         let cancel_notif =
             br#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":99}}"#.to_vec();
-        let _ = handle_uplink_frame(&interceptor, cancel_notif);
+        let _ = handle_uplink_frame(&interceptor, cancel_notif).await;
 
         let out = tokio::time::timeout(Duration::from_millis(200), rx.recv())
             .await
@@ -782,8 +808,8 @@ mod tests {
         assert!(interceptor.hover_cancels.is_empty());
     }
 
-    #[test]
-    fn uplink_initialize_discovers_project_config_and_did_change_config_reloads() {
+    #[tokio::test]
+    async fn uplink_initialize_discovers_project_config_and_did_change_config_reloads() {
         let dir = tempfile::tempdir().expect("tempdir");
         let zed_dir = dir.path().join(".zed");
         std::fs::create_dir_all(&zed_dir).expect("mkdir");
@@ -805,7 +831,7 @@ mod tests {
             }
         }))
         .expect("init json");
-        let _ = handle_uplink_frame(&interceptor, init_req);
+        let _ = handle_uplink_frame(&interceptor, init_req).await;
         assert_eq!(
             interceptor.current_config().proxy.hover_content_mode,
             rstrans_protocol::config::HoverDisplayMode::PrependAbove
@@ -817,7 +843,7 @@ mod tests {
         )
         .expect("rewrite");
         let cfg_notif = br#"{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{}}}"#.to_vec();
-        let _ = handle_uplink_frame(&interceptor, cfg_notif);
+        let _ = handle_uplink_frame(&interceptor, cfg_notif).await;
         assert_eq!(
             interceptor.current_config().proxy.hover_content_mode,
             rstrans_protocol::config::HoverDisplayMode::Replace
@@ -857,25 +883,12 @@ mod tests {
 
     #[tokio::test]
     async fn downlink_evicts_hover_cancel_token_when_translate_hover_toggled_off_mid_flight() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cfg_file = dir.path().join("rstrans.json");
-        std::fs::write(&cfg_file, r#"{ "proxy": { "translateHover": true } }"#).expect("write");
-
-        let paths = ConfigPaths {
-            project_standalone: Some(cfg_file.clone()),
-            project_zed_settings: None,
-            global_zed_settings: None,
-        };
-        let (cfg, _) = crate::config::load_config_from_paths(&paths).expect("load");
-        let rt_cfg = cfg.to_runtime_config().expect("rt");
-        let cache = make_test_cache(rt_cfg.cache.clone());
-        let engine =
-            TranslationEngine::new(rt_cfg, Arc::new(CacheStoreAdapter::new(cache))).expect("eng");
-        let interceptor = Arc::new(ProxyInterceptor::with_config_paths(engine, cfg, paths));
+        let (_dir, cfg_file, interceptor) =
+            make_file_backed_interceptor(r#"{ "proxy": { "translateHover": true } }"#);
 
         let hover_req =
             br#"{"jsonrpc":"2.0","id":55,"method":"textDocument/hover","params":{}}"#.to_vec();
-        let _ = handle_uplink_frame(&interceptor, hover_req);
+        let _ = handle_uplink_frame(&interceptor, hover_req).await;
         assert!(interceptor.hover_cancels.contains_key(&RpcId::Num(55)));
 
         std::fs::write(&cfg_file, r#"{ "proxy": { "translateHover": false } }"#).expect("write");
@@ -893,27 +906,15 @@ mod tests {
         assert_eq!(rx.recv().await.expect("forwarded"), raw_resp);
     }
 
-    #[test]
-    fn uplink_cancel_request_still_cancels_in_flight_hover_after_translate_hover_toggled_off() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cfg_file = dir.path().join("rstrans.json");
-        std::fs::write(&cfg_file, r#"{ "proxy": { "translateHover": true } }"#).expect("write");
-
-        let paths = ConfigPaths {
-            project_standalone: Some(cfg_file.clone()),
-            project_zed_settings: None,
-            global_zed_settings: None,
-        };
-        let (cfg, _) = crate::config::load_config_from_paths(&paths).expect("load");
-        let rt_cfg = cfg.to_runtime_config().expect("rt");
-        let cache = make_test_cache(rt_cfg.cache.clone());
-        let engine =
-            TranslationEngine::new(rt_cfg, Arc::new(CacheStoreAdapter::new(cache))).expect("eng");
-        let interceptor = ProxyInterceptor::with_config_paths(engine, cfg, paths);
+    #[tokio::test]
+    async fn uplink_cancel_request_still_cancels_in_flight_hover_after_translate_hover_toggled_off()
+    {
+        let (_dir, cfg_file, interceptor) =
+            make_file_backed_interceptor(r#"{ "proxy": { "translateHover": true } }"#);
 
         let hover_req =
             br#"{"jsonrpc":"2.0","id":88,"method":"textDocument/hover","params":{}}"#.to_vec();
-        let _ = handle_uplink_frame(&interceptor, hover_req);
+        let _ = handle_uplink_frame(&interceptor, hover_req).await;
         let token = interceptor
             .hover_cancels
             .get(&RpcId::Num(88))
@@ -927,7 +928,7 @@ mod tests {
 
         let cancel_notif =
             br#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":88}}"#.to_vec();
-        let _ = handle_uplink_frame(&interceptor, cancel_notif);
+        let _ = handle_uplink_frame(&interceptor, cancel_notif).await;
         assert!(
             token.is_cancelled(),
             "in-flight hover token must still be cancelled after translateHover toggled off"
@@ -938,25 +939,8 @@ mod tests {
     #[tokio::test]
     async fn downlink_clears_stale_diagnostics_and_bumps_generation_after_translate_diagnostics_toggled_off()
      {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cfg_file = dir.path().join("rstrans.json");
-        std::fs::write(
-            &cfg_file,
-            r#"{ "proxy": { "translateDiagnostics": false } }"#,
-        )
-        .expect("write");
-
-        let paths = ConfigPaths {
-            project_standalone: Some(cfg_file),
-            project_zed_settings: None,
-            global_zed_settings: None,
-        };
-        let (cfg, _) = crate::config::load_config_from_paths(&paths).expect("load");
-        let rt_cfg = cfg.to_runtime_config().expect("rt");
-        let cache = make_test_cache(rt_cfg.cache.clone());
-        let engine =
-            TranslationEngine::new(rt_cfg, Arc::new(CacheStoreAdapter::new(cache))).expect("eng");
-        let interceptor = Arc::new(ProxyInterceptor::with_config_paths(engine, cfg, paths));
+        let (_dir, _cfg_file, interceptor) =
+            make_file_backed_interceptor(r#"{ "proxy": { "translateDiagnostics": false } }"#);
 
         let uri = "file:///tmp/toggled_off.rs";
         let old_cancel = CancellationToken::new();
@@ -1055,5 +1039,148 @@ mod tests {
         assert!(tracked_tok.is_cancelled());
         assert!(interceptor.hover_cancels.is_empty());
         assert!(interceptor.diag_states.is_empty());
+    }
+
+    #[tokio::test]
+    async fn downlink_diagnostics_phase1_and_phase2_serialize_under_commit_lock() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "[\"未使用的变量\"]" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        let interceptor = Arc::new(ProxyInterceptor::new(engine, cfg));
+        let (tx, mut rx) = mpsc::channel(8);
+        let uri = "file:///tmp/diag_race_clear.rs";
+
+        // Gen-1 publish with diagnostics.
+        let gen1 = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": uri,
+                "diagnostics": [{
+                    "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 3 } },
+                    "message": "unused variable"
+                }]
+            }
+        }))
+        .expect("gen1");
+        let gen2 = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": { "uri": uri, "diagnostics": [] }
+        }))
+        .expect("gen2");
+
+        // Hold diag_commit_lock after starting gen-1 so gen-1's translation finishes while
+        // gen-2 waits to enter commit lock.
+        handle_downlink_frame(&interceptor, gen1, &tx).await;
+        let guard = interceptor.diag_commit_lock.lock().await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let i_clone = Arc::clone(&interceptor);
+        let tx_clone = tx.clone();
+        let gen2_task = tokio::spawn(async move {
+            handle_downlink_frame(&i_clone, gen2, &tx_clone).await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(guard);
+        gen2_task.await.expect("gen2 join");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut frames = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            let val: Value = serde_json::from_slice(&frame).expect("json frame");
+            frames.push(val);
+        }
+        let last = frames.last().expect("at least one frame");
+        assert_eq!(
+            last["params"]["diagnostics"].as_array().map(Vec::len),
+            Some(0),
+            "last frame must be empty gen-2 clear, got: {frames:?}"
+        );
+        let state = interceptor.diag_states.get(uri).expect("state exists");
+        assert!(
+            state.originals.is_empty(),
+            "stale gen-1 originals must not remain after gen-2 clear"
+        );
+    }
+
+    #[tokio::test]
+    async fn uplink_did_close_serializes_with_diag_commit_lock_and_blocks_stale_phase2() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "[\"已关闭文件诊断\"]" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        let interceptor = Arc::new(ProxyInterceptor::new(engine, cfg));
+        let (tx, mut rx) = mpsc::channel(8);
+        let uri = "file:///tmp/diag_race_close.rs";
+
+        let gen1 = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": uri,
+                "diagnostics": [{
+                    "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 3 } },
+                    "message": "stale diag"
+                }]
+            }
+        }))
+        .expect("gen1");
+        let close = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didClose",
+            "params": { "textDocument": { "uri": uri } }
+        }))
+        .expect("didClose");
+
+        handle_downlink_frame(&interceptor, gen1, &tx).await;
+        // Consume phase-1 raw frame.
+        let phase1: Value =
+            serde_json::from_slice(&rx.recv().await.expect("phase1")).expect("json");
+        assert_eq!(phase1["params"]["diagnostics"][0]["message"], "stale diag");
+
+        let guard = interceptor.diag_commit_lock.lock().await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let i_clone = Arc::clone(&interceptor);
+        let close_task = tokio::spawn(async move {
+            let _ = handle_uplink_frame(&i_clone, close).await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(guard);
+        close_task.await.expect("close join");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert!(
+            interceptor.diag_states.get(uri).is_none(),
+            "didClose must remove URI state"
+        );
+        // Any phase-2 frame emitted before close is fine only if it did NOT leave stale state;
+        // if gen-1 lost the race to didClose, no frame is emitted.
+        while let Ok(frame) = rx.try_recv() {
+            let val: Value = serde_json::from_slice(&frame).expect("json frame");
+            let msg = val["params"]["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap_or_default();
+            assert_eq!(msg, "stale diag\n已关闭文件诊断");
+        }
     }
 }

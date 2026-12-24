@@ -11,8 +11,6 @@ use std::time::Duration;
 use dashmap::DashMap;
 use rstrans_cache::TranslationCache;
 use rstrans_engine::TranslationEngine;
-use rstrans_engine::pipeline::{BatchTranslateRequest, SkipTargetLang};
-use rstrans_engine::providers::TranslateMode;
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -22,10 +20,13 @@ use crate::features::{
     fix_cjk_markdown_emphasis, format_hover_markdown, is_closing_fence,
     normalize_cjk_translation_punctuation, opening_fence, ordered_list_prefix_len,
     skip_inline_code_span, skip_markdown_link_dest, split_doxygen_tag_prefix, split_heading_prefix,
+    standard_batch_request,
 };
 
 /// Maximum number of document URIs tracked concurrently for diagnostic restoration/cancellation.
 const MAX_TRACKED_DIAG_URIS: usize = 512;
+/// Maximum number of in-flight hover requests tracked concurrently for cancellation.
+const MAX_PENDING_HOVERS: usize = 256;
 
 /// Compact typed key for JSON-RPC `id` (`number` or `string`), avoiding heap allocation
 /// for the common numeric ID case.
@@ -93,7 +94,7 @@ enum LinkPresence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FenceContext {
     TopLevel,
-    Blockquote,
+    Blockquote(usize),
 }
 
 /// Masked inline Markdown link or HTML `<code>` span restored verbatim after translation.
@@ -123,6 +124,15 @@ enum HoverSegment {
         /// Original Markdown link targets or full symbol spans restored verbatim after translation.
         link_targets: Vec<MaskedLink>,
     },
+}
+
+struct PreparedDiagnostics {
+    uri: String,
+    generation: u64,
+    uri_cancel: CancellationToken,
+    notification: Value,
+    indices: Vec<usize>,
+    messages: Vec<String>,
 }
 
 /// Shared state for proxy interception (event-driven hot-reloaded config, pending hover
@@ -161,13 +171,12 @@ const _: fn() = || {
 };
 
 impl ProxyInterceptor {
-    /// Create a new interceptor backed by the shared translation engine and config.
-    pub fn new(engine: TranslationEngine, config: ZedConfig) -> Self {
+    fn init(engine: TranslationEngine, config: ZedConfig, paths: Option<ConfigPaths>) -> Self {
         Self {
             engine,
             cache: None,
             config: RwLock::new(Arc::new(config)),
-            config_paths: RwLock::new(None),
+            config_paths: RwLock::new(paths),
             shutdown: RwLock::new(CancellationToken::new()),
             hover_seq: AtomicU64::new(1),
             diag_seq: AtomicU64::new(1),
@@ -178,6 +187,11 @@ impl ProxyInterceptor {
         }
     }
 
+    /// Create a new interceptor backed by the shared translation engine and config.
+    pub fn new(engine: TranslationEngine, config: ZedConfig) -> Self {
+        Self::init(engine, config, None)
+    }
+
     /// Create an interceptor bound to explicit `ConfigPaths` for event-driven hot-reload on
     /// `initialize` and `workspace/didChangeConfiguration`.
     pub fn with_config_paths(
@@ -185,19 +199,7 @@ impl ProxyInterceptor {
         config: ZedConfig,
         paths: ConfigPaths,
     ) -> Self {
-        Self {
-            engine,
-            cache: None,
-            config: RwLock::new(Arc::new(config)),
-            config_paths: RwLock::new(Some(paths)),
-            shutdown: RwLock::new(CancellationToken::new()),
-            hover_seq: AtomicU64::new(1),
-            diag_seq: AtomicU64::new(1),
-            initialized_seen: AtomicBool::new(false),
-            hover_cancels: DashMap::new(),
-            diag_states: DashMap::new(),
-            diag_commit_lock: AsyncMutex::new(()),
-        }
+        Self::init(engine, config, Some(paths))
     }
 
     /// Attach the shared [`TranslationCache`] so hot-reloads immediately update cache limits/TTL.
@@ -222,6 +224,18 @@ impl ProxyInterceptor {
 
     /// Register a tracked hover request ID with a fresh sequence number and cancellation token.
     pub(crate) fn register_hover(&self, id: RpcId) {
+        if self.hover_cancels.len() >= MAX_PENDING_HOVERS && !self.hover_cancels.contains_key(&id) {
+            let oldest = self
+                .hover_cancels
+                .iter()
+                .min_by_key(|entry| entry.value().0)
+                .map(|entry| entry.key().clone());
+            if let Some(key) = oldest
+                && let Some((_, (_, evicted))) = self.hover_cancels.remove(&key)
+            {
+                evicted.cancel();
+            }
+        }
         let seq = self.hover_seq.fetch_add(1, Ordering::Relaxed);
         let token = self.child_shutdown_token();
         if let Some((_, old)) = self.hover_cancels.insert(id, (seq, token)) {
@@ -297,10 +311,18 @@ impl ProxyInterceptor {
     /// # Panics
     /// Panics if the internal config paths lock is poisoned.
     pub fn set_workspace_root(&self, root: &Path) {
-        *self
+        let mut guard = self
             .config_paths
             .write()
-            .expect("proxy config_paths lock poisoned") = Some(ConfigPaths::discover(Some(root)));
+            .expect("proxy config_paths lock poisoned");
+        let mut next = ConfigPaths::discover(Some(root));
+        if let Some(existing) = guard.as_ref()
+            && existing.global_zed_settings.is_none()
+        {
+            next.global_zed_settings = None;
+        }
+        *guard = Some(next);
+        drop(guard);
         self.reload_config();
     }
 
@@ -331,7 +353,13 @@ impl ProxyInterceptor {
                 if let Some(cache) = &self.cache {
                     cache.update_config_now(cache_cfg);
                 }
+                let diag_disabled = !cfg.proxy.translate_diagnostics;
                 *self.config.write().expect("proxy config lock poisoned") = Arc::new(cfg);
+                if diag_disabled {
+                    for entry in &self.diag_states {
+                        entry.value().cancel.cancel();
+                    }
+                }
                 tracing::info!(?source, "proxy configuration reloaded");
                 true
             }
@@ -379,23 +407,14 @@ impl ProxyInterceptor {
             return None;
         }
 
-        let skip = SkipTargetLang::from(cfg.languages.skip_if_target_lang);
         let timeout = Duration::from_millis(cfg.proxy.hover_timeout_ms.max(100));
 
         // Detached batch task: on timeout, continues in the background so every paragraph warms
         // the shared SQLite/L1 cache for subsequent hovers.
         let engine = self.engine.clone();
+        let req = standard_batch_request(items, &cfg);
         let batch_cancel = cancel.clone();
-        let task = tokio::spawn(async move {
-            let req = BatchTranslateRequest {
-                items,
-                source_lang: None,
-                target_lang: None,
-                skip_target_lang: skip,
-                mode: TranslateMode::Standard,
-            };
-            engine.translate_batch(req, batch_cancel).await
-        });
+        let task = tokio::spawn(async move { engine.translate_batch(req, batch_cancel).await });
 
         let batch = match tokio::time::timeout(timeout, task).await {
             Ok(Ok(Ok(batch))) => batch,
@@ -435,18 +454,38 @@ impl ProxyInterceptor {
     /// after phase-1 has already forwarded the original bytes with zero latency.
     pub fn spawn_diagnostics_translation(
         self: &Arc<Self>,
-        mut notification: Value,
+        notification: Value,
         to_client: mpsc::Sender<Vec<u8>>,
     ) {
-        let Some(params) = notification.get("params") else {
-            return;
+        if let Some(prepared) = self.prepare_diagnostics_translation(notification) {
+            self.spawn_prepared_diagnostics_translation(prepared, to_client);
+        }
+    }
+
+    /// Serialize phase-1 diagnostic passthrough with generation/cancel preparation and phase-2
+    /// commits so an older generation can never enqueue stale diagnostics after a newer publish
+    /// (including empty clears) or after `didClose`.
+    pub(crate) async fn handle_publish_diagnostics(
+        self: &Arc<Self>,
+        raw: Vec<u8>,
+        notification: Value,
+        to_client: &mpsc::Sender<Vec<u8>>,
+    ) {
+        let prepared = {
+            let _commit_guard = self.diag_commit_lock.lock().await;
+            let prepared = self.prepare_diagnostics_translation(notification);
+            let _ = to_client.send(raw).await;
+            prepared
         };
-        let Some(uri_str) = params.get("uri").and_then(Value::as_str) else {
-            return;
-        };
-        let Some(diags) = params.get("diagnostics").and_then(Value::as_array) else {
-            return;
-        };
+        if let Some(prepared) = prepared {
+            self.spawn_prepared_diagnostics_translation(prepared, to_client.clone());
+        }
+    }
+
+    fn prepare_diagnostics_translation(&self, notification: Value) -> Option<PreparedDiagnostics> {
+        let params = notification.get("params")?;
+        let uri_str = params.get("uri").and_then(Value::as_str)?;
+        let diags = params.get("diagnostics").and_then(Value::as_array)?;
 
         let cfg = self.current_config();
         if !cfg.proxy.translate_diagnostics {
@@ -462,7 +501,7 @@ impl ProxyInterceptor {
                 drop(existing);
                 old_cancel.cancel();
             }
-            return;
+            return None;
         }
 
         // Bump generation, cancel any previous in-flight URI task, and clear this URI's
@@ -494,7 +533,7 @@ impl ProxyInterceptor {
         }
 
         if diags.is_empty() {
-            return;
+            return None;
         }
         let uri = uri_str.to_owned();
 
@@ -509,38 +548,53 @@ impl ProxyInterceptor {
             }
         }
         if messages.is_empty() {
-            return;
+            return None;
         }
 
+        Some(PreparedDiagnostics {
+            uri,
+            generation,
+            uri_cancel,
+            notification,
+            indices,
+            messages,
+        })
+    }
+
+    fn spawn_prepared_diagnostics_translation(
+        self: &Arc<Self>,
+        mut prepared: PreparedDiagnostics,
+        to_client: mpsc::Sender<Vec<u8>>,
+    ) {
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            let skip = SkipTargetLang::from(this.current_config().languages.skip_if_target_lang);
-            let req = BatchTranslateRequest {
-                items: messages,
-                source_lang: None,
-                target_lang: None,
-                skip_target_lang: skip,
-                mode: TranslateMode::Standard,
-            };
-            let Ok(batch) = this.engine.translate_batch(req, uri_cancel.clone()).await else {
+            let cfg = this.current_config();
+            let req = standard_batch_request(prepared.messages, &cfg);
+            let Ok(batch) = this
+                .engine
+                .translate_batch(req, prepared.uri_cancel.clone())
+                .await
+            else {
                 return;
             };
 
             // Serialize commit + send so an older generation can never overtake a newer clear
             // or publish. `diag_commit_lock` is NEVER held across `translate_batch`.
             let _commit_guard = this.diag_commit_lock.lock().await;
-            if uri_cancel.is_cancelled() {
+            if prepared.uri_cancel.is_cancelled()
+                || !this.current_config().proxy.translate_diagnostics
+            {
                 return;
             }
             if this.apply_translated_diagnostics(
-                &uri,
-                generation,
-                &uri_cancel,
-                &mut notification,
-                &indices,
+                &prepared.uri,
+                prepared.generation,
+                &prepared.uri_cancel,
+                &mut prepared.notification,
+                &prepared.indices,
                 batch.items,
-            ) && !uri_cancel.is_cancelled()
-                && let Ok(payload) = serde_json::to_vec(&notification)
+            ) && !prepared.uri_cancel.is_cancelled()
+                && let Ok(payload) = serde_json::to_vec(&prepared.notification)
             {
                 let _ = to_client.send(payload).await;
             }
@@ -573,15 +627,17 @@ impl ProxyInterceptor {
             let Some(orig_msg_str) = diag.get("message").and_then(Value::as_str) else {
                 continue;
             };
-            if item.skipped
-                || item.text.trim().is_empty()
-                || item.text.trim() == orig_msg_str.trim()
-            {
+            let trimmed_trans = item.text.trim();
+            if item.skipped || trimmed_trans.is_empty() || trimmed_trans == orig_msg_str.trim() {
+                continue;
+            }
+            let cleaned_text = normalize_cjk_translation_punctuation(trimmed_trans);
+            let cleaned_trimmed = cleaned_text.trim();
+            if cleaned_trimmed.is_empty() || cleaned_trimmed == orig_msg_str.trim() {
                 continue;
             }
             let orig_msg = orig_msg_str.to_owned();
-            let cleaned_text = normalize_cjk_translation_punctuation(&item.text);
-            let combined = format!("{orig_msg}\n{cleaned_text}");
+            let combined = format!("{orig_msg}\n{cleaned_trimmed}");
             if let Some(range) = diag_range_tuple(diag) {
                 entries.push(DiagRestoreEntry {
                     range,
@@ -640,15 +696,18 @@ impl ProxyInterceptor {
         let entries = &state_guard.originals;
         let mut modified = false;
         for diag in diags {
-            let Some(range) = diag_range_tuple(diag) else {
-                continue;
-            };
             let Some(msg) = diag.get("message").and_then(Value::as_str) else {
                 continue;
             };
-            if let Some(entry) = entries
-                .iter()
-                .find(|e| e.range == range && e.translated_message == msg)
+            let range = diag_range_tuple(diag);
+            let matched = range
+                .and_then(|r| {
+                    entries
+                        .iter()
+                        .find(|e| e.range == r && e.translated_message == msg)
+                })
+                .or_else(|| entries.iter().find(|e| e.translated_message == msg));
+            if let Some(entry) = matched
                 && let Some(obj) = diag.as_object_mut()
             {
                 obj.insert(
@@ -731,15 +790,20 @@ impl<'a> HoverSplitter<'a> {
         );
     }
 
-    fn push_line(&mut self, line: &'a str, next_line: Option<&'a str>) {
-        let trimmed = line.trim();
-
+    fn consume_active_fence(&mut self, line: &'a str) -> bool {
+        if let Some((_, _, FenceContext::Blockquote(depth), _)) = self.active_fence
+            && strip_n_blockquote_markers(line, depth).is_none()
+            && let Some((_, _, _, buf)) = self.active_fence.take()
+        {
+            self.segments.push(HoverSegment::Verbatim(buf.join("\n")));
+            self.prev_blank = true;
+        }
         if let Some((fence_char, fence_len, ctx, ref mut buf)) = self.active_fence {
             buf.push(line);
             let close_candidate = match ctx {
                 FenceContext::TopLevel => line,
-                FenceContext::Blockquote => {
-                    strip_blockquote_prefix(line).map_or(line, |(_, inner)| inner)
+                FenceContext::Blockquote(depth) => {
+                    strip_n_blockquote_markers(line, depth).map_or(line, |(_, inner)| inner)
                 }
             };
             if is_closing_fence(close_candidate, fence_char, fence_len) {
@@ -748,14 +812,24 @@ impl<'a> HoverSplitter<'a> {
                 self.segments.push(HoverSegment::Verbatim(block));
                 self.prev_blank = true;
             }
+            return true;
+        }
+        false
+    }
+
+    fn push_line(&mut self, line: &'a str, next_line: Option<&'a str>) {
+        if self.consume_active_fence(line) {
             return;
         }
+        let trimmed = line.trim();
 
-        // Check 4-space indented code BEFORE opening_fence so indented ``` stays verbatim.
+        // Check 4-space indented code BEFORE opening_fence so indented ``` stays verbatim,
+        // and keep lines like `* ptr = 2;` inside an already-open indented code block.
+        let in_indented_code = !self.verbatim_lines.is_empty() && !self.in_table;
         if is_indented_code_line(line)
-            && !is_list_item(trimmed)
+            && (in_indented_code || !is_list_item(trimmed))
             && self.prose_lines.is_empty()
-            && (self.prev_blank || !self.verbatim_lines.is_empty())
+            && (self.prev_blank || in_indented_code)
         {
             self.in_table = false;
             self.verbatim_lines.push(line);
@@ -785,6 +859,9 @@ impl<'a> HoverSplitter<'a> {
             || starts_pipeless_table
             || (self.in_table && (line.contains('|') || is_gfm_table_separator(trimmed)))
         {
+            if !self.in_table {
+                self.flush_verbatim();
+            }
             self.flush_prose();
             self.in_table = true;
             self.verbatim_lines.push(line);
@@ -792,6 +869,13 @@ impl<'a> HoverSplitter<'a> {
             return;
         }
         self.flush_verbatim();
+
+        if !self.prose_lines.is_empty() && is_setext_h1_underline(trimmed) {
+            self.flush_prose();
+            self.segments.push(HoverSegment::Verbatim(line.to_owned()));
+            self.prev_blank = false;
+            return;
+        }
 
         if is_horizontal_rule(trimmed)
             || is_ref_link_def(trimmed)
@@ -821,8 +905,8 @@ impl<'a> HoverSplitter<'a> {
             return;
         }
 
-        if let Some((q_prefix, q_body)) = strip_blockquote_prefix(line) {
-            self.push_blockquote_line(line, q_prefix, q_body);
+        if let Some((q_prefix, q_body, q_depth)) = strip_blockquote_prefix_with_depth(line) {
+            self.push_blockquote_line(line, q_prefix, q_body, q_depth);
             return;
         }
 
@@ -883,7 +967,13 @@ impl<'a> HoverSplitter<'a> {
         false
     }
 
-    fn push_blockquote_line(&mut self, line: &'a str, q_prefix: &'a str, q_body: &'a str) {
+    fn push_blockquote_line(
+        &mut self,
+        line: &'a str,
+        q_prefix: &'a str,
+        q_body: &'a str,
+        q_depth: usize,
+    ) {
         let q_trimmed = q_body.trim();
         if q_trimmed.is_empty() {
             self.flush_prose();
@@ -892,7 +982,7 @@ impl<'a> HoverSplitter<'a> {
         }
         if let Some((fc, fl)) = opening_fence(q_body) {
             self.flush_prose();
-            self.active_fence = Some((fc, fl, FenceContext::Blockquote, vec![line]));
+            self.active_fence = Some((fc, fl, FenceContext::Blockquote(q_depth), vec![line]));
             self.prev_blank = false;
             return;
         }
@@ -1001,20 +1091,30 @@ fn reassemble_hover_markdown(
                     if sentence.trim().is_empty() {
                         continue;
                     }
-                    let chosen = match item_iter.next() {
+                    let (chosen, is_translated) = match item_iter.next() {
                         Some(item)
                             if !item.skipped
                                 && !item.text.trim().is_empty()
                                 && item.text.trim() != sentence.trim() =>
                         {
                             any_changed = true;
-                            item.text.as_str()
+                            (item.text.as_str(), true)
                         }
-                        _ => sentence.as_str(),
+                        _ => (sentence.as_str(), false),
                     };
                     let links_restored = restore_markdown_links(chosen, link_targets);
-                    let balanced = sanitize_unbalanced_backticks(&links_restored);
-                    let restored = fix_cjk_markdown_emphasis(&balanced);
+                    let restored = if is_translated {
+                        let balanced = sanitize_unbalanced_backticks(&links_restored);
+                        match fix_cjk_markdown_emphasis(&balanced) {
+                            Cow::Borrowed(_) => match balanced {
+                                Cow::Borrowed(_) => links_restored,
+                                Cow::Owned(s) => Cow::Owned(s),
+                            },
+                            Cow::Owned(s) => Cow::Owned(s),
+                        }
+                    } else {
+                        links_restored
+                    };
                     let piece = restored.trim();
                     if piece.is_empty() {
                         continue;
@@ -1039,12 +1139,9 @@ fn reassemble_hover_markdown(
     (any_changed && !eq_ignore_cr(out.trim(), original_md.trim())).then_some(out)
 }
 
-fn needs_sentence_join_space(prev: &str, next: &str) -> bool {
-    let Some(last) = prev.chars().next_back() else {
-        return false;
-    };
-    if matches!(
-        last,
+const fn is_cjk_join_punct(c: char) -> bool {
+    matches!(
+        c,
         '。' | '？'
             | '！'
             | '；'
@@ -1061,30 +1158,17 @@ fn needs_sentence_join_space(prev: &str, next: &str) -> bool {
             | '〕'
             | '］'
             | '｝'
-    ) {
+    )
+}
+
+fn needs_sentence_join_space(prev: &str, next: &str) -> bool {
+    let Some(last) = prev.chars().next_back() else {
+        return false;
+    };
+    if is_cjk_join_punct(last) {
         return false;
     }
-    if next.chars().next().is_some_and(|c| {
-        matches!(
-            c,
-            '。' | '？'
-                | '！'
-                | '，'
-                | '；'
-                | '：'
-                | '、'
-                | '）'
-                | '】'
-                | '》'
-                | '”'
-                | '’'
-                | '」'
-                | '』'
-                | '〕'
-                | '］'
-                | '｝'
-        )
-    }) {
+    if next.chars().next().is_some_and(is_cjk_join_punct) {
         return false;
     }
     true
@@ -1249,14 +1333,16 @@ fn split_sentences(text: &str) -> Vec<&str> {
     out
 }
 
-/// Check whether `label` is strictly a single inline code span (e.g. `` `Send` `` or `` ``Arc<T>`` ``)
-/// with no surrounding prose text.
+/// Check whether `label` is strictly a single inline code span (e.g. `` `Send` ``,
+/// `` ``Arc<T>`` ``, or `<code>Arc</code>`) with no surrounding prose text.
 fn is_pure_code_span(label: &str) -> bool {
     let trimmed = label.trim();
-    if !trimmed.starts_with('`') {
-        return false;
+    if trimmed.starts_with('`') {
+        return skip_inline_code_span(trimmed.as_bytes(), 0)
+            .is_some_and(|end| end == trimmed.len());
     }
-    skip_inline_code_span(trimmed.as_bytes(), 0).is_some_and(|end| end == trimmed.len())
+    trimmed.starts_with('<')
+        && match_html_code_span(trimmed, 0).is_some_and(|end| end == trimmed.len())
 }
 
 /// Returns `true` for link labels that are pure code identifiers even without backticks
@@ -1289,104 +1375,249 @@ fn is_untranslatable_code_label(label: &str) -> bool {
         || trimmed.chars().skip(1).any(char::is_uppercase)
 }
 
-/// If `out` ends with a complete single- or multi-backtick inline code span, return its start
-/// byte offset so an immediately following `SYM` token can coalesce with it.
-fn trailing_inline_code_start(out: &str) -> Option<usize> {
-    let bytes = out.as_bytes();
-    let end = bytes.len();
-    if end < 3 || bytes[end - 1] != b'`' {
-        return None;
+struct LinkMasker<'a, 'b> {
+    text: &'a str,
+    bytes: &'a [u8],
+    ref_defs: &'b HashMap<String, String>,
+    out: String,
+    targets: Vec<MaskedLink>,
+    emitted_syms: Vec<(usize, usize, usize)>,
+    emitted_code_spans: Vec<(usize, usize)>,
+    open_brackets: Vec<usize>,
+}
+
+impl<'a, 'b> LinkMasker<'a, 'b> {
+    fn new(text: &'a str, ref_defs: &'b HashMap<String, String>) -> Self {
+        Self {
+            text,
+            bytes: text.as_bytes(),
+            ref_defs,
+            out: String::with_capacity(text.len()),
+            targets: Vec::new(),
+            emitted_syms: Vec::new(),
+            emitted_code_spans: Vec::new(),
+            open_brackets: Vec::new(),
+        }
     }
-    let close_ticks = bytes.iter().rev().take_while(|&&b| b == b'`').count();
-    let mut i = end - close_ticks;
-    while i > 0 {
-        if bytes[i - 1] == b'`' {
-            let mut run_start = i - 1;
-            while run_start > 0 && bytes[run_start - 1] == b'`' {
-                run_start -= 1;
+
+    fn push_or_coalesce_sym(&mut self, full: String) {
+        if let Some(&(_, sym_end, prev_idx)) = self.emitted_syms.last()
+            && self.out.len() == sym_end
+            && let Some(MaskedLink::Full(prev_full)) = self.targets.get_mut(prev_idx)
+        {
+            prev_full.push_str(&full);
+            return;
+        }
+        if let Some(&(code_start, code_end)) = self.emitted_code_spans.last()
+            && code_end == self.out.len()
+        {
+            self.emitted_code_spans.pop();
+            let mut combined = self.out[code_start..].to_owned();
+            combined.push_str(&full);
+            self.out.truncate(code_start);
+            self.emitted_syms.retain(|&(s, _, _)| s < code_start);
+            self.emitted_code_spans.retain(|&(s, _)| s < code_start);
+            self.open_brackets.retain(|&p| p < code_start);
+            let idx = self.targets.len();
+            self.targets.push(MaskedLink::Full(combined));
+            let sym_start = self.out.len();
+            let _ = write!(self.out, "`SYM{idx}`");
+            self.emitted_syms.push((sym_start, self.out.len(), idx));
+            return;
+        }
+        let idx = self.targets.len();
+        self.targets.push(MaskedLink::Full(full));
+        let sym_start = self.out.len();
+        let _ = write!(self.out, "`SYM{idx}`");
+        self.emitted_syms.push((sym_start, self.out.len(), idx));
+    }
+
+    fn expand_nested_syms(&self, label_start: usize) -> Cow<'_, str> {
+        if !self
+            .emitted_syms
+            .iter()
+            .any(|&(s, e, _)| s >= label_start && e <= self.out.len())
+        {
+            return Cow::Borrowed(&self.out[label_start..]);
+        }
+        let mut expanded = String::with_capacity(self.out.len() - label_start + 16);
+        let mut cursor = label_start;
+        for &(s, e, idx) in self
+            .emitted_syms
+            .iter()
+            .filter(|&&(s, e, _)| s >= label_start && e <= self.out.len())
+        {
+            expanded.push_str(&self.out[cursor..s]);
+            if let Some(MaskedLink::Full(full)) = self.targets.get(idx) {
+                expanded.push_str(full);
+            } else {
+                expanded.push_str(&self.out[s..e]);
             }
-            let run_len = i - run_start;
-            if run_len == close_ticks {
-                return (i < end - close_ticks).then_some(run_start);
-            }
-            i = run_start;
-        } else if bytes[i - 1] == b'\n' {
+            cursor = e;
+        }
+        expanded.push_str(&self.out[cursor..]);
+        Cow::Owned(expanded)
+    }
+
+    fn truncate_and_reclaim_nested_syms(&mut self, open_bracket: usize) {
+        let tail_from = self
+            .emitted_syms
+            .iter()
+            .filter(|&&(s, _, _)| s >= open_bracket)
+            .map(|&(_, _, idx)| idx)
+            .min();
+        self.emitted_syms.retain(|&(s, _, _)| s < open_bracket);
+        self.emitted_code_spans.retain(|&(s, _)| s < open_bracket);
+        self.open_brackets.retain(|&p| p < open_bracket);
+        if let Some(min_idx) = tail_from
+            && self.emitted_syms.iter().all(|&(_, _, idx)| idx < min_idx)
+            && self.targets[min_idx..]
+                .iter()
+                .all(|t| matches!(t, MaskedLink::Full(_)))
+        {
+            self.targets.truncate(min_idx);
+        }
+        self.out.truncate(open_bracket);
+    }
+
+    fn try_mask_inline_link(&mut self, bracket_pos: usize) -> Option<usize> {
+        let dest_end = skip_markdown_link_dest(self.bytes, bracket_pos)?;
+        if dest_end <= bracket_pos + 3 {
             return None;
+        }
+        let target = &self.text[bracket_pos + 2..dest_end - 1];
+        let open_bracket = *self.open_brackets.last()?;
+        let label_start = open_bracket + 1;
+        let raw_has_lnk = self.out[label_start..].contains("`LNK");
+        let expanded = self.expand_nested_syms(label_start).into_owned();
+        if !raw_has_lnk && is_untranslatable_code_label(&expanded) {
+            let full = format!("[{expanded}]({target})");
+            self.truncate_and_reclaim_nested_syms(open_bracket);
+            self.push_or_coalesce_sym(full);
+            return Some(dest_end);
+        }
+        let idx = self.targets.len();
+        self.targets.push(MaskedLink::Target {
+            label: expanded,
+            target: target.to_owned(),
+        });
+        let _ = write!(self.out, "](`LNK{idx}`)");
+        let _ = self.open_brackets.pop();
+        Some(dest_end)
+    }
+
+    fn try_mask_ref_link(&mut self, bracket_pos: usize) -> Option<usize> {
+        let open_bracket = *self.open_brackets.last()?;
+        let label_start = open_bracket + 1;
+        if self.out[label_start..].is_empty() {
+            return None;
+        }
+        let raw_has_lnk = self.out[label_start..].contains("`LNK");
+        let expanded = self.expand_nested_syms(label_start).into_owned();
+        let (lookup_key, ref_suffix, end_pos) = if self.bytes.get(bracket_pos + 1) == Some(&b'[')
+            && let Some(close_pos) = find_ref_close_bracket(self.bytes, bracket_pos + 2)
+        {
+            let ref_label = &self.text[bracket_pos + 2..close_pos];
+            let key = if ref_label.is_empty() {
+                normalize_ref_label(&expanded)
+            } else {
+                normalize_ref_label(ref_label)
+            };
+            let suffix = &self.text[bracket_pos + 1..=close_pos];
+            (key, Some(suffix), close_pos + 1)
         } else {
-            i -= 1;
+            (normalize_ref_label(&expanded), None, bracket_pos + 1)
+        };
+
+        let dest = self.ref_defs.get(&lookup_key)?;
+        if !raw_has_lnk && is_untranslatable_code_label(&expanded) {
+            let full = if is_resolvable_link_dest(dest) {
+                format!("[{expanded}]({dest})")
+            } else if let Some(suffix) = ref_suffix {
+                format!("[{expanded}]{suffix}")
+            } else {
+                format!("[{expanded}]")
+            };
+            self.truncate_and_reclaim_nested_syms(open_bracket);
+            self.push_or_coalesce_sym(full);
+            return Some(end_pos);
+        }
+
+        if is_resolvable_link_dest(dest) {
+            let idx = self.targets.len();
+            self.targets.push(MaskedLink::Target {
+                label: expanded,
+                target: dest.clone(),
+            });
+            let _ = write!(self.out, "](`LNK{idx}`)");
+            let _ = self.open_brackets.pop();
+            return Some(end_pos);
+        }
+        None
+    }
+
+    fn run(mut self) -> (Cow<'a, str>, Vec<MaskedLink>) {
+        let mut i = 0;
+        while i < self.bytes.len() {
+            if self.bytes[i] == b'`' {
+                if let Some(span_end) = skip_inline_code_span(self.bytes, i) {
+                    let span = &self.text[i..span_end];
+                    if let Some(&(_, sym_end, prev_idx)) = self.emitted_syms.last()
+                        && self.out.len() == sym_end
+                        && let Some(MaskedLink::Full(prev_full)) = self.targets.get_mut(prev_idx)
+                    {
+                        prev_full.push_str(span);
+                    } else {
+                        let code_start = self.out.len();
+                        self.out.push_str(span);
+                        self.emitted_code_spans.push((code_start, self.out.len()));
+                    }
+                    i = span_end;
+                } else {
+                    let ticks = self.bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                    self.out.push_str(&self.text[i..i + ticks]);
+                    i += ticks;
+                }
+                continue;
+            }
+            if self.bytes[i] == b'<'
+                && let Some(end) = match_html_code_span(self.text, i)
+            {
+                self.push_or_coalesce_sym(self.text[i..end].to_owned());
+                i = end;
+                continue;
+            }
+            if self.bytes[i] == b']' && self.bytes.get(i + 1) == Some(&b'(') {
+                if let Some(next_i) = self.try_mask_inline_link(i) {
+                    i = next_i;
+                    continue;
+                }
+            } else if self.bytes[i] == b']'
+                && !self.ref_defs.is_empty()
+                && let Some(next_i) = self.try_mask_ref_link(i)
+            {
+                i = next_i;
+                continue;
+            }
+            let ch = self.text[i..].chars().next().unwrap_or(' ');
+            match ch {
+                '\n' => self.open_brackets.clear(),
+                '[' => self.open_brackets.push(self.out.len()),
+                ']' => {
+                    let _ = self.open_brackets.pop();
+                }
+                _ => {}
+            }
+            self.out.push(ch);
+            i += ch.len_utf8();
+        }
+
+        if self.targets.is_empty() && self.out == self.text {
+            (Cow::Borrowed(self.text), self.targets)
+        } else {
+            (Cow::Owned(self.out), self.targets)
         }
     }
-    None
-}
-
-/// Emit or coalesce a `MaskedLink::Full` into `out`, `targets`, and `emitted_syms`.
-fn push_or_coalesce_sym(
-    out: &mut String,
-    targets: &mut Vec<MaskedLink>,
-    emitted_syms: &mut Vec<(usize, usize, usize)>,
-    last_sym: &mut Option<(usize, usize)>,
-    full: String,
-) {
-    if let Some((sym_end, prev_idx)) = *last_sym
-        && out.len() == sym_end
-        && let Some(MaskedLink::Full(prev_full)) = targets.get_mut(prev_idx)
-    {
-        prev_full.push_str(&full);
-        return;
-    }
-    if let Some(code_start) = trailing_inline_code_start(out) {
-        let mut combined = out[code_start..].to_owned();
-        combined.push_str(&full);
-        out.truncate(code_start);
-        emitted_syms.retain(|&(s, _, _)| s < code_start);
-        let idx = targets.len();
-        targets.push(MaskedLink::Full(combined));
-        let sym_start = out.len();
-        let _ = write!(out, "`SYM{idx}`");
-        let sym_end = out.len();
-        emitted_syms.push((sym_start, sym_end, idx));
-        *last_sym = Some((sym_end, idx));
-        return;
-    }
-    let idx = targets.len();
-    targets.push(MaskedLink::Full(full));
-    let sym_start = out.len();
-    let _ = write!(out, "`SYM{idx}`");
-    let sym_end = out.len();
-    emitted_syms.push((sym_start, sym_end, idx));
-    *last_sym = Some((sym_end, idx));
-}
-
-/// Expand any nested `` `SYM{k}` `` emitted inside `out[label_start..]` back to its stored
-/// `MaskedLink::Full` so nested links like `[<code>Foo</code>](url)` never leak literal `SYM0`.
-fn expand_nested_syms<'a>(
-    out: &'a str,
-    label_start: usize,
-    targets: &[MaskedLink],
-    emitted_syms: &[(usize, usize, usize)],
-) -> Cow<'a, str> {
-    if !emitted_syms
-        .iter()
-        .any(|&(s, e, _)| s >= label_start && e <= out.len())
-    {
-        return Cow::Borrowed(&out[label_start..]);
-    }
-    let mut expanded = String::with_capacity(out.len() - label_start + 16);
-    let mut cursor = label_start;
-    for &(s, e, idx) in emitted_syms
-        .iter()
-        .filter(|&&(s, e, _)| s >= label_start && e <= out.len())
-    {
-        expanded.push_str(&out[cursor..s]);
-        if let Some(MaskedLink::Full(full)) = targets.get(idx) {
-            expanded.push_str(full);
-        } else {
-            expanded.push_str(&out[s..e]);
-        }
-        cursor = e;
-    }
-    expanded.push_str(&out[cursor..]);
-    Cow::Owned(expanded)
 }
 
 /// Match an HTML `<code...>...</code>` span case-insensitively starting at `start`.
@@ -1477,22 +1708,28 @@ fn parse_ref_link_def(trimmed: &str) -> Option<(&str, &str)> {
         if bytes[i] == b'[' {
             return None;
         }
-        if bytes[i] == b']' && bytes.get(i + 1) == Some(&b':') {
+        if bytes[i] == b']' {
+            if bytes.get(i + 1) != Some(&b':') {
+                return None;
+            }
             let label = &trimmed[1..i];
             if label.is_empty() {
                 return None;
             }
             let after = &trimmed[i + 2..];
             let dest_part = after.trim_start();
-            let raw_dest = dest_part.split_whitespace().next()?;
-            let clean_dest = raw_dest
-                .strip_prefix('<')
-                .and_then(|s| s.strip_suffix('>'))
-                .unwrap_or(raw_dest);
+            let (clean_dest, is_angle) = if let Some(after_lt) = dest_part.strip_prefix('<') {
+                let close = after_lt.find('>')?;
+                let inner = &after_lt[..close];
+                if inner.contains(['<', '\n', '\r']) {
+                    return None;
+                }
+                (inner, true)
+            } else {
+                (dest_part.split_whitespace().next()?, false)
+            };
             let valid_dest = !clean_dest.is_empty()
-                && (is_resolvable_link_dest(clean_dest)
-                    || clean_dest.contains("::")
-                    || raw_dest.starts_with('<'));
+                && (is_resolvable_link_dest(clean_dest) || clean_dest.contains("::") || is_angle);
             return valid_dest.then_some((label, clean_dest));
         }
         i += 1;
@@ -1537,35 +1774,6 @@ fn is_ref_link_def(trimmed: &str) -> bool {
     parse_ref_link_def(trimmed).is_some()
 }
 
-/// Locate the most recent unmatched opening `[` on the current line of `out`, ignoring brackets
-/// inside inline code spans and respecting balanced nested `[...]` pairs.
-fn find_matching_open_bracket_ascii(out: &str) -> Option<usize> {
-    let line_start = out.rfind('\n').map_or(0, |p| p + 1);
-    let line = &out[line_start..];
-    let bytes = line.as_bytes();
-    let mut stack: Vec<usize> = Vec::new();
-    let mut i = 0_usize;
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            if let Some(end) = skip_inline_code_span(bytes, i) {
-                i = end;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        match bytes[i] {
-            b'[' => stack.push(line_start + i),
-            b']' => {
-                stack.pop();
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    stack.pop()
-}
-
 /// Mask inline Markdown links and HTML `<code>...</code>` blocks without external reference defs.
 #[cfg(test)]
 fn mask_markdown_links(text: &str) -> (Cow<'_, str>, Vec<MaskedLink>) {
@@ -1582,214 +1790,26 @@ fn mask_markdown_links_with_refs<'a>(
     if !may_have_link && !contains_html_code_open(text) {
         return (Cow::Borrowed(text), Vec::new());
     }
+    LinkMasker::new(text, ref_defs).run()
+}
 
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut targets = Vec::new();
-    let mut emitted_syms: Vec<(usize, usize, usize)> = Vec::new();
-    let mut last_sym: Option<(usize, usize)> = None;
-    let mut i = 0;
-
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            if let Some(span_end) = skip_inline_code_span(bytes, i) {
-                let span = &text[i..span_end];
-                if let Some((sym_end, prev_idx)) = last_sym
-                    && out.len() == sym_end
-                    && let Some(MaskedLink::Full(prev_full)) = targets.get_mut(prev_idx)
+fn find_ref_close_bracket(bytes: &[u8], ref_start: usize) -> Option<usize> {
+    let mut j = ref_start;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'`' => {
+                if let Some(end) = skip_inline_code_span(bytes, j)
+                    && !bytes[j..end].contains(&b'\n')
                 {
-                    prev_full.push_str(span);
+                    j = end;
                 } else {
-                    out.push_str(span);
+                    return None;
                 }
-                i = span_end;
-            } else {
-                let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-                out.push_str(&text[i..i + ticks]);
-                i += ticks;
             }
-            continue;
+            b'\n' | b'[' => return None,
+            b']' => return Some(j),
+            _ => j += 1,
         }
-        if bytes[i] == b'<'
-            && let Some(end) = match_html_code_span(text, i)
-        {
-            push_or_coalesce_sym(
-                &mut out,
-                &mut targets,
-                &mut emitted_syms,
-                &mut last_sym,
-                text[i..end].to_owned(),
-            );
-            i = end;
-            continue;
-        }
-        if bytes[i] == b']' && bytes.get(i + 1) == Some(&b'(') {
-            if let Some(next_i) = try_mask_inline_link(
-                text,
-                bytes,
-                i,
-                &mut out,
-                &mut targets,
-                &mut emitted_syms,
-                &mut last_sym,
-            ) {
-                i = next_i;
-                continue;
-            }
-        } else if bytes[i] == b']'
-            && !ref_defs.is_empty()
-            && let Some(next_i) = try_mask_ref_link(
-                text,
-                bytes,
-                i,
-                ref_defs,
-                &mut out,
-                &mut targets,
-                &mut emitted_syms,
-                &mut last_sym,
-            )
-        {
-            i = next_i;
-            continue;
-        }
-        let ch = text[i..].chars().next().unwrap_or(' ');
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-
-    if targets.is_empty() && out == text {
-        (Cow::Borrowed(text), targets)
-    } else {
-        (Cow::Owned(out), targets)
-    }
-}
-
-fn truncate_and_reclaim_nested_syms(
-    out: &mut String,
-    open_bracket: usize,
-    targets: &mut Vec<MaskedLink>,
-    emitted_syms: &mut Vec<(usize, usize, usize)>,
-    last_sym: &mut Option<(usize, usize)>,
-) {
-    let tail_from = emitted_syms
-        .iter()
-        .filter(|&&(s, _, _)| s >= open_bracket)
-        .map(|&(_, _, idx)| idx)
-        .min();
-    emitted_syms.retain(|&(s, _, _)| s < open_bracket);
-    if let Some(min_idx) = tail_from
-        && emitted_syms.iter().all(|&(_, _, idx)| idx < min_idx)
-    {
-        targets.truncate(min_idx);
-    }
-    if let Some((sym_end, _)) = *last_sym
-        && open_bracket < sym_end
-    {
-        *last_sym = None;
-    }
-    out.truncate(open_bracket);
-}
-
-fn try_mask_inline_link(
-    text: &str,
-    bytes: &[u8],
-    bracket_pos: usize,
-    out: &mut String,
-    targets: &mut Vec<MaskedLink>,
-    emitted_syms: &mut Vec<(usize, usize, usize)>,
-    last_sym: &mut Option<(usize, usize)>,
-) -> Option<usize> {
-    let dest_end = skip_markdown_link_dest(bytes, bracket_pos)?;
-    if dest_end <= bracket_pos + 3 {
-        return None;
-    }
-    let target = &text[bracket_pos + 2..dest_end - 1];
-    let open_bracket = find_matching_open_bracket_ascii(out)?;
-    let label_start = open_bracket + 1;
-    let raw_label = &out[label_start..];
-    if is_untranslatable_code_label(raw_label) {
-        let expanded = expand_nested_syms(out, label_start, targets, emitted_syms);
-        let full = format!("[{expanded}]({target})");
-        truncate_and_reclaim_nested_syms(out, open_bracket, targets, emitted_syms, last_sym);
-        push_or_coalesce_sym(out, targets, emitted_syms, last_sym, full);
-        return Some(dest_end);
-    }
-    let orig_label = expand_nested_syms(out, label_start, targets, emitted_syms).into_owned();
-    let idx = targets.len();
-    targets.push(MaskedLink::Target {
-        label: orig_label,
-        target: target.to_owned(),
-    });
-    let _ = write!(out, "](`LNK{idx}`)");
-    Some(dest_end)
-}
-
-/// Resolve shortcut (`[label]`), collapsed (`[label][]`), or full (`[label][ref]`) Markdown
-/// reference links inline against `ref_defs` before translation.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal masking helper passing cursor buffers without extra wrapper struct"
-)]
-fn try_mask_ref_link(
-    text: &str,
-    bytes: &[u8],
-    bracket_pos: usize,
-    ref_defs: &HashMap<String, String>,
-    out: &mut String,
-    targets: &mut Vec<MaskedLink>,
-    emitted_syms: &mut Vec<(usize, usize, usize)>,
-    last_sym: &mut Option<(usize, usize)>,
-) -> Option<usize> {
-    let open_bracket = find_matching_open_bracket_ascii(out)?;
-    let label_start = open_bracket + 1;
-    let label = &out[label_start..];
-    if label.is_empty() {
-        return None;
-    }
-    // Check optional `[ref]` or `[]` immediately following `]`.
-    let (lookup_key, ref_suffix, end_pos) = if bytes.get(bracket_pos + 1) == Some(&b'[') {
-        let ref_start = bracket_pos + 2;
-        let rel_end = text[ref_start..].find(']')?;
-        let ref_label = &text[ref_start..ref_start + rel_end];
-        if ref_label.contains('\n') || ref_label.contains('[') {
-            return None;
-        }
-        let key = if ref_label.is_empty() {
-            normalize_ref_label(label)
-        } else {
-            normalize_ref_label(ref_label)
-        };
-        let suffix = &text[bracket_pos + 1..=ref_start + rel_end];
-        (key, Some(suffix), ref_start + rel_end + 1)
-    } else {
-        (normalize_ref_label(label), None, bracket_pos + 1)
-    };
-
-    let dest = ref_defs.get(&lookup_key)?;
-    if is_untranslatable_code_label(label) {
-        let expanded = expand_nested_syms(out, label_start, targets, emitted_syms);
-        let full = if is_resolvable_link_dest(dest) {
-            format!("[{expanded}]({dest})")
-        } else if let Some(suffix) = ref_suffix {
-            // Preserve `[label][ref]` / `[label][]` verbatim when destination is unresolved.
-            format!("[{expanded}]{suffix}")
-        } else {
-            format!("[{expanded}]")
-        };
-        truncate_and_reclaim_nested_syms(out, open_bracket, targets, emitted_syms, last_sym);
-        push_or_coalesce_sym(out, targets, emitted_syms, last_sym, full);
-        return Some(end_pos);
-    }
-
-    if is_resolvable_link_dest(dest) {
-        let orig_label = expand_nested_syms(out, label_start, targets, emitted_syms).into_owned();
-        let idx = targets.len();
-        targets.push(MaskedLink::Target {
-            label: orig_label,
-            target: dest.clone(),
-        });
-        let _ = write!(out, "](`LNK{idx}`)");
-        return Some(end_pos);
     }
     None
 }
@@ -1874,6 +1894,24 @@ fn find_unclosed_open_bracket(out: &str) -> Option<(usize, usize)> {
     stack.pop()
 }
 
+fn has_unmatched_single_backtick(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0_usize;
+    let mut single_runs = 0_usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let len = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if len == 1 {
+                single_runs += 1;
+            }
+            i += len;
+        } else {
+            i += 1;
+        }
+    }
+    single_runs % 2 == 1
+}
+
 /// Match `` `{prefix}{idx}` `` (tolerating spaces inside backticks and an optional single space
 /// between `prefix` and digits), single-sided orphaned-backtick forms, or bare `{prefix}{idx}`
 /// with strict left & right word boundaries (`!is_ascii_alphanumeric() && b != b'_'`).
@@ -1911,7 +1949,7 @@ fn match_prefixed_placeholder(text: &str, pos: usize, prefix: &str) -> Option<(u
             // refuse to consume the opening backtick so the next step matches bare `SYM0`
             // without stranding the closing backtick.
             let line_tail = cur.split('\n').next().unwrap_or("");
-            if line_tail.contains('`') {
+            if has_unmatched_single_backtick(line_tail) {
                 return None;
             }
         }
@@ -2033,6 +2071,8 @@ fn contains_markdown_link_or_code_tag(inner: &str) -> bool {
         || inner.contains("](#")
         || inner.contains("](/")
         || inner.contains(".html)")
+        || inner.contains(".html#")
+        || inner.contains(".html?")
         || contains_html_code_open(inner)
 }
 
@@ -2127,8 +2167,7 @@ fn sanitize_unbalanced_backticks(text: &str) -> Cow<'_, str> {
             idx += 1;
             continue;
         };
-        keep[idx] = true;
-        keep[close_k] = true;
+        keep[idx..=close_k].fill(true);
         idx = close_k + 1;
     }
 
@@ -2157,6 +2196,10 @@ fn is_indented_code_line(line: &str) -> bool {
         }
     }
     false
+}
+
+fn is_setext_h1_underline(trimmed: &str) -> bool {
+    !trimmed.is_empty() && trimmed.bytes().all(|b| b == b'=')
 }
 
 fn is_horizontal_rule(trimmed: &str) -> bool {
@@ -2208,17 +2251,17 @@ fn is_list_item(trimmed: &str) -> bool {
 }
 
 /// Strip one or more Markdown blockquote markers (including spaceless `>text` and nested `> > text`).
-fn strip_blockquote_prefix(line: &str) -> Option<(&str, &str)> {
+fn strip_blockquote_prefix_with_depth(line: &str) -> Option<(&str, &str, usize)> {
     let bytes = line.as_bytes();
     let mut i = 0_usize;
-    let mut saw_quote = false;
+    let mut depth = 0_usize;
     while i < bytes.len() {
         let mut j = i;
         while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
             j += 1;
         }
         if bytes.get(j) == Some(&b'>') {
-            saw_quote = true;
+            depth += 1;
             i = j + 1;
             if bytes.get(i) == Some(&b' ') {
                 i += 1;
@@ -2227,7 +2270,30 @@ fn strip_blockquote_prefix(line: &str) -> Option<(&str, &str)> {
             break;
         }
     }
-    saw_quote.then_some((&line[..i], &line[i..]))
+    (depth > 0).then_some((&line[..i], &line[i..], depth))
+}
+
+/// Strip exactly `required_depth` Markdown blockquote markers from `line`.
+fn strip_n_blockquote_markers(line: &str, required_depth: usize) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    let mut i = 0_usize;
+    let mut depth = 0_usize;
+    while i < bytes.len() && depth < required_depth {
+        let mut j = i;
+        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+            j += 1;
+        }
+        if bytes.get(j) == Some(&b'>') {
+            depth += 1;
+            i = j + 1;
+            if bytes.get(i) == Some(&b' ') {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    (depth == required_depth).then_some((&line[..i], &line[i..]))
 }
 
 fn split_list_prefix(line: &str) -> Option<(&str, &str)> {

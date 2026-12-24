@@ -1,11 +1,14 @@
 //! End-to-end tests for `rstrans-lsp proxy` over real LSP JSON-RPC stdio frames.
 
 mod common;
+#[path = "common/proxy_harness.rs"]
+mod proxy_harness;
 
 use serde_json::json;
 use wiremock::MockServer;
 
-use common::{TestProxyHarness, mock_openai_config, mount_openai_translation};
+use common::{mock_openai_config, mount_openai_translation};
+use proxy_harness::TestProxyHarness;
 
 #[tokio::test]
 async fn proxy_e2e_preserves_ra_actions_and_restores_code_action_diagnostics() {
@@ -114,6 +117,55 @@ async fn proxy_e2e_preserves_ra_actions_and_restores_code_action_diagnostics() {
         srv_got_ca["params"]["context"]["diagnostics"][0]["message"], "expected semicolon",
         "diagnostic message must be restored to original English for backend Quick Fixes"
     );
+
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn proxy_e2e_handles_string_rpc_ids_and_cancel_request() {
+    let mock_server = MockServer::start().await;
+    mount_openai_translation(&mock_server, "不应返回此译文", 400).await;
+
+    let mut cfg = mock_openai_config(format!("{}/v1", mock_server.uri()));
+    cfg.proxy.hover_timeout_ms = 2_000;
+    let mut harness = TestProxyHarness::spawn(cfg);
+
+    let hover_req = json!({
+        "jsonrpc": "2.0",
+        "id": "hover-str-1",
+        "method": "textDocument/hover",
+        "params": {
+            "textDocument": { "uri": "file:///tmp/cancel.rs" },
+            "position": { "line": 0, "character": 0 }
+        }
+    });
+    harness.send_from_zed(&hover_req).await;
+    assert_eq!(harness.recv_at_server().await, hover_req);
+
+    let hover_resp = json!({
+        "jsonrpc": "2.0",
+        "id": "hover-str-1",
+        "result": {
+            "contents": { "kind": "markdown", "value": "Original string-id hover." }
+        }
+    });
+    harness.send_from_server(&hover_resp).await;
+
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let cancel_notif = json!({
+        "jsonrpc": "2.0",
+        "method": "$/cancelRequest",
+        "params": { "id": "hover-str-1" }
+    });
+    harness.send_from_zed(&cancel_notif).await;
+    assert_eq!(harness.recv_at_server().await, cancel_notif);
+
+    let received = harness.recv_at_zed().await;
+    assert_eq!(received["id"], "hover-str-1");
+    let md = received["result"]["contents"]["value"]
+        .as_str()
+        .expect("md");
+    assert_eq!(md, "Original string-id hover.");
 
     harness.finish().await;
 }

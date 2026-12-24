@@ -4,17 +4,16 @@ use std::borrow::Cow;
 
 use lsp_types::{CodeLens, CodeLensParams, Command, Position, Range};
 use rstrans_engine::TranslationEngine;
-use rstrans_engine::pipeline::{BatchTranslateRequest, SkipTargetLang};
-use rstrans_engine::providers::TranslateMode;
-use rstrans_extract::CommentBlock;
+use rstrans_engine::pipeline::PartialBatchOutcome;
+use rstrans_extract::{CommentBlock, CommentLineMeta, CommentLineRole, DocumentSnapshot};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{CodeLensLayout, CodeLensPosition, ZedConfig};
 use crate::doc::{DocumentManager, to_lsp_range};
 use crate::features::{
-    LineSpec, LineSplitMode, build_line_specs, collect_block_translation, truncate_single_line,
-    unwrap_comment_soft_newlines, wrap_to_lines_full,
+    LineSpec, LineSplitMode, build_line_specs, collect_block_translation, standard_batch_request,
+    truncate_single_line, unwrap_comment_soft_newlines, wrap_to_lines_full,
 };
 
 /// LSP `workspace/executeCommand` name triggered when clicking a translated `CodeLens` in Zed.
@@ -58,8 +57,9 @@ pub async fn handle_code_lens(
             CodeLensLayout::PerLine => LineSplitMode::PerLine,
             CodeLensLayout::Block => LineSplitMode::DoxygenOnly,
         };
+        let texts_before = texts.len();
         let specs = build_line_specs(&orig, split_mode, &mut texts);
-        if !specs.is_empty() {
+        if texts.len() > texts_before && !specs.is_empty() {
             entries.push(PendingLensEntry {
                 block_range: to_lsp_range(block.range),
                 block,
@@ -68,30 +68,43 @@ pub async fn handle_code_lens(
             });
         }
     }
-    if texts.is_empty() {
+    if texts.is_empty() || cancel.is_cancelled() {
         return Vec::new();
     }
 
-    let skip = SkipTargetLang::from(config.languages.skip_if_target_lang);
-    let req = BatchTranslateRequest {
-        items: texts,
-        source_lang: None,
-        target_lang: None,
-        skip_target_lang: skip,
-        mode: TranslateMode::Standard,
-    };
-    let Ok(batch) = engine.translate_batch(req, cancel).await else {
-        return Vec::new();
-    };
+    let req = standard_batch_request(texts, config);
+    let partial_items: Vec<Option<rstrans_engine::pipeline::BatchTranslateItem>> =
+        match engine.translate_batch_partial(req, cancel).await {
+            Ok(PartialBatchOutcome::Complete(batch)) => batch.items.into_iter().map(Some).collect(),
+            Ok(PartialBatchOutcome::RateLimited {
+                next_retry_after_secs,
+                items,
+                cache_hits,
+                skipped_count,
+            }) => {
+                tracing::debug!(
+                    next_retry_after_secs,
+                    cache_hits,
+                    skipped_count,
+                    "code lens batch rate-limited; emitting cached entries only"
+                );
+                items
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "code lens translation skipped/failed");
+                return Vec::new();
+            }
+        };
 
     let mut lenses = Vec::with_capacity(entries.len());
-    let mut item_iter = batch.items.into_iter();
+    let mut item_iter = partial_items.into_iter();
     for entry in entries {
         let Some(cleaned) = collect_block_translation(&entry.orig, &entry.specs, &mut item_iter)
         else {
             continue;
         };
-        let content_lines = docs.non_blank_content_lines(uri, &entry.block.original_lines);
+        let content_lines =
+            non_blank_content_lines_from_snapshot(&snapshot, &entry.block.original_lines);
         push_block_lenses(
             &mut lenses,
             entry.block_range,
@@ -104,6 +117,39 @@ pub async fn handle_code_lens(
     }
 
     lenses
+}
+
+fn non_blank_content_lines_from_snapshot(
+    snapshot: &DocumentSnapshot,
+    lines: &[CommentLineMeta],
+) -> Vec<u32> {
+    let text = snapshot.text();
+    let line_index = snapshot.line_index();
+    let mut out = Vec::with_capacity(lines.len());
+    for meta in lines {
+        if meta.role != CommentLineRole::Content {
+            continue;
+        }
+        let is_blank = line_index.line_byte_range(meta.line).is_some_and(|range| {
+            let mut slice = text.get(range).unwrap_or("");
+            if meta.line == 0 {
+                slice = slice.strip_prefix('\u{FEFF}').unwrap_or(slice);
+            }
+            let trimmed = slice.trim_start();
+            let body = if meta.prefix.is_empty() {
+                trimmed
+            } else {
+                trimmed
+                    .strip_prefix(meta.prefix.as_str())
+                    .unwrap_or(trimmed)
+            };
+            body.trim().is_empty()
+        });
+        if !is_blank {
+            out.push(meta.line);
+        }
+    }
+    out
 }
 
 struct PendingLensEntry<'a> {
@@ -1148,5 +1194,131 @@ int x = 0;
         // No trailing line after line 1 -> falls back to Above (lines 0 and 1).
         assert_eq!(lenses[0].range.start.line, 0);
         assert_eq!(lenses[1].range.start.line, 1);
+    }
+
+    #[test]
+    fn non_blank_content_lines_from_snapshot_ignores_leading_bom_blank_line() {
+        let docs = DocumentManager::new();
+        let bom_uri = "file:///tmp/bom_blank.rs";
+        docs.open(
+            bom_uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "\u{FEFF}//   \n// actual text\n".to_owned(),
+            1024,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        let snap = docs.snapshot(bom_uri).expect("snapshot");
+        let metas = vec![
+            CommentLineMeta {
+                line: 0,
+                indent: String::new(),
+                prefix: "//".to_owned(),
+                range: rstrans_protocol::types::Range {
+                    start: rstrans_protocol::types::Position {
+                        line: 0,
+                        character: 0,
+                    },
+                    end: rstrans_protocol::types::Position {
+                        line: 0,
+                        character: 6,
+                    },
+                },
+                role: CommentLineRole::Content,
+            },
+            CommentLineMeta {
+                line: 1,
+                indent: String::new(),
+                prefix: "//".to_owned(),
+                range: rstrans_protocol::types::Range {
+                    start: rstrans_protocol::types::Position {
+                        line: 1,
+                        character: 0,
+                    },
+                    end: rstrans_protocol::types::Position {
+                        line: 1,
+                        character: 14,
+                    },
+                },
+                role: CommentLineRole::Content,
+            },
+        ];
+        assert_eq!(
+            non_blank_content_lines_from_snapshot(&snap, &metas),
+            vec![1],
+            "line 0 with leading BOM and empty comment body must be treated as blank"
+        );
+    }
+
+    #[tokio::test]
+    async fn code_lens_emits_cached_entries_when_uncached_comment_is_rate_limited() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "已缓存注释" } }]
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        cfg.browse.code_lens_position = CodeLensPosition::Above;
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/partial_lens.rs";
+
+        // First call caches "Cached comment".
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "// Cached comment\nfn a() {}\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        let initial = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(initial.len(), 1);
+
+        // Now return 429 for any new uncached comment and verify cached lens survives.
+        mock.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "60"))
+            .mount(&mock)
+            .await;
+
+        docs.open(
+            uri.to_owned(),
+            2,
+            "rust".to_owned(),
+            "// Cached comment\nfn a() {}\n\n// Uncached comment\nfn b() {}\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        let partial = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            partial.len(),
+            1,
+            "cached comment lens must survive when uncached comment hits 429"
+        );
+        assert_eq!(
+            partial[0].command.as_ref().map(|c| c.title.as_str()),
+            Some("已缓存注释")
+        );
     }
 }

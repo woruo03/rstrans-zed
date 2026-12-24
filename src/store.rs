@@ -1,10 +1,9 @@
 //! Adapter implementing `rstrans_engine::TranslationStore` on top of `rstrans_cache::TranslationCache`.
 
-use std::ffi::OsString;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use rstrans_cache::{CacheBackend, CacheError, CacheKeyRef, CachePutOwned, TranslationCache};
+use rstrans_cache::{CacheBackend, CacheKeyRef, CachePutOwned, TranslationCache};
 use rstrans_engine::error::EngineError;
 use rstrans_engine::store::{BoxFuture, StoreEntry, StoreKey, TranslationStore};
 use rstrans_protocol::config::CacheConfig;
@@ -21,19 +20,6 @@ fn as_cache_key_ref(key: &StoreKey) -> CacheKeyRef<'_> {
     .with_glossary_hash(&key.glossary_hash)
 }
 
-fn is_corrupt_sqlite_error(err: &CacheError) -> bool {
-    if !matches!(err, CacheError::Sqlite(_)) {
-        return false;
-    }
-    let msg = err.to_string().to_ascii_lowercase();
-    msg.contains("not a database")
-        || msg.contains("malformed")
-        || msg.contains("corrupt")
-        || msg.contains("sqlite_corrupt")
-        || msg.contains("sqlite_notadb")
-        || msg.contains("file is encrypted")
-}
-
 /// Open the shared persistent SQLite translation cache with automatic recovery.
 ///
 /// If the on-disk database appears corrupt (`SQLITE_CORRUPT` / `SQLITE_NOTADB`), the cache and
@@ -46,41 +32,40 @@ fn is_corrupt_sqlite_error(err: &CacheError) -> bool {
 pub fn open_shared_cache(db_path: &Path, cfg: CacheConfig) -> TranslationCache {
     match TranslationCache::open(CacheBackend::Persistent(db_path.to_path_buf()), cfg.clone()) {
         Ok(cache) => cache,
-        Err(err) if is_corrupt_sqlite_error(&err) => {
-            tracing::warn!(
-                path = %db_path.display(),
-                error = %err,
-                "corrupt translation cache detected; clearing disk cache and retrying"
-            );
-            if let Err(clear_err) = clear_disk_cache_files(db_path) {
+        Err(err) => {
+            if err.is_corrupt_database() {
                 tracing::warn!(
                     path = %db_path.display(),
-                    error = %clear_err,
-                    "failed to remove corrupt cache files before retry"
+                    error = %err,
+                    "corrupt translation cache detected; clearing disk cache and retrying"
                 );
-            }
-            match TranslationCache::open(
-                CacheBackend::Persistent(db_path.to_path_buf()),
-                cfg.clone(),
-            ) {
-                Ok(cache) => cache,
-                Err(retry_err) => {
+                if let Err(clear_err) = clear_disk_cache_files(db_path) {
                     tracing::warn!(
                         path = %db_path.display(),
-                        error = %retry_err,
-                        "retrying persistent cache failed; falling back to in-memory cache"
+                        error = %clear_err,
+                        "failed to remove corrupt cache files before retry"
                     );
-                    TranslationCache::open(CacheBackend::InMemory, cfg)
-                        .expect("in-memory SQLite translation cache must open")
                 }
+                match TranslationCache::open(
+                    CacheBackend::Persistent(db_path.to_path_buf()),
+                    cfg.clone(),
+                ) {
+                    Ok(cache) => return cache,
+                    Err(retry_err) => {
+                        tracing::warn!(
+                            path = %db_path.display(),
+                            error = %retry_err,
+                            "retrying persistent cache failed; falling back to in-memory cache"
+                        );
+                    }
+                }
+            } else {
+                tracing::warn!(
+                    path = %db_path.display(),
+                    error = %err,
+                    "failed to open persistent translation cache; falling back to in-memory cache"
+                );
             }
-        }
-        Err(err) => {
-            tracing::warn!(
-                path = %db_path.display(),
-                error = %err,
-                "failed to open persistent translation cache; falling back to in-memory cache"
-            );
             TranslationCache::open(CacheBackend::InMemory, cfg)
                 .expect("in-memory SQLite translation cache must open")
         }
@@ -90,14 +75,18 @@ pub fn open_shared_cache(db_path: &Path, cfg: CacheConfig) -> TranslationCache {
 /// Remove the SQLite cache database and its sidecar files (`""`, `"-wal"`, `"-shm"`, `"-journal"`).
 ///
 /// Returns the number of files actually removed. Missing files are ignored. If `db_path` has no
-/// file name component (e.g. `""` or `"/"`), returns `Ok(0)` without touching the filesystem.
+/// file name component (e.g. `""` or `"/"`) or ends with a trailing `'/'`, returns `Ok(0)`
+/// without touching the filesystem.
 ///
 /// # Errors
 /// Returns the first non-`NotFound` I/O error encountered after attempting all four files.
 pub fn clear_disk_cache_files(db_path: &Path) -> std::io::Result<usize> {
-    if db_path.file_name().is_none() {
+    if db_path.as_os_str().as_encoded_bytes().ends_with(b"/") {
         return Ok(0);
     }
+    let Some(file_name) = db_path.file_name() else {
+        return Ok(0);
+    };
 
     let mut removed = 0_usize;
     let mut first_err: Option<std::io::Error> = None;
@@ -114,9 +103,9 @@ pub fn clear_disk_cache_files(db_path: &Path) -> std::io::Result<usize> {
 
     remove_candidate(db_path);
     for suffix in ["-wal", "-shm", "-journal"] {
-        let mut os = OsString::from(db_path.as_os_str());
-        os.push(suffix);
-        let candidate = PathBuf::from(os);
+        let mut sidecar = file_name.to_os_string();
+        sidecar.push(suffix);
+        let candidate = db_path.with_file_name(sidecar);
         remove_candidate(&candidate);
     }
 
@@ -263,6 +252,20 @@ mod tests {
             0,
             "root path without filename must return 0"
         );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir_str = format!("{}/", dir.path().display());
+        let sidecar = dir.path().parent().expect("parent").join(format!(
+            "{}-wal",
+            dir.path().file_name().expect("dir name").to_string_lossy()
+        ));
+        std::fs::write(&sidecar, b"keep").expect("write sibling sidecar");
+        assert_eq!(
+            clear_disk_cache_files(Path::new(&dir_str)).expect("trailing slash path"),
+            0,
+            "path ending with trailing slash must return 0 without touching sibling sidecars"
+        );
+        assert!(sidecar.exists(), "sibling -wal file must not be removed");
+        let _ = std::fs::remove_file(sidecar);
     }
 
     #[tokio::test]

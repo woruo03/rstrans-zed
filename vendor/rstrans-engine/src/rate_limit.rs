@@ -20,6 +20,10 @@ struct GcraState {
     max_concurrency: usize,
 }
 
+fn clamped_concurrency(config: &RateLimitConfig) -> usize {
+    config.max_concurrency.clamp(1, Semaphore::MAX_PERMITS)
+}
+
 impl GcraState {
     fn new(config: &RateLimitConfig, now: Instant) -> Self {
         let (emission_interval, burst_tolerance) = derive_gcra_params(config);
@@ -27,7 +31,7 @@ impl GcraState {
             tat: now,
             emission_interval,
             burst_tolerance,
-            max_concurrency: config.max_concurrency.max(1),
+            max_concurrency: clamped_concurrency(config),
         }
     }
 
@@ -43,8 +47,9 @@ impl GcraState {
     }
 
     fn wait_for(&self, new_tat: Instant, now: Instant) -> Duration {
-        let allow_at = new_tat.checked_sub(self.burst_tolerance).unwrap_or(now);
-        allow_at.saturating_duration_since(now)
+        new_tat
+            .saturating_duration_since(now)
+            .saturating_sub(self.burst_tolerance)
     }
 
     #[cfg(feature = "test-util")]
@@ -122,7 +127,7 @@ impl RateLimiter {
     /// Construct a new [`RateLimiter`] using an injectable [`Clock`] for deterministic tests.
     pub fn with_clock(config: &RateLimitConfig, clock: Arc<dyn Clock>) -> Self {
         let now = clock.now();
-        let max_concurrency = config.max_concurrency.max(1);
+        let max_concurrency = clamped_concurrency(config);
         Self {
             semaphore: Arc::new(Semaphore::new(max_concurrency)),
             bucket: Arc::new(Mutex::new(GcraState::new(config, now))),
@@ -133,7 +138,7 @@ impl RateLimiter {
     /// Return whether `config` has the same bulkhead concurrency cap as this limiter.
     pub fn matches_concurrency(&self, config: &RateLimitConfig) -> bool {
         let state = lock_bucket(&self.bucket);
-        state.max_concurrency == config.max_concurrency.max(1)
+        state.max_concurrency == clamped_concurrency(config)
     }
 
     /// Update rate/burst pacing parameters in place without resetting reserved slots or concurrency.

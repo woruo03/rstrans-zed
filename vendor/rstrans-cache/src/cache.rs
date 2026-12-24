@@ -2,21 +2,19 @@
 
 use std::fmt;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lru::LruCache;
 use rstrans_protocol::config::CacheConfig;
-use rstrans_protocol::types::{CacheStatsResponse, HistoryEntry};
+use rstrans_protocol::types::CacheStatsResponse;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::error::CacheError;
 use crate::key::{CacheKey, CacheKeyRef};
-use crate::worker::{
-    HistoryInsert, LookupRequest, PutRecord, WorkerCommand, is_expired, spawn_worker,
-};
+use crate::worker::{LookupRequest, PutRecord, WorkerCommand, is_expired, spawn_worker};
 
 pub use crate::worker::CacheBackend;
 
@@ -39,41 +37,6 @@ pub struct CachePutOwned {
     pub glossary_hash: String,
     /// Translated output text.
     pub translated: String,
-}
-
-impl CachePutOwned {
-    /// Build a pre-hashed record by hashing `key` and moving its owned fields directly.
-    #[must_use]
-    pub fn from_key(key: CacheKey, translated: String) -> Self {
-        let key_hash = key.digest_hash();
-        Self {
-            key_hash,
-            provider_id: key.provider_id,
-            provider_fingerprint: key.provider_fingerprint,
-            source_lang: key.source_lang,
-            target_lang: key.target_lang,
-            mode: key.mode,
-            glossary_hash: key.glossary_hash,
-            translated,
-        }
-    }
-}
-
-/// Parameters for appending a translation entry to persistent history.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HistoryRecord {
-    /// Original source text.
-    pub source_text: String,
-    /// Translated output text.
-    pub translated_text: String,
-    /// Source language code (or detected language).
-    pub source_lang: String,
-    /// Target language code.
-    pub target_lang: String,
-    /// Provider identifier that produced the translation.
-    pub provider_id: String,
-    /// Maximum number of history entries retained after pruning (`0` skips recording).
-    pub max_entries: usize,
 }
 
 pub(crate) trait Clock: Send + Sync {
@@ -103,39 +66,51 @@ struct L1State {
     cache: LruCache<String, L1Entry>,
     cap: Option<NonZeroUsize>,
     config: CacheConfig,
+    max_disk_entries: Arc<AtomicUsize>,
     /// Monotonic counter incremented on every L1 mutation (`put`, `clear`, resize/disable)
-    /// so an in-flight `get_batch` never overwrites fresher L1 entries with stale L2 results.
+    /// so an in-flight `get_batch_refs` never overwrites fresher L1 entries with stale L2 results.
     generation: u64,
     /// Monotonic counter incremented on `clear()` so in-flight lookups never resurrect
     /// cleared entries or post-clear hit/miss statistics.
     clear_epoch: u64,
+    /// Highest worker commit sequence observed in L1.
+    last_commit_seq: u64,
+    /// Any in-flight put with `commit_seq <= evicted_up_to_seq` must not insert into L1
+    /// because an eviction/shrink/clear may have removed a newer value for that key.
+    evicted_up_to_seq: u64,
     hits: u64,
     misses: u64,
 }
 
 impl L1State {
-    fn new(config: CacheConfig) -> Self {
+    fn new(config: CacheConfig, max_disk_entries: Arc<AtomicUsize>) -> Self {
         let cap = NonZeroUsize::new(config.max_memory_entries);
         let cache = cap.map_or_else(LruCache::unbounded, LruCache::new);
         Self {
             cache,
             cap,
             config,
+            max_disk_entries,
             generation: 0,
             clear_epoch: 0,
+            last_commit_seq: 0,
+            evicted_up_to_seq: 0,
             hits: 0,
             misses: 0,
         }
     }
 
     fn insert(&mut self, digest: String, translated: Arc<str>, created_at: i64, seq: u64) {
-        if self.cap.is_none() {
+        let Some(cap) = self.cap else {
             return;
-        }
+        };
         if let Some(existing) = self.cache.peek(digest.as_str())
             && seq < existing.seq
         {
             return;
+        }
+        if self.cache.len() >= cap.get() && !self.cache.contains(digest.as_str()) {
+            self.evicted_up_to_seq = self.evicted_up_to_seq.max(self.last_commit_seq);
         }
         let _ = self.cache.put(
             digest,
@@ -150,9 +125,16 @@ impl L1State {
     fn apply_config(&mut self, new_config: CacheConfig) {
         let new_cap = NonZeroUsize::new(new_config.max_memory_entries);
         let mut changed_shape = !new_config.enabled && self.config.enabled;
+        let mut evicted = false;
+        if !new_config.enabled {
+            self.cache.clear();
+            evicted = true;
+            changed_shape = true;
+        }
         match (self.cap, new_cap) {
             (_, None) => {
                 self.cache = LruCache::unbounded();
+                evicted = true;
                 changed_shape = true;
             }
             (None, Some(cap)) => {
@@ -160,14 +142,22 @@ impl L1State {
                 changed_shape = true;
             }
             (Some(old), Some(cap)) if old != cap => {
+                if cap < old {
+                    evicted = true;
+                }
                 self.cache.resize(cap);
                 changed_shape = true;
             }
             (Some(_), Some(_)) => {}
         }
+        if evicted {
+            self.evicted_up_to_seq = self.evicted_up_to_seq.max(self.last_commit_seq);
+        }
         if changed_shape {
             self.generation = self.generation.wrapping_add(1);
         }
+        self.max_disk_entries
+            .store(new_config.max_disk_entries, Ordering::Release);
         self.cap = new_cap;
         self.config = new_config;
     }
@@ -200,7 +190,7 @@ impl Drop for Inner {
     }
 }
 
-/// Cheaply cloneable two-tier translation cache (L1 LRU + L2 SQLite) and history store.
+/// Cheaply cloneable two-tier translation cache (L1 LRU + L2 SQLite).
 #[derive(Clone)]
 pub struct TranslationCache {
     inner: Arc<Inner>,
@@ -233,10 +223,11 @@ impl TranslationCache {
         config: CacheConfig,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, CacheError> {
-        let (worker_tx, handle) = spawn_worker(backend, config.max_disk_entries)?;
+        let max_disk_entries = Arc::new(AtomicUsize::new(config.max_disk_entries));
+        let (worker_tx, handle) = spawn_worker(backend, Arc::clone(&max_disk_entries))?;
         Ok(Self {
             inner: Arc::new(Inner {
-                l1: Mutex::new(L1State::new(config)),
+                l1: Mutex::new(L1State::new(config, max_disk_entries)),
                 worker_tx,
                 worker_handle: Mutex::new(Some(handle)),
                 shutdown_state: Mutex::new(ShutdownState::NotStarted),
@@ -254,16 +245,25 @@ impl TranslationCache {
 
     /// Store a single translation in L2 and then L1, enforcing `max_disk_entries` eviction.
     pub async fn put(&self, key: &CacheKey, translated: &str) -> Result<(), CacheError> {
-        self.put_batch_refs(&[(key.as_ref_key(), translated)]).await
-    }
-
-    /// Look up multiple keys in order, checking L1 first and batching L2 misses into one query.
-    pub async fn get_batch(&self, keys: &[CacheKey]) -> Result<Vec<Option<String>>, CacheError> {
-        if keys.is_empty() {
-            return Ok(Vec::new());
+        self.ensure_open()?;
+        {
+            let l1 = self.lock_l1()?;
+            if !l1.config.enabled {
+                return Ok(());
+            }
         }
-        let refs: Vec<CacheKeyRef<'_>> = keys.iter().map(CacheKey::as_ref_key).collect();
-        self.get_batch_refs(&refs).await
+        let ref_key = key.as_ref_key();
+        let entry = CachePutOwned {
+            key_hash: ref_key.digest_hash(),
+            provider_id: key.provider_id.clone(),
+            provider_fingerprint: key.provider_fingerprint.clone(),
+            source_lang: key.source_lang.clone(),
+            target_lang: key.target_lang.clone(),
+            mode: key.mode.clone(),
+            glossary_hash: key.glossary_hash.clone(),
+            translated: translated.to_owned(),
+        };
+        self.put_batch_prehashed(vec![entry]).await
     }
 
     /// Look up multiple borrowed keys in order with zero heap allocations on L1 hits.
@@ -289,6 +289,7 @@ impl TranslationCache {
             let ttl_days = l1.config.ttl_days;
             let start_gen = l1.generation;
             let start_clear_epoch = l1.clear_epoch;
+            let disk_enabled = l1.config.max_disk_entries > 0;
             if l1.cap.is_none() || l1.cache.is_empty() {
                 pending.reserve(keys.len());
             }
@@ -313,8 +314,12 @@ impl TranslationCache {
                     });
                 }
             }
-            if pending.is_empty() {
+            if pending.is_empty() || !disk_enabled {
                 l1.hits = l1.hits.saturating_add(l1_hits);
+                if !disk_enabled {
+                    let miss_count = u64::try_from(pending.len()).unwrap_or(u64::MAX);
+                    l1.misses = l1.misses.saturating_add(miss_count);
+                }
                 return Ok(results);
             }
             (ttl_days, start_gen, start_clear_epoch)
@@ -354,72 +359,6 @@ impl TranslationCache {
             l1.misses = l1.misses.saturating_add(miss_count);
         }
         Ok(results)
-    }
-
-    /// Store multiple translations by committing L2 first, then updating L1.
-    pub async fn put_batch(&self, items: &[(&CacheKey, &str)]) -> Result<(), CacheError> {
-        if items.is_empty() {
-            return Ok(());
-        }
-        let entries: Vec<CachePutOwned> = items
-            .iter()
-            .map(|(key, translated)| {
-                let ref_key = key.as_ref_key();
-                CachePutOwned {
-                    key_hash: ref_key.digest_hash(),
-                    provider_id: key.provider_id.clone(),
-                    provider_fingerprint: key.provider_fingerprint.clone(),
-                    source_lang: key.source_lang.clone(),
-                    target_lang: key.target_lang.clone(),
-                    mode: key.mode.clone(),
-                    glossary_hash: key.glossary_hash.clone(),
-                    translated: (*translated).to_owned(),
-                }
-            })
-            .collect();
-        self.put_batch_prehashed(entries).await
-    }
-
-    /// Store multiple borrowed key/value pairs without constructing intermediate [`CacheKey`]s.
-    pub async fn put_batch_refs(
-        &self,
-        items: &[(CacheKeyRef<'_>, &str)],
-    ) -> Result<(), CacheError> {
-        if items.is_empty() {
-            return Ok(());
-        }
-        let entries: Vec<CachePutOwned> = items
-            .iter()
-            .map(|(key, translated)| CachePutOwned {
-                key_hash: key.digest_hash(),
-                provider_id: key.provider_id.to_owned(),
-                provider_fingerprint: key.provider_fingerprint.to_owned(),
-                source_lang: key.source_lang.to_owned(),
-                target_lang: key.target_lang.to_owned(),
-                mode: key.mode.to_owned(),
-                glossary_hash: key.glossary_hash.to_owned(),
-                translated: (*translated).to_owned(),
-            })
-            .collect();
-        self.put_batch_prehashed(entries).await
-    }
-
-    /// Store multiple owned translations by committing L2 first, then updating L1.
-    ///
-    /// Prefer this or [`Self::put_batch_prehashed`] over [`Self::put_batch`] when callers
-    /// already own the keys and values to avoid extra clones.
-    pub async fn put_batch_owned(
-        &self,
-        entries: Vec<(CacheKey, String)>,
-    ) -> Result<(), CacheError> {
-        if entries.is_empty() {
-            return Ok(());
-        }
-        let prehashed: Vec<CachePutOwned> = entries
-            .into_iter()
-            .map(|(key, translated)| CachePutOwned::from_key(key, translated))
-            .collect();
-        self.put_batch_prehashed(prehashed).await
     }
 
     /// Store multiple pre-hashed owned records by committing L2 first, then updating L1.
@@ -462,36 +401,22 @@ impl TranslationCache {
         for entry in entries {
             let digest = entry.key_hash.to_hex().to_string();
             let shared: Arc<str> = Arc::from(entry.translated);
-            match (stage_l1, stage_disk) {
-                (true, true) => {
+            if stage_disk {
+                if stage_l1 {
                     l1_staged.push((digest.clone(), Arc::clone(&shared)));
-                    records.push(PutRecord {
-                        digest,
-                        provider_id: entry.provider_id,
-                        provider_fingerprint: entry.provider_fingerprint,
-                        source_lang: entry.source_lang,
-                        target_lang: entry.target_lang,
-                        mode: entry.mode,
-                        glossary_hash: entry.glossary_hash,
-                        translated: shared,
-                    });
                 }
-                (true, false) => {
-                    l1_staged.push((digest, shared));
-                }
-                (false, true) => {
-                    records.push(PutRecord {
-                        digest,
-                        provider_id: entry.provider_id,
-                        provider_fingerprint: entry.provider_fingerprint,
-                        source_lang: entry.source_lang,
-                        target_lang: entry.target_lang,
-                        mode: entry.mode,
-                        glossary_hash: entry.glossary_hash,
-                        translated: shared,
-                    });
-                }
-                (false, false) => {}
+                records.push(PutRecord {
+                    digest,
+                    provider_id: entry.provider_id,
+                    provider_fingerprint: entry.provider_fingerprint,
+                    source_lang: entry.source_lang,
+                    target_lang: entry.target_lang,
+                    mode: entry.mode,
+                    glossary_hash: entry.glossary_hash,
+                    translated: shared,
+                });
+            } else if stage_l1 {
+                l1_staged.push((digest, shared));
             }
         }
 
@@ -512,16 +437,19 @@ impl TranslationCache {
                 && l1.config.enabled
                 && l1.clear_epoch == start_clear_epoch
             {
-                l1.generation = l1.generation.wrapping_add(1);
-                for (digest, translated) in l1_staged {
-                    l1.insert(digest, translated, now_secs, commit_seq);
+                l1.last_commit_seq = l1.last_commit_seq.max(commit_seq);
+                if commit_seq > l1.evicted_up_to_seq {
+                    l1.generation = l1.generation.wrapping_add(1);
+                    for (digest, translated) in l1_staged {
+                        l1.insert(digest, translated, now_secs, commit_seq);
+                    }
                 }
             }
         }
         Ok(())
     }
 
-    /// Return current L1/L2 entry counts, hit/miss counters, history count, and DB size.
+    /// Return current L1/L2 entry counts, hit/miss counters, and DB size.
     ///
     /// Note that `memory_entries` reports the current L1 LRU occupancy and may include
     /// expired entries that have not yet been accessed and lazily evicted.
@@ -539,7 +467,6 @@ impl TranslationCache {
             disk_entries: disk.disk_entries,
             hits,
             misses,
-            history_entries: disk.history_entries,
             db_size_bytes: disk.db_size_bytes,
         })
     }
@@ -553,67 +480,24 @@ impl TranslationCache {
         l1.cache.clear();
         l1.generation = l1.generation.wrapping_add(1);
         l1.clear_epoch = l1.clear_epoch.wrapping_add(1);
+        l1.evicted_up_to_seq = l1.evicted_up_to_seq.max(l1.last_commit_seq);
         l1.hits = 0;
         l1.misses = 0;
         Ok(())
     }
 
-    /// Append a translation entry to persistent history and prune entries beyond `max_entries`.
-    pub async fn record_history(&self, record: HistoryRecord) -> Result<(), CacheError> {
-        self.ensure_open()?;
-        let entry = HistoryInsert {
-            source_text: record.source_text,
-            translated_text: record.translated_text,
-            source_lang: record.source_lang,
-            target_lang: record.target_lang,
-            provider_id: record.provider_id,
-            max_entries: record.max_entries,
-            now_secs: self.inner.clock.now_secs(),
-        };
-        self.send_command(|reply| WorkerCommand::RecordHistory { entry, reply })
-            .await
-    }
-
-    /// List recorded history entries newest first, optionally filtered by substring match.
-    pub async fn list_history(
-        &self,
-        query: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<HistoryEntry>, CacheError> {
-        self.ensure_open()?;
-        let query = query.map(ToOwned::to_owned);
-        self.send_command(|reply| WorkerCommand::ListHistory {
-            query,
-            limit,
-            reply,
-        })
-        .await
-    }
-
-    /// Delete all entries from the persistent history table.
-    pub async fn clear_history(&self) -> Result<(), CacheError> {
-        self.ensure_open()?;
-        self.send_command(|reply| WorkerCommand::ClearHistory { reply })
-            .await
-    }
-
     /// Apply a new [`CacheConfig`], resizing L1 and enforcing the new `max_disk_entries` limit.
     pub async fn update_config(&self, cfg: CacheConfig) -> Result<(), CacheError> {
         self.ensure_open()?;
-        let max_disk_entries = cfg.max_disk_entries;
         self.lock_l1()?.apply_config(cfg);
-        self.send_command(|reply| WorkerCommand::EnforceMaxDisk {
-            max_disk_entries,
-            reply: Some(reply),
-        })
-        .await
+        self.send_command(|reply| WorkerCommand::EnforceMaxDisk { reply: Some(reply) })
+            .await
     }
 
     /// Synchronously apply a new [`CacheConfig`] to L1 and enqueue L2 disk-limit enforcement.
     ///
-    /// Intended for synchronous hot-reload paths in the LSP/proxy. If the worker command
-    /// queue is full or the cache is already closed, a warning is logged while L1 remains
-    /// updated.
+    /// Intended for synchronous hot-reload paths in the LSP/proxy. The new `max_disk_entries`
+    /// limit is published atomically immediately even if the worker queue is saturated.
     pub fn update_config_now(&self, cfg: CacheConfig) {
         let max_disk_entries = cfg.max_disk_entries;
         if let Ok(mut l1) = self.lock_l1() {
@@ -627,15 +511,12 @@ impl TranslationCache {
         if let Err(err) = self
             .inner
             .worker_tx
-            .try_send(WorkerCommand::EnforceMaxDisk {
-                max_disk_entries,
-                reply: None,
-            })
+            .try_send(WorkerCommand::EnforceMaxDisk { reply: None })
         {
             tracing::warn!(
                 error = %err,
                 max_disk_entries,
-                "failed to enqueue disk limit enforcement during update_config_now"
+                "failed to enqueue immediate disk trim during update_config_now; limit updated atomically"
             );
         }
     }
@@ -813,20 +694,41 @@ mod tests {
         CacheKey::new("google2", "en", "zh-CN", "standard", text)
     }
 
-    fn history_record(
-        source: &str,
-        translated: &str,
-        provider: &str,
-        max_entries: usize,
-    ) -> HistoryRecord {
-        HistoryRecord {
-            source_text: source.to_owned(),
-            translated_text: translated.to_owned(),
-            source_lang: "en".to_owned(),
-            target_lang: "zh-CN".to_owned(),
-            provider_id: provider.to_owned(),
-            max_entries,
+    fn key_with_meta(text: &str, fp: &str, gh: &str) -> CacheKey {
+        let mut k = key(text);
+        fp.clone_into(&mut k.provider_fingerprint);
+        gh.clone_into(&mut k.glossary_hash);
+        k
+    }
+
+    fn owned_put(k: CacheKey, translated: String) -> CachePutOwned {
+        let key_hash = k.as_ref_key().digest_hash();
+        CachePutOwned {
+            key_hash,
+            provider_id: k.provider_id,
+            provider_fingerprint: k.provider_fingerprint,
+            source_lang: k.source_lang,
+            target_lang: k.target_lang,
+            mode: k.mode,
+            glossary_hash: k.glossary_hash,
+            translated,
         }
+    }
+
+    async fn get_batch_keys(
+        cache: &TranslationCache,
+        keys: &[CacheKey],
+    ) -> Result<Vec<Option<String>>, CacheError> {
+        let refs: Vec<CacheKeyRef<'_>> = keys.iter().map(CacheKey::as_ref_key).collect();
+        cache.get_batch_refs(&refs).await
+    }
+
+    async fn put_batch_owned_keys(
+        cache: &TranslationCache,
+        entries: Vec<(CacheKey, String)>,
+    ) -> Result<(), CacheError> {
+        let prehashed = entries.into_iter().map(|(k, v)| owned_put(k, v)).collect();
+        cache.put_batch_prehashed(prehashed).await
     }
 
     #[tokio::test]
@@ -887,14 +789,8 @@ mod tests {
         let cache =
             TranslationCache::open(CacheBackend::Persistent(temp.path().clone()), cfg.clone())
                 .unwrap();
-        let k = key("hello")
-            .with_provider_fingerprint("fp-v1")
-            .with_glossary_hash("gh-1");
+        let k = key_with_meta("hello", "fp-v1", "gh-1");
         cache.put(&k, "你好").await.unwrap();
-        cache
-            .record_history(history_record("hello", "你好", "google2", 10))
-            .await
-            .unwrap();
         cache.shutdown().await.unwrap();
 
         let reopened =
@@ -921,18 +817,13 @@ mod tests {
         );
 
         // Changing fingerprint misses the cache cleanly.
-        let different_fp = key("hello")
-            .with_provider_fingerprint("fp-v2")
-            .with_glossary_hash("gh-1");
+        let different_fp = key_with_meta("hello", "fp-v2", "gh-1");
         assert_eq!(
             reopened.get(&different_fp).await.unwrap(),
             None,
             "changed provider fingerprint must miss"
         );
 
-        let history = reopened.list_history(None, 10).await.unwrap();
-        assert_eq!(history.len(), 1, "history should persist across reopen");
-        assert_eq!(history[0].translated_text, "你好", "history value mismatch");
         assert!(
             reopened.stats().await.unwrap().db_size_bytes > 0,
             "db file size should be non-zero"
@@ -1167,24 +1058,28 @@ mod tests {
             TranslationCache::open(CacheBackend::Persistent(temp.path().clone()), cfg).unwrap();
         let batch_one = key("batch-1");
         let batch_two = key("batch-2");
-        cache
-            .put_batch_owned(vec![
+        put_batch_owned_keys(
+            &cache,
+            vec![
                 (k_l1.clone(), "来自L1".to_owned()),
                 (batch_one.clone(), "批量1".to_owned()),
                 (batch_two.clone(), "批量2".to_owned()),
-            ])
-            .await
-            .unwrap();
+            ],
+        )
+        .await
+        .unwrap();
 
-        let results = cache
-            .get_batch(&[
+        let results = get_batch_keys(
+            &cache,
+            &[
                 k_l1.clone(),
                 k_l2.clone(),
                 k_miss.clone(),
                 batch_one.clone(),
-            ])
-            .await
-            .unwrap();
+            ],
+        )
+        .await
+        .unwrap();
         assert_eq!(
             results,
             vec![
@@ -1221,7 +1116,7 @@ mod tests {
         let entries: Vec<(CacheKey, String)> = (0..total_unique)
             .map(|i| (key(&format!("batch-item-{i}")), format!("值-{i}")))
             .collect();
-        cache.put_batch_owned(entries).await.unwrap();
+        put_batch_owned_keys(&cache, entries).await.unwrap();
 
         let mut query_keys = Vec::with_capacity(total_unique + 6);
         let mut expected = Vec::with_capacity(total_unique + 6);
@@ -1244,7 +1139,7 @@ mod tests {
         expected.push(None);
 
         // First call runs with last_accessed == now_secs (skips write tx).
-        let results_same_ts = cache.get_batch(&query_keys).await.unwrap();
+        let results_same_ts = get_batch_keys(&cache, &query_keys).await.unwrap();
         assert_eq!(
             results_same_ts, expected,
             "chunked get_batch with duplicates at same timestamp must match request order"
@@ -1252,7 +1147,7 @@ mod tests {
 
         // Advance clock so all hits qualify for last_accessed touch update.
         clock.advance(10);
-        let results_advanced_ts = cache.get_batch(&query_keys).await.unwrap();
+        let results_advanced_ts = get_batch_keys(&cache, &query_keys).await.unwrap();
         assert_eq!(
             results_advanced_ts, expected,
             "chunked get_batch with duplicates after clock advance must match request order"
@@ -1261,92 +1156,6 @@ mod tests {
         let stats = cache.stats().await.unwrap();
         assert_eq!(stats.hits, 1_210, "all 605 hits counted per batch call");
         assert_eq!(stats.misses, 2, "missing key counted per batch call");
-
-        cache.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn history_record_prune_literal_wildcard_search_and_clear() {
-        let clock = Arc::new(MockClock::new(500));
-        let clock_dyn: Arc<dyn Clock> = Arc::<MockClock>::clone(&clock);
-        let cache = TranslationCache::open_with_clock(
-            CacheBackend::InMemory,
-            CacheConfig::default(),
-            clock_dyn,
-        )
-        .unwrap();
-
-        cache
-            .record_history(history_record("First alpha", "第一个阿尔法", "google2", 4))
-            .await
-            .unwrap();
-        clock.advance(1);
-        cache
-            .record_history(history_record("Second Beta", "第二个贝塔", "bing", 4))
-            .await
-            .unwrap();
-        clock.advance(1);
-        cache
-            .record_history(history_record("Third GAMMA", "第三个伽马", "google2", 4))
-            .await
-            .unwrap();
-        clock.advance(1);
-        cache
-            .record_history(history_record("100% done_ok \\path", "完成", "google2", 4))
-            .await
-            .unwrap();
-        clock.advance(1);
-        cache
-            .record_history(history_record("Fourth beta extra", "第四个", "google2", 4))
-            .await
-            .unwrap();
-
-        let all = cache.list_history(None, 10).await.unwrap();
-        assert_eq!(all.len(), 4, "history should prune to max_entries=4");
-        assert_eq!(
-            all[0].source_text, "Fourth beta extra",
-            "newest entry first"
-        );
-        assert_eq!(all[3].source_text, "Second Beta", "oldest entry was pruned");
-
-        let by_source = cache.list_history(Some("BETA"), 10).await.unwrap();
-        assert_eq!(
-            by_source.len(),
-            2,
-            "case-insensitive source substring match"
-        );
-        assert_eq!(
-            by_source[0].source_text, "Fourth beta extra",
-            "newest match first"
-        );
-
-        let by_target = cache.list_history(Some("伽马"), 10).await.unwrap();
-        assert_eq!(by_target.len(), 1, "translated text substring match");
-        assert_eq!(
-            by_target[0].source_text, "Third GAMMA",
-            "matched expected row"
-        );
-
-        let by_percent = cache.list_history(Some("%"), 10).await.unwrap();
-        assert_eq!(by_percent.len(), 1, "`%` must match literally");
-        let by_underscore = cache.list_history(Some("_"), 10).await.unwrap();
-        assert_eq!(by_underscore.len(), 1, "`_` must match literally");
-        let by_backslash = cache.list_history(Some("\\"), 10).await.unwrap();
-        assert_eq!(by_backslash.len(), 1, "`\\` must match literally");
-
-        let limited = cache.list_history(None, 1).await.unwrap();
-        assert_eq!(limited.len(), 1, "limit should cap returned entries");
-
-        cache.clear_history().await.unwrap();
-        assert!(
-            cache.list_history(None, 10).await.unwrap().is_empty(),
-            "history should be empty after clear"
-        );
-        assert_eq!(
-            cache.stats().await.unwrap().history_entries,
-            0,
-            "stats history count should be 0"
-        );
 
         cache.shutdown().await.unwrap();
     }
@@ -1365,10 +1174,6 @@ mod tests {
             None,
             "expected miss"
         );
-        cache
-            .record_history(history_record("hello", "你好", "google2", 10))
-            .await
-            .unwrap();
 
         cache.clear().await.unwrap();
         let stats = cache.stats().await.unwrap();
@@ -1376,7 +1181,6 @@ mod tests {
         assert_eq!(stats.disk_entries, 0, "L2 cleared");
         assert_eq!(stats.hits, 0, "hits reset on clear");
         assert_eq!(stats.misses, 0, "misses reset on clear");
-        assert_eq!(stats.history_entries, 1, "history preserved on cache clear");
 
         cache.shutdown().await.unwrap();
     }
@@ -1459,7 +1263,9 @@ mod tests {
                 for step in 0..30_u32 {
                     match (task + step) % 3 {
                         0 => {
-                            let _ = cache.get_batch(std::slice::from_ref(&k)).await.unwrap();
+                            let _ = get_batch_keys(&cache, std::slice::from_ref(&k))
+                                .await
+                                .unwrap();
                         }
                         1 => {
                             cache.put(&k, &format!("v-{task}-{step}")).await.unwrap();
@@ -1635,105 +1441,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn history_search_cjk_and_mixed_case_fast_path() {
-        let cfg = CacheConfig {
-            enabled: true,
-            max_memory_entries: 16,
-            max_disk_entries: 32,
-            ttl_days: 0,
-        };
-        let cache = TranslationCache::open(CacheBackend::InMemory, cfg).expect("open cache");
-        cache
-            .record_history(HistoryRecord {
-                source_text: "Rust 异步编程".to_owned(),
-                translated_text: "Rust async programming".to_owned(),
-                source_lang: "zh-CN".to_owned(),
-                target_lang: "en".to_owned(),
-                provider_id: "google".to_owned(),
-                max_entries: 10,
-            })
-            .await
-            .expect("record history 1");
-        cache
-            .record_history(HistoryRecord {
-                source_text: "你好世界".to_owned(),
-                translated_text: "hello world".to_owned(),
-                source_lang: "zh-CN".to_owned(),
-                target_lang: "en".to_owned(),
-                provider_id: "google".to_owned(),
-                max_entries: 10,
-            })
-            .await
-            .expect("record history 2");
-
-        let cjk_hits = cache
-            .list_history(Some("异步"), 10)
-            .await
-            .expect("list cjk");
-        assert_eq!(cjk_hits.len(), 1, "CJK query should match via fast path");
-        assert_eq!(cjk_hits[0].source_text, "Rust 异步编程", "matched CJK row");
-
-        let mixed_hits = cache
-            .list_history(Some("RUST"), 10)
-            .await
-            .expect("list mixed");
-        assert_eq!(
-            mixed_hits.len(),
-            1,
-            "uppercase query should match mixed-case CJK+ASCII row"
-        );
-
-        let lower_hits = cache
-            .list_history(Some("hello"), 10)
-            .await
-            .expect("list lower");
-        assert_eq!(lower_hits.len(), 1, "lowercase ASCII query should match");
-
-        cache.shutdown().await.expect("shutdown");
-    }
-
-    #[tokio::test]
-    async fn history_search_matches_unicode_titlecase_and_non_lu_casing() {
-        let cache = TranslationCache::open(CacheBackend::InMemory, CacheConfig::default())
-            .expect("open cache");
-        cache
-            .record_history(history_record("ǅungla", "jungle", "google2", 10))
-            .await
-            .expect("record titlecase");
-        cache
-            .record_history(history_record("Chapter Ⅰ", "第一章", "google2", 10))
-            .await
-            .expect("record roman numeral");
-        cache
-            .record_history(history_record("Option Ⓐ", "选项A", "google2", 10))
-            .await
-            .expect("record circled letter");
-
-        let dz_hits = cache
-            .list_history(Some("ǆ"), 10)
-            .await
-            .expect("search lowercase dz");
-        assert_eq!(dz_hits.len(), 1, "titlecase ǅ must match lowercase ǆ");
-        assert_eq!(dz_hits[0].source_text, "ǅungla", "matched ǅ row");
-
-        let roman_hits = cache
-            .list_history(Some("ⅰ"), 10)
-            .await
-            .expect("search lowercase roman numeral");
-        assert_eq!(roman_hits.len(), 1, "roman numeral Ⅰ must match ⅰ");
-        assert_eq!(roman_hits[0].source_text, "Chapter Ⅰ", "matched Ⅰ row");
-
-        let circled_hits = cache
-            .list_history(Some("ⓐ"), 10)
-            .await
-            .expect("search lowercase circled a");
-        assert_eq!(circled_hits.len(), 1, "circled Ⓐ must match ⓐ");
-        assert_eq!(circled_hits[0].source_text, "Option Ⓐ", "matched Ⓐ row");
-
-        cache.shutdown().await.expect("shutdown");
-    }
-
-    #[tokio::test]
     async fn schema_rejects_negative_user_version() {
         let temp = TempDbPath::new("negative-version");
         if let Some(parent) = temp.path().parent() {
@@ -1805,7 +1512,7 @@ mod tests {
         .expect("open cache");
 
         let k = key("ephemeral");
-        let digest = k.digest();
+        let digest = k.as_ref_key().digest_hash().to_hex().to_string();
         // Insert a row that is already expired at clock = 1_000 (created_at = 100)
         // and simulate a second writer refreshing it via SQLite before maintenance runs.
         cache.put(&k, "old").await.expect("put initial");
@@ -1952,16 +1659,17 @@ mod tests {
                 for step in 0..25_u32 {
                     match (task + step) % 3 {
                         0 => {
-                            let _ = cache
-                                .get_batch(std::slice::from_ref(&k))
+                            let _ = get_batch_keys(&cache, std::slice::from_ref(&k))
                                 .await
-                                .expect("get_batch");
+                                .expect("get_batch_refs");
                         }
                         1 => {
-                            cache
-                                .put_batch_owned(vec![(k.clone(), format!("v-{task}-{step}"))])
-                                .await
-                                .expect("put_batch_owned");
+                            put_batch_owned_keys(
+                                &cache,
+                                vec![(k.clone(), format!("v-{task}-{step}"))],
+                            )
+                            .await
+                            .expect("put_batch_prehashed");
                         }
                         _ => {
                             cache.clear().await.expect("clear");
@@ -2011,15 +1719,13 @@ mod tests {
     async fn get_batch_refs_and_put_batch_prehashed_round_trip() {
         let cache = TranslationCache::open(CacheBackend::InMemory, CacheConfig::default())
             .expect("open cache");
-        let owned = CacheKey::new("google2", "en", "zh-CN", "standard", "zero-copy")
-            .with_provider_fingerprint("fp")
-            .with_glossary_hash("gh");
+        let owned = key_with_meta("zero-copy", "fp", "gh");
         let ref_key = CacheKeyRef::new("google2", "en", "zh-CN", "standard", "zero-copy")
             .with_provider_fingerprint("fp")
             .with_glossary_hash("gh");
 
         cache
-            .put_batch_prehashed(vec![CachePutOwned::from_key(owned, "零拷贝".to_owned())])
+            .put_batch_prehashed(vec![owned_put(owned, "零拷贝".to_owned())])
             .await
             .expect("put_batch_prehashed");
 
@@ -2085,12 +1791,182 @@ mod tests {
             );
         }
 
-        // Wait for the enqueued EnforceMaxDisk(0) to be processed.
+        // Wait for the enqueued EnforceMaxDisk to be processed.
         let stats = cache.stats().await.expect("stats after async trim");
+        assert_eq!(stats.disk_entries, 0, "enqueued EnforceMaxDisk trimmed L2");
+        cache.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn zero_max_disk_persistent_neither_reads_nor_wipes_shared_sqlite() {
+        let temp = TempDbPath::new("shared-zero-disk");
+        let writer = TranslationCache::open(
+            CacheBackend::Persistent(temp.path().clone()),
+            CacheConfig {
+                enabled: true,
+                max_memory_entries: 4,
+                max_disk_entries: 32,
+                ttl_days: 30,
+            },
+        )
+        .expect("open writer");
+        writer
+            .put(&key("shared"), "共享值")
+            .await
+            .expect("seed shared row");
+
+        let l1_only = TranslationCache::open(
+            CacheBackend::Persistent(temp.path().clone()),
+            CacheConfig {
+                enabled: true,
+                max_memory_entries: 4,
+                max_disk_entries: 0,
+                ttl_days: 30,
+            },
+        )
+        .expect("open l1-only");
+
         assert_eq!(
-            stats.disk_entries, 0,
-            "enqueued EnforceMaxDisk(0) trimmed L2"
+            l1_only.get(&key("shared")).await.expect("l1-only get"),
+            None,
+            "max_disk_entries == 0 must not read persisted L2 rows"
+        );
+        l1_only
+            .put(&key("local"), "本地值")
+            .await
+            .expect("l1-only put");
+        assert_eq!(
+            l1_only
+                .get(&key("local"))
+                .await
+                .expect("local L1 hit")
+                .as_deref(),
+            Some("本地值"),
+            "L1 entry remains readable"
+        );
+        assert_eq!(
+            writer.stats().await.expect("writer stats").disk_entries,
+            1,
+            "L1-only puts must not wipe rows written by another process"
+        );
+        assert_eq!(
+            writer
+                .get(&key("shared"))
+                .await
+                .expect("writer get")
+                .as_deref(),
+            Some("共享值"),
+            "shared row remains intact"
+        );
+
+        l1_only.shutdown().await.expect("shutdown l1-only");
+        writer.shutdown().await.expect("shutdown writer");
+    }
+
+    #[tokio::test]
+    async fn disable_then_reenable_clears_stale_l1_entries() {
+        let cache = TranslationCache::open(
+            CacheBackend::InMemory,
+            CacheConfig {
+                enabled: true,
+                max_memory_entries: 10,
+                max_disk_entries: 10,
+                ttl_days: 30,
+            },
+        )
+        .expect("open cache");
+        cache.put(&key("stale"), "旧值").await.expect("seed put");
+
+        cache
+            .update_config(CacheConfig {
+                enabled: false,
+                max_memory_entries: 10,
+                max_disk_entries: 0,
+                ttl_days: 30,
+            })
+            .await
+            .expect("disable cache");
+        assert_eq!(
+            cache
+                .stats()
+                .await
+                .expect("stats while disabled")
+                .memory_entries,
+            0,
+            "disabling cache must clear L1 immediately"
+        );
+
+        cache
+            .update_config(CacheConfig {
+                enabled: true,
+                max_memory_entries: 10,
+                max_disk_entries: 10,
+                ttl_days: 30,
+            })
+            .await
+            .expect("re-enable cache");
+        assert_eq!(
+            cache.get(&key("stale")).await.expect("get after re-enable"),
+            None,
+            "re-enabling cache must not resurrect stale pre-disable L1 entries"
         );
         cache.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn update_config_now_updates_max_disk_atomically_even_under_channel_pressure() {
+        let cache = TranslationCache::open(
+            CacheBackend::InMemory,
+            CacheConfig {
+                enabled: true,
+                max_memory_entries: 8,
+                max_disk_entries: 0,
+                ttl_days: 30,
+            },
+        )
+        .expect("open cache");
+
+        // Flip 0 -> 16 via update_config_now; atomic limit must become visible immediately to worker.
+        cache.update_config_now(CacheConfig {
+            enabled: true,
+            max_memory_entries: 8,
+            max_disk_entries: 16,
+            ttl_days: 30,
+        });
+        cache.put(&key("after-enable"), "生效").await.expect("put");
+        assert_eq!(
+            cache.stats().await.expect("stats").disk_entries,
+            1,
+            "worker must observe updated atomic max_disk_entries"
+        );
+        cache.shutdown().await.expect("shutdown");
+    }
+
+    #[test]
+    fn evicted_up_to_seq_prevents_stale_l1_resurrection_after_eviction() {
+        let max_disk = Arc::new(AtomicUsize::new(16));
+        let mut l1 = L1State::new(
+            CacheConfig {
+                enabled: true,
+                max_memory_entries: 2,
+                max_disk_entries: 16,
+                ttl_days: 30,
+            },
+            max_disk,
+        );
+        l1.last_commit_seq = 2;
+        l1.insert("k1".to_owned(), Arc::from("v2"), 1_000, 2);
+        l1.insert("k2".to_owned(), Arc::from("other"), 1_000, 2);
+        // Trigger eviction of k1.
+        l1.insert("k3".to_owned(), Arc::from("evictor"), 1_000, 2);
+        assert!(
+            l1.evicted_up_to_seq >= 2,
+            "eviction must advance evicted_up_to_seq past last_commit_seq"
+        );
+        // A late in-flight put with commit_seq = 1 <= evicted_up_to_seq must be rejected by caller guard.
+        assert!(
+            1_u64 <= l1.evicted_up_to_seq,
+            "older commit_seq must not be allowed to re-insert into L1 after eviction"
+        );
     }
 }

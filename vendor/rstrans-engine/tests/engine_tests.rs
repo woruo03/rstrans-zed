@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 use rstrans_engine::{
     BatchTranslateRequest, BoxFuture, CircuitBreaker, Clock, EngineError, Glossary, NoopStore,
     ProtectionStyle, ProviderEnabled, SkipTargetLang, StoreEntry, StoreKey, TranslationEngine,
-    TranslationStore, TripReason, detect_language, generate_candidates, is_target_language,
-    parse_retry_after, protect, resolve_bidirectional_target, restore,
+    TranslationStore, TripReason, detect_language, is_target_language, parse_retry_after, protect,
+    resolve_bidirectional_target, restore,
 };
 use rstrans_protocol::config::{
-    CircuitBreakerConfig, GlossaryConfig, NamingStyle, ProviderConfig, ProviderType,
-    RateLimitConfig, RuntimeConfig,
+    CircuitBreakerConfig, GlossaryConfig, ProviderConfig, ProviderType, RateLimitConfig,
+    RuntimeConfig,
 };
 use rstrans_protocol::types::CircuitBreakerStateKind;
 use serde_json::json;
@@ -118,7 +118,6 @@ fn google2_cfg(id: &str, base_url: &str) -> ProviderConfig {
         mirror: None,
         base_url: Some(base_url.to_owned()),
         model: None,
-        api_key_secret: None,
         api_key_env: None,
         api_key: Some("test-google2-key".to_owned()),
         rate_limit: Some(fast_rl()),
@@ -135,7 +134,6 @@ fn bing_cfg(id: &str, base_url: &str) -> ProviderConfig {
         mirror: None,
         base_url: Some(base_url.to_owned()),
         model: None,
-        api_key_secret: None,
         api_key_env: None,
         api_key: None,
         rate_limit: Some(fast_rl()),
@@ -152,7 +150,6 @@ fn openai_cfg(id: &str, base_url: &str, api_key: Option<&str>) -> ProviderConfig
         mirror: None,
         base_url: Some(base_url.to_owned()),
         model: Some("test-model".to_owned()),
-        api_key_secret: None,
         api_key_env: None,
         api_key: api_key.map(str::to_owned),
         rate_limit: Some(fast_rl()),
@@ -833,36 +830,6 @@ fn test_protect_and_restore_both_styles() {
     );
 }
 
-// 10. Variable naming strips articles/stop-words and generates all 5 styles deduplicated.
-#[test]
-fn test_naming_strips_stop_words_and_generates_styles() {
-    let styles = NamingStyle::default_styles();
-    let candidates = generate_candidates("the getUserID of the HTTP server!", &styles);
-    let names: Vec<(&NamingStyle, &str)> = candidates
-        .iter()
-        .map(|c| (&c.style, c.name.as_str()))
-        .collect();
-    assert_eq!(
-        names,
-        vec![
-            (&NamingStyle::CamelCase, "getUserIdHttpServer"),
-            (&NamingStyle::PascalCase, "GetUserIdHttpServer"),
-            (&NamingStyle::SnakeCase, "get_user_id_http_server"),
-            (&NamingStyle::ScreamingSnakeCase, "GET_USER_ID_HTTP_SERVER"),
-            (&NamingStyle::KebabCase, "get-user-id-http-server"),
-        ],
-        "unexpected multi-word naming candidates"
-    );
-
-    // Single word deduplicates identical camel/snake/kebab results.
-    let single = generate_candidates("the user", &styles);
-    assert_eq!(
-        single.len(),
-        3,
-        "single word should deduplicate to user / User / USER, got {single:?}"
-    );
-}
-
 // 11. OpenAI batch JSON parsing + mismatch fallback + glossary prompt injection.
 #[tokio::test]
 async fn test_openai_batch_json_fallback_and_glossary_prompt() {
@@ -1021,7 +988,6 @@ async fn test_google_single_flight_and_selective_config_reset() {
         mirror: None,
         base_url: Some(g_srv.uri()),
         model: None,
-        api_key_secret: None,
         api_key_env: None,
         api_key: None,
         rate_limit: Some(fast_rl()),
@@ -1901,43 +1867,6 @@ async fn test_store_get_batch_error_degrades_gracefully() {
     assert_eq!(res.text, "降级成功", "live translation mismatch");
 }
 
-// Regression (ENG-09 + DP-15): test_providers returns Result, honors cancel, and trips breaker on 429.
-#[tokio::test]
-async fn test_providers_honors_cancel_and_trips_breaker_on_429() {
-    let srv = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/v1/translateHtml"))
-        .respond_with(ResponseTemplate::new(429))
-        .expect(1)
-        .mount(&srv)
-        .await;
-
-    let engine = TranslationEngine::new(
-        base_config(vec![google2_cfg("google2", &srv.uri())]),
-        Arc::new(NoopStore),
-    )
-    .unwrap();
-
-    let cancelled = CancellationToken::new();
-    cancelled.cancel();
-    let cancel_err = engine.test_providers(cancelled).await.unwrap_err();
-    assert!(
-        matches!(cancel_err, EngineError::Cancelled),
-        "pre-cancelled test_providers must return Cancelled, got {cancel_err:?}"
-    );
-
-    let report = engine
-        .test_providers(CancellationToken::new())
-        .await
-        .expect("non-cancelled test_providers returns report");
-    assert!(!report.results[0].ok, "429 probe must report ok=false");
-    assert_eq!(
-        engine.provider_statuses()[0].state,
-        CircuitBreakerStateKind::Open,
-        "429 during test_providers must trip circuit breaker Open"
-    );
-}
-
 // Regression (ENG-10): OpenAI rejects empty and malformed JSON single-item responses.
 #[tokio::test]
 async fn test_openai_rejects_empty_and_malformed_json_responses() {
@@ -2014,7 +1943,6 @@ async fn test_google_rejects_empty_non_string_segments() {
         mirror: None,
         base_url: Some(srv.uri()),
         model: None,
-        api_key_secret: None,
         api_key_env: None,
         api_key: None,
         rate_limit: Some(fast_rl()),
@@ -2266,8 +2194,6 @@ fn test_store_key_isolates_fingerprint_and_mode() {
     };
     let mut other_fp = base.clone();
     other_fp.provider_fingerprint = "fp-model-b".to_owned();
-    let mut other_mode = base.clone();
-    other_mode.mode = rstrans_engine::TranslateMode::VarName;
     let mut diff_case = base.clone();
     diff_case.target_lang = " zh-cn ".to_owned();
 
@@ -2275,11 +2201,6 @@ fn test_store_key_isolates_fingerprint_and_mode() {
         base.blake3_hex(),
         other_fp.blake3_hex(),
         "different provider_fingerprint must yield distinct cache key"
-    );
-    assert_ne!(
-        base.blake3_hex(),
-        other_mode.blake3_hex(),
-        "different TranslateMode must yield distinct cache key"
     );
     assert_eq!(
         base.blake3_hex(),
@@ -2361,12 +2282,6 @@ fn test_status_skips_init_failed_and_glossary_hash_and_naming() {
         g1.hash(),
         g2.hash(),
         "length-prefixed glossary hash must distinguish a=b->c from a->b=c"
-    );
-
-    let candidates = generate_candidates("café menu", &[NamingStyle::CamelCase]);
-    assert_eq!(
-        candidates[0].name, "caféMenu",
-        "accented Latin word must remain intact in naming candidates"
     );
 }
 
@@ -2799,7 +2714,6 @@ async fn test_openai_reasoning_model_and_400_minimal_fallback() {
         base_url: Some(format!("{}/v1", srv.uri())),
         model: Some("o3-mini".to_owned()),
         api_key: Some("sk-test".to_owned()),
-        api_key_secret: None,
         api_key_env: None,
         timeout_ms: None,
         rate_limit: None,
@@ -2857,67 +2771,6 @@ async fn test_store_key_normalizes_bcp47_underscore_and_case() {
         k1.blake3_hex(),
         k2.blake3_hex(),
         "zh-CN and zh_cn must produce identical StoreKey digests"
-    );
-}
-
-#[tokio::test]
-async fn test_providers_success_closes_open_breaker() {
-    let srv = MockServer::start().await;
-    let call_count = Arc::new(AtomicUsize::new(0));
-    let call_count_clone = Arc::clone(&call_count);
-
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(move |_req: &wiremock::Request| {
-            let n = call_count_clone.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                ResponseTemplate::new(429).insert_header("Retry-After", "60")
-            } else {
-                ResponseTemplate::new(200).set_body_json(json!({
-                    "choices": [{"message": {"content": r#"{"translations":["你好世界"]}"#}}]
-                }))
-            }
-        })
-        .mount(&srv)
-        .await;
-
-    let cfg = RuntimeConfig {
-        providers: vec![ProviderConfig {
-            id: "oa".to_owned(),
-            r#type: ProviderType::OpenaiCompatible,
-            enabled: true,
-            mirror: None,
-            base_url: Some(format!("{}/v1", srv.uri())),
-            model: Some("gpt-4o-mini".to_owned()),
-            api_key: Some("sk-test".to_owned()),
-            api_key_secret: None,
-            api_key_env: None,
-            timeout_ms: None,
-            rate_limit: Some(fast_rl()),
-            batch: None,
-        }],
-        ..RuntimeConfig::default()
-    };
-    let engine = TranslationEngine::new(cfg, Arc::new(NoopStore)).expect("build engine");
-    let _ = engine
-        .test_providers(CancellationToken::new())
-        .await
-        .expect("first probe returns report");
-    assert_eq!(
-        engine.status_snapshot().providers[0].state,
-        CircuitBreakerStateKind::Open,
-        "429 probe must open breaker"
-    );
-
-    let report = engine
-        .test_providers(CancellationToken::new())
-        .await
-        .expect("second probe returns report");
-    assert!(report.results[0].ok, "second probe succeeds");
-    assert_eq!(
-        engine.status_snapshot().providers[0].state,
-        CircuitBreakerStateKind::Closed,
-        "successful provider/test must close open breaker"
     );
 }
 
@@ -3801,30 +3654,19 @@ async fn test_localhost_bypasses_global_proxy_and_en_probe_and_partial_status() 
         TranslationEngine::with_clock(cfg, Arc::new(NoopStore), Arc::new(MockClock::new()))
             .expect("engine");
 
-    // test_providers must reach localhost despite dead global proxy and avoid en->en.
-    let probe = engine
-        .test_providers(CancellationToken::new())
+    let res = engine
+        .translate_single(
+            "连接池",
+            Some("auto"),
+            Some("en"),
+            SkipTargetLang::Disabled,
+            CancellationToken::new(),
+        )
         .await
-        .expect("test_providers should succeed");
-    assert_eq!(probe.results.len(), 2, "expected 2 probe results");
-    assert!(
-        probe.results[0].ok,
-        "localhost provider must bypass dead proxy: {:?}",
-        probe.results[0].error
-    );
-    assert!(
-        !probe.results[1].ok,
-        "broken init-failed provider must report ok=false"
-    );
-
-    // translate_for_var_name with source=="en" must send auto, not en->en.
-    let var_res = engine
-        .translate_for_var_name("连接池", CancellationToken::new())
-        .await
-        .expect("var name translation should succeed");
+        .expect("localhost provider must bypass dead proxy");
     assert_eq!(
-        var_res.english_phrase, "local ok",
-        "expected var name phrase from local provider"
+        res.text, "local ok",
+        "expected translation from local provider"
     );
 }
 
@@ -3907,5 +3749,241 @@ async fn test_all_cooling_status_ignores_init_failed_and_partial_returns_rate_li
             }
         ),
         "all-cooling runnable engine should return PartialBatchOutcome::RateLimited(45), got {partial:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_openai_single_item_fallback_preserves_succeeded_items_on_mid_chunk_failover() {
+    let p1 = MockServer::start().await;
+    let p2 = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(|req: &wiremock::Request| {
+            let body = String::from_utf8_lossy(&req.body);
+            if body.contains("Alpha item") && body.contains("Beta item") {
+                // Force single-item fallback via length-mismatched JSON envelope.
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{ "message": { "content": "{\"translations\":[\"wrong-len\"]}" } }]
+                }))
+            } else if body.contains("Alpha item") {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{ "message": { "content": "甲项" } }]
+                }))
+            } else {
+                ResponseTemplate::new(429).set_body_string("Too Many Requests")
+            }
+        })
+        .mount(&p1)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{ "message": { "content": "乙项" } }]
+        })))
+        .mount(&p2)
+        .await;
+
+    let cfg = base_config(vec![
+        openai_cfg("p1", &format!("{}/v1", p1.uri()), Some("k1")),
+        openai_cfg("p2", &format!("{}/v1", p2.uri()), Some("k2")),
+    ]);
+    let engine =
+        TranslationEngine::with_clock(cfg, Arc::new(NoopStore), Arc::new(MockClock::new()))
+            .expect("engine");
+
+    let batch = engine
+        .translate_batch(
+            BatchTranslateRequest {
+                items: vec!["Alpha item".to_owned(), "Beta item".to_owned()],
+                source_lang: Some("en".to_owned()),
+                target_lang: Some("zh-CN".to_owned()),
+                skip_target_lang: SkipTargetLang::Disabled,
+                mode: rstrans_engine::TranslateMode::Standard,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("failover must succeed");
+
+    let texts: Vec<&str> = batch.items.iter().map(|i| i.text.as_str()).collect();
+    assert_eq!(texts, vec!["甲项", "乙项"]);
+    assert_eq!(
+        batch.items[0].provider_id, "p1",
+        "first item succeeded on p1 and must keep p1 attribution"
+    );
+    assert_eq!(
+        batch.items[1].provider_id, "p2",
+        "second item failed over to p2 and must carry p2 attribution"
+    );
+
+    let p2_reqs = p2.received_requests().await.expect("p2 requests");
+    assert_eq!(p2_reqs.len(), 1, "p2 should only receive failed item");
+    let p2_body = String::from_utf8_lossy(&p2_reqs[0].body);
+    assert!(
+        p2_body.contains("Beta item") && !p2_body.contains("Alpha item"),
+        "p2 must only translate Beta item, got: {p2_body}"
+    );
+}
+
+#[tokio::test]
+async fn test_bing_web_auth_page_with_show_captcha_js_still_parses_tokens() {
+    let srv = MockServer::start().await;
+    let html = r#"<!doctype html><html><head><script>
+        var cfg = { ShowCaptcha: false, IG:"ABC123DEF456" };
+        var params_AbusePreventionHelper = [1700000000000, "tok_ok", 3600000];
+    </script></head><body data-iid="translator.5028"></body></html>"#;
+    Mock::given(method("GET"))
+        .and(path("/translator"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/html; charset=utf-8")
+                .set_body_string(html),
+        )
+        .expect(1)
+        .mount(&srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/ttranslatev3"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "translations": [{ "text": "正常译文", "to": "zh-Hans" }] }
+        ])))
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    let provider = rstrans_engine::providers::bing::BingProvider::with_web_url(
+        "bing".to_owned(),
+        format!("{}/translator", srv.uri()),
+        None,
+        5_000,
+    )
+    .expect("bing web provider");
+    let out = provider
+        .translate_batch(
+            &["Hello"],
+            "en",
+            "zh-CN",
+            None,
+            rstrans_engine::TranslateMode::Standard,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("ShowCaptcha JS flag in valid Bing HTML must not trip CAPTCHA");
+    assert_eq!(out, vec!["正常译文".to_owned()]);
+}
+
+#[test]
+fn test_rate_limiter_clamps_excessive_max_concurrency_without_panic() {
+    let rl = rstrans_engine::RateLimiter::new(&RateLimitConfig {
+        max_concurrency: usize::MAX,
+        requests_per_sec: 10.0,
+        burst: 2,
+    });
+    assert!(rl.matches_concurrency(&RateLimitConfig {
+        max_concurrency: tokio::sync::Semaphore::MAX_PERMITS,
+        requests_per_sec: 10.0,
+        burst: 2,
+    }));
+}
+
+#[test]
+fn test_glossary_matches_cjk_adjacent_ascii_and_omits_overridden_dnt_from_prompt() {
+    let mut terms = BTreeMap::new();
+    terms.insert("API".to_owned(), "接口".to_owned());
+    let g = Glossary::from_config(&GlossaryConfig {
+        enabled: true,
+        use_builtin_tech_terms: true,
+        do_not_translate: vec!["API".to_owned(), "api".to_owned()],
+        terms,
+    });
+    let prompt = g
+        .format_prompt_fragment(&["调用API接口并使用Rust编译"])
+        .expect("prompt fragment");
+    assert!(
+        prompt.contains("\"API\" -> \"接口\""),
+        "CJK-adjacent API must match glossary term: {prompt}"
+    );
+    assert!(
+        prompt.contains("Rust"),
+        "CJK-adjacent Rust must match builtin DNT: {prompt}"
+    );
+    assert!(
+        !prompt.contains("do not translate): API"),
+        "overridden DNT term API must not appear in DNT prompt list: {prompt}"
+    );
+}
+
+#[tokio::test]
+async fn test_openai_rejects_truncated_json_fence_and_translations_prose_envelope() {
+    let srv = MockServer::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = Arc::clone(&calls);
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let n = calls_c.fetch_add(1, Ordering::SeqCst);
+            let content = if n == 0 {
+                "```json\n{\"translations\":[\"被截断的"
+            } else {
+                "Here is the result: {\"translations\":[]}"
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": content } }]
+            }))
+        })
+        .mount(&srv)
+        .await;
+
+    let provider = rstrans_engine::providers::openai::OpenAiProvider::from_config(
+        &openai_cfg("oa", &format!("{}/v1", srv.uri()), Some("sk-test")),
+        None,
+        5_000,
+    )
+    .expect("openai provider");
+
+    let err1 = provider
+        .translate_batch(
+            &["Hello"],
+            "en",
+            "zh-CN",
+            None,
+            rstrans_engine::TranslateMode::Standard,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("truncated json fence must fail");
+    assert!(
+        matches!(err1, EngineError::InvalidResponse(_)),
+        "expected InvalidResponse for truncated json fence, got {err1:?}"
+    );
+
+    let err2 = provider
+        .translate_batch(
+            &["Hello"],
+            "en",
+            "zh-CN",
+            None,
+            rstrans_engine::TranslateMode::Standard,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("prose-wrapped translations envelope must fail");
+    assert!(
+        matches!(err2, EngineError::InvalidResponse(_)),
+        "expected InvalidResponse for prose-wrapped envelope, got {err2:?}"
+    );
+}
+
+#[test]
+fn test_protect_avoids_collision_with_spaced_token_stem_in_source() {
+    let glossary = Glossary::from_config(&GlossaryConfig::default());
+    let src = "Use __ RST0 __ literally with `foo()`";
+    let p = rstrans_engine::protect(src, rstrans_engine::ProtectionStyle::OpaqueToken, &glossary);
+    let r = rstrans_engine::restore(&p, &p.masked);
+    assert_eq!(
+        r.text, src,
+        "spaced literal __ RST0 __ must not collide with generated placeholders"
     );
 }

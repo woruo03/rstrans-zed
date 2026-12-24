@@ -224,7 +224,7 @@ fn is_reasoning_model(model: &str) -> bool {
             && bare
                 .as_bytes()
                 .get(name.len())
-                .is_none_or(|&b| b == b'-' || b == b':')
+                .is_none_or(|&b| matches!(b, b'-' | b':' | b'.'))
     })
 }
 
@@ -289,7 +289,19 @@ impl TranslationProvider for OpenAiProvider {
                 .await?;
 
             match parse_translations_json(&content, items.len()) {
-                Ok(parsed) => Ok(parsed),
+                Ok(parsed) => {
+                    if items
+                        .iter()
+                        .zip(&parsed)
+                        .any(|(src, dst)| !src.trim().is_empty() && dst.trim().is_empty())
+                    {
+                        Err(EngineError::InvalidResponse(
+                            "openai returned empty translation for non-empty input".to_owned(),
+                        ))
+                    } else {
+                        Ok(parsed)
+                    }
+                }
                 Err(parse_err) if items.len() == 1 => {
                     let without_think = strip_leading_think_blocks(&content);
                     let plain = strip_code_fence(without_think).trim();
@@ -300,9 +312,13 @@ impl TranslationProvider for OpenAiProvider {
                     } else if plain.starts_with('{')
                         || plain.starts_with('[')
                         || contains_ascii_ci(plain, b"<think>")
+                        || plain
+                            .get(..7)
+                            .is_some_and(|p| p.eq_ignore_ascii_case("```json"))
+                        || contains_ascii_ci(plain, b"\"translations\"")
                     {
-                        // Never accept malformed JSON envelopes or raw/unclosed <think> tags
-                        // as literal translated text.
+                        // Never accept malformed JSON envelopes, truncated json fences, or
+                        // raw/unclosed <think> tags as literal translated text.
                         Err(parse_err)
                     } else {
                         Ok(vec![plain.to_owned()])
@@ -346,11 +362,6 @@ fn build_system_prompt(
              docstrings, UI strings, and technical prose from {src_desc} to {tgt_desc}. \
              Preserve all placeholder tokens like __RST0__, __RST1__, code syntax, URLs, and \
              line breaks verbatim."
-        ),
-        TranslateMode::VarName => format!(
-            "You are a software-engineering naming assistant. Translate each input phrase from \
-             {src_desc} into a concise, natural English phrase (2 to 4 words, no punctuation) \
-             suitable for forming a programming identifier."
         ),
     };
 
@@ -432,14 +443,26 @@ fn parse_translations_json(content: &str, expected_len: usize) -> Result<Vec<Str
     }
 
     // Try extracting a fenced code block embedded after prose preamble.
-    if let Some(fenced) = extract_embedded_fenced_block(without_think)
-        && let Ok(items) = try_parse_json_items(fenced, expected_len)
+    // Try both first and last closing fences so JSON strings containing ``` still parse.
+    for fenced in extract_embedded_fenced_candidates(without_think)
+        .into_iter()
+        .flatten()
     {
-        return Ok(items);
+        if let Ok(items) = try_parse_json_items(fenced, expected_len) {
+            return Ok(items);
+        }
     }
 
     // Try extracting an embedded JSON object `{...}` (e.g. prose before/after envelope).
     if let (Some(start), Some(end)) = (without_think.find('{'), without_think.rfind('}'))
+        && end > start
+        && let Ok(items) = try_parse_json_items(&without_think[start..=end], expected_len)
+    {
+        return Ok(items);
+    }
+
+    // Try extracting an embedded bare JSON array `[...]` (e.g. prose before/after array).
+    if let (Some(start), Some(end)) = (without_think.find('['), without_think.rfind(']'))
         && end > start
         && let Ok(items) = try_parse_json_items(&without_think[start..=end], expected_len)
     {
@@ -472,12 +495,17 @@ fn try_parse_json_items(raw: &str, expected_len: usize) -> Result<Vec<String>, E
     Ok(items)
 }
 
-fn extract_embedded_fenced_block(raw: &str) -> Option<&str> {
-    let open = raw.find("```")?;
+fn extract_embedded_fenced_candidates(raw: &str) -> [Option<&str>; 2] {
+    let Some(open) = raw.find("```") else {
+        return [None, None];
+    };
     let after_open = &raw[open + 3..];
-    let close = after_open.find("```")?;
-    let inside = &after_open[..close];
-    Some(strip_fence_lang_header(inside))
+    let first = after_open.find("```");
+    let last = after_open.rfind("```").filter(|&idx| Some(idx) != first);
+    [
+        first.map(|close| strip_fence_lang_header(&after_open[..close])),
+        last.map(|close| strip_fence_lang_header(&after_open[..close])),
+    ]
 }
 
 fn strip_fence_lang_header(inside: &str) -> &str {
@@ -608,5 +636,27 @@ mod tests {
             prompt.contains("EXACTLY 3 translated strings") && prompt.contains("守护进程"),
             "prompt should include item count and glossary block: {prompt}"
         );
+    }
+
+    #[test]
+    fn parse_translations_json_handles_embedded_fences_and_prose_wrapped_arrays() {
+        let embedded_ticks = concat!(
+            "Here is the translation:\n```json\n",
+            r#"{"translations":["Use ```rust\nfn main()\n``` here."]}"#,
+            "\n```"
+        );
+        let parsed = parse_translations_json(embedded_ticks, 1).expect("embedded triple backticks");
+        assert_eq!(parsed, vec!["Use ```rust\nfn main()\n``` here."]);
+
+        let two_fences = concat!(
+            "Result:\n```json\n{\"translations\":[\"第一条\"]}\n```\n",
+            "Note:\n```text\nignore me\n```"
+        );
+        let parsed_first = parse_translations_json(two_fences, 1).expect("first fence");
+        assert_eq!(parsed_first, vec!["第一条"]);
+
+        let prose_array = "Sure, here you go:\n[\"第一条\", \"第二条\"]\nHope that helps!";
+        let parsed_array = parse_translations_json(prose_array, 2).expect("prose-wrapped array");
+        assert_eq!(parsed_array, vec!["第一条", "第二条"]);
     }
 }

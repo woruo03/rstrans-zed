@@ -719,6 +719,11 @@ fn parse_bing_value(
                 "bing entry missing translations[0].text".to_owned(),
             ));
         };
+        if text.trim().is_empty() {
+            return Err(EngineError::InvalidResponse(
+                "bing returned empty translation text".to_owned(),
+            ));
+        }
         out.push(std::mem::take(text));
     }
     Ok(out)

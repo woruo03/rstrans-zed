@@ -2,8 +2,8 @@
 
 use std::fmt;
 use std::future::Future;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
@@ -18,10 +18,9 @@ use lsp_types::request::{
     InlayHintRefreshRequest, InlayHintRequest, Request as _, ShowMessageRequest,
 };
 use lsp_types::{
-    CodeLensOptions, ExecuteCommandOptions, HoverProviderCapability, InitializeParams,
-    MessageActionItem, MessageType, OneOf, ServerCapabilities, ShowMessageParams,
-    ShowMessageRequestParams, TextDocumentSyncCapability, TextDocumentSyncKind,
-    WorkDoneProgressOptions,
+    CodeLensOptions, ExecuteCommandOptions, HoverProviderCapability, MessageActionItem,
+    MessageType, OneOf, ServerCapabilities, ShowMessageParams, ShowMessageRequestParams,
+    TextDocumentSyncCapability, TextDocumentSyncKind, WorkDoneProgressOptions,
 };
 use rstrans_cache::{CacheBackend, TranslationCache};
 use rstrans_engine::TranslationEngine;
@@ -33,8 +32,8 @@ use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{
-    ConfigSource, ZedConfig, default_cache_db_path, extract_workspace_root_from_json,
-    load_config_for_workspace, load_validated_config_or_default, resolve_for_lsp_update,
+    ConfigPaths, ConfigSource, ZedConfig, default_cache_db_path, extract_workspace_root_from_json,
+    load_config_from_paths, load_validated_config_or_default, resolve_for_lsp_update_with_paths,
 };
 use crate::doc::DocumentManager;
 use crate::features::code_lens::{SHOW_TRANSLATION_COMMAND, handle_code_lens};
@@ -58,6 +57,12 @@ const fn error_code(code: lsp_server::ErrorCode) -> i32 {
     code as i32
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlobalSettingsPolicy {
+    Include,
+    Exclude,
+}
+
 /// Shared state for the standalone `rstrans-lsp` server.
 pub struct ServerState {
     pub(crate) docs: DocumentManager,
@@ -66,9 +71,10 @@ pub struct ServerState {
     cache_db_path: Option<PathBuf>,
     config: RwLock<Arc<ZedConfig>>,
     workspace_root: RwLock<Option<PathBuf>>,
+    global_settings_policy: GlobalSettingsPolicy,
     in_flight: DashMap<RequestId, (u64, CancellationToken)>,
     next_in_flight_seq: AtomicU64,
-    next_server_req_id: AtomicI32,
+    next_server_req_id: AtomicU64,
     inlay_hint_refresh_supported: AtomicBool,
     code_lens_refresh_supported: AtomicBool,
 }
@@ -137,6 +143,33 @@ impl ServerState {
         Self::new_with_workspace(cache_backend, initial_config, None)
     }
 
+    fn from_parts(
+        cache: TranslationCache,
+        cache_db_path: Option<PathBuf>,
+        initial_config: ZedConfig,
+        runtime_cfg: rstrans_protocol::config::RuntimeConfig,
+        workspace_root: Option<PathBuf>,
+        global_settings_policy: GlobalSettingsPolicy,
+    ) -> Result<Self> {
+        let store = Arc::new(CacheStoreAdapter::new(cache.clone()));
+        let engine = TranslationEngine::new(runtime_cfg, store)
+            .map_err(|err| anyhow::anyhow!("failed to initialize translation engine: {err}"))?;
+        Ok(Self {
+            docs: DocumentManager::new(),
+            engine,
+            cache,
+            cache_db_path,
+            config: RwLock::new(Arc::new(initial_config)),
+            workspace_root: RwLock::new(workspace_root),
+            global_settings_policy,
+            in_flight: DashMap::new(),
+            next_in_flight_seq: AtomicU64::new(1),
+            next_server_req_id: AtomicU64::new(1),
+            inlay_hint_refresh_supported: AtomicBool::new(true),
+            code_lens_refresh_supported: AtomicBool::new(true),
+        })
+    }
+
     /// Construct server state with an explicit cache backend, initial config, and workspace root.
     ///
     /// # Errors
@@ -154,48 +187,39 @@ impl ServerState {
         };
         let cache = TranslationCache::open(cache_backend, runtime_cfg.cache.clone())
             .map_err(|err| anyhow::anyhow!("failed to open translation cache: {err}"))?;
-        let store = Arc::new(CacheStoreAdapter::new(cache.clone()));
-        let engine = TranslationEngine::new(runtime_cfg, store)
-            .map_err(|err| anyhow::anyhow!("failed to initialize translation engine: {err}"))?;
-
-        Ok(Self {
-            docs: DocumentManager::new(),
-            engine,
+        Self::from_parts(
             cache,
             cache_db_path,
-            config: RwLock::new(Arc::new(initial_config)),
-            workspace_root: RwLock::new(workspace_root),
-            in_flight: DashMap::new(),
-            next_in_flight_seq: AtomicU64::new(1),
-            next_server_req_id: AtomicI32::new(1),
-            inlay_hint_refresh_supported: AtomicBool::new(true),
-            code_lens_refresh_supported: AtomicBool::new(true),
-        })
+            initial_config,
+            runtime_cfg,
+            workspace_root,
+            GlobalSettingsPolicy::Exclude,
+        )
     }
 
     fn from_shared_cache(
         cache: TranslationCache,
         cache_db_path: Option<PathBuf>,
         initial_config: ZedConfig,
+        runtime_cfg: rstrans_protocol::config::RuntimeConfig,
         workspace_root: Option<PathBuf>,
     ) -> Result<Self> {
-        let runtime_cfg = initial_config.to_runtime_config()?;
-        let store = Arc::new(CacheStoreAdapter::new(cache.clone()));
-        let engine = TranslationEngine::new(runtime_cfg, store)
-            .map_err(|err| anyhow::anyhow!("failed to initialize translation engine: {err}"))?;
-        Ok(Self {
-            docs: DocumentManager::new(),
-            engine,
+        Self::from_parts(
             cache,
             cache_db_path,
-            config: RwLock::new(Arc::new(initial_config)),
-            workspace_root: RwLock::new(workspace_root),
-            in_flight: DashMap::new(),
-            next_in_flight_seq: AtomicU64::new(1),
-            next_server_req_id: AtomicI32::new(1),
-            inlay_hint_refresh_supported: AtomicBool::new(true),
-            code_lens_refresh_supported: AtomicBool::new(true),
-        })
+            initial_config,
+            runtime_cfg,
+            workspace_root,
+            GlobalSettingsPolicy::Include,
+        )
+    }
+
+    fn config_paths(&self, workspace_root: Option<&Path>) -> ConfigPaths {
+        let mut paths = ConfigPaths::discover(workspace_root);
+        if self.global_settings_policy == GlobalSettingsPolicy::Exclude {
+            paths.global_zed_settings = None;
+        }
+        paths
     }
 
     fn workspace_root(&self) -> Option<PathBuf> {
@@ -208,15 +232,14 @@ impl ServerState {
         }
     }
 
-    fn set_refresh_capabilities(&self, params: &InitializeParams) {
-        let ws_caps = params.capabilities.workspace.as_ref();
-        let inlay_refresh = ws_caps
-            .and_then(|w| w.inlay_hint.as_ref())
-            .and_then(|ih| ih.refresh_support)
+    fn set_refresh_capabilities(&self, init_params: &Value) {
+        let inlay_refresh = init_params
+            .pointer("/capabilities/workspace/inlayHint/refreshSupport")
+            .and_then(Value::as_bool)
             .unwrap_or(true);
-        let lens_refresh = ws_caps
-            .and_then(|w| w.code_lens.as_ref())
-            .and_then(|cl| cl.refresh_support)
+        let lens_refresh = init_params
+            .pointer("/capabilities/workspace/codeLens/refreshSupport")
+            .and_then(Value::as_bool)
             .unwrap_or(true);
         self.inlay_hint_refresh_supported
             .store(inlay_refresh, Ordering::Relaxed);
@@ -294,11 +317,12 @@ pub fn run_stdio() -> Result<()> {
     tracing::info!(?source, "loaded initial rstrans-lsp config");
 
     let db_path = default_cache_db_path();
-    let cache = open_shared_cache(&db_path, runtime_cfg.cache);
+    let cache = open_shared_cache(&db_path, runtime_cfg.cache.clone());
     let state = Arc::new(ServerState::from_shared_cache(
         cache,
         Some(db_path),
         cfg,
+        runtime_cfg,
         std::env::current_dir().ok(),
     )?);
     let rt = Runtime::new().context("failed to start tokio runtime")?;
@@ -307,6 +331,10 @@ pub fn run_stdio() -> Result<()> {
     if let Err(err) = rt.block_on(state.cache.shutdown()) {
         tracing::warn!(error = %err, "failed to shut down translation cache cleanly");
     }
+    // Drop our sender handle and bound spawned task shutdown before joining IO threads,
+    // otherwise io_threads.join() deadlocks waiting for the sender channel to close.
+    drop(connection);
+    rt.shutdown_timeout(std::time::Duration::from_millis(200));
     loop_res?;
     io_threads.join().context("LSP IO threads failed")?;
     Ok(())
@@ -322,54 +350,64 @@ pub fn run_connection(
     rt: &Runtime,
 ) -> Result<()> {
     let caps = serde_json::to_value(server_capabilities())?;
-    let init_params_val = connection.initialize(caps)?;
+    let mut init_params_val = connection.initialize(caps)?;
+    let prev_ws = state.workspace_root();
     let ws_from_json = extract_workspace_root_from_json(&init_params_val);
+    let ws_changed = ws_from_json.is_some() && ws_from_json != prev_ws;
     state.set_workspace_root(ws_from_json);
+    state.set_refresh_capabilities(&init_params_val);
 
-    match serde_json::from_value::<InitializeParams>(init_params_val) {
-        Ok(init_params) => {
-            state.set_refresh_capabilities(&init_params);
-            let opts = init_params.initialization_options.unwrap_or(Value::Null);
-            let ws = state.workspace_root();
-            match resolve_for_lsp_update(ws.as_deref(), opts) {
-                Ok((resolved, source)) if source != ConfigSource::Default => {
-                    tracing::info!(?source, "resolved rstrans-lsp config on initialize");
-                    if let Err(err) = state.apply_config(resolved) {
-                        tracing::warn!(error = %err, "ignoring invalid initialize config");
-                    }
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to resolve config on initialize");
-                }
+    let opts = init_params_val
+        .get_mut("initializationOptions")
+        .map_or(Value::Null, Value::take);
+    let ws = state.workspace_root();
+    let paths = state.config_paths(ws.as_deref());
+    match resolve_for_lsp_update_with_paths(&paths, opts) {
+        Ok((resolved, source))
+            if source != ConfigSource::Default || (ws_changed && prev_ws.is_some()) =>
+        {
+            tracing::info!(?source, "resolved rstrans-lsp config on initialize");
+            if let Err(err) = state.apply_config(resolved) {
+                tracing::warn!(error = %err, "ignoring invalid initialize config");
             }
         }
+        Ok(_) => {}
         Err(err) => {
-            tracing::warn!(error = %err, "failed to parse initialize params");
+            tracing::warn!(error = %err, "failed to resolve config on initialize");
         }
     }
 
-    for msg in &connection.receiver {
-        match msg {
-            Message::Request(req) => {
-                if connection.handle_shutdown(&req)? {
-                    break;
+    let loop_res: Result<()> = (|| {
+        for msg in &connection.receiver {
+            match msg {
+                Message::Request(req) => {
+                    if connection.handle_shutdown(&req)? {
+                        break;
+                    }
+                    dispatch_request(req, state, connection, rt);
                 }
-                dispatch_request(req, state, connection, rt);
-            }
-            Message::Notification(notif) => {
-                handle_notification(notif, state, connection);
-            }
-            Message::Response(_resp) => {
-                // Server-initiated requests (e.g. showMessageRequest) require no further action.
+                Message::Notification(notif) => {
+                    handle_notification(notif, state, connection);
+                }
+                Message::Response(_resp) => {
+                    // Server-initiated requests (e.g. showMessageRequest) require no further action.
+                }
             }
         }
-    }
+        Ok(())
+    })();
 
-    for entry in &state.in_flight {
-        entry.value().1.cancel();
+    let keys: Vec<RequestId> = state
+        .in_flight
+        .iter()
+        .map(|entry| entry.key().clone())
+        .collect();
+    for key in keys {
+        if let Some((_, (_, token))) = state.in_flight.remove(&key) {
+            token.cancel();
+        }
     }
-    Ok(())
+    loop_res
 }
 
 fn workspace_refresh_messages(state: &ServerState) -> Vec<Message> {
@@ -438,7 +476,8 @@ fn handle_notification(notif: Notification, state: &Arc<ServerState>, connection
             match serde_json::from_value::<lsp_types::DidChangeConfigurationParams>(notif.params) {
                 Ok(params) => {
                     let ws = state.workspace_root();
-                    match resolve_for_lsp_update(ws.as_deref(), params.settings) {
+                    let paths = state.config_paths(ws.as_deref());
+                    match resolve_for_lsp_update_with_paths(&paths, params.settings) {
                         Ok((resolved, source)) => {
                             tracing::info!(?source, "reloaded rstrans-lsp config");
                             match state.apply_config(resolved) {
@@ -507,7 +546,9 @@ fn spawn_cancellable_request<P, R, F, Fut>(
     };
     let seq = state.next_in_flight_seq.fetch_add(1, Ordering::Relaxed);
     let cancel = CancellationToken::new();
-    state.in_flight.insert(id.clone(), (seq, cancel.clone()));
+    if let Some((_, prev_token)) = state.in_flight.insert(id.clone(), (seq, cancel.clone())) {
+        prev_token.cancel();
+    }
     let state = Arc::clone(state);
     rt.spawn(async move {
         let cfg = state.current_config();
@@ -571,15 +612,18 @@ fn dispatch_request(req: Request, state: &Arc<ServerState>, connection: &Connect
             );
         }
         CodeLensResolve::METHOD => {
-            spawn_cancellable_request::<lsp_types::CodeLens, _, _, _>(
-                id,
-                CodeLensResolve::METHOD,
-                params,
-                state,
-                connection,
-                rt,
-                |lens, _st, _cfg, _cancel| async move { lens },
-            );
+            let resp = match serde_json::from_value::<lsp_types::CodeLens>(params) {
+                Ok(lens) => Response::new_ok(id, serde_json::to_value(lens).unwrap_or(Value::Null)),
+                Err(err) => {
+                    tracing::warn!(method = CodeLensResolve::METHOD, error = %err, "invalid LSP request params");
+                    Response::new_err(
+                        id,
+                        error_code(lsp_server::ErrorCode::InvalidParams),
+                        format!("invalid params for {}: {err}", CodeLensResolve::METHOD),
+                    )
+                }
+            };
+            let _ = connection.sender.send(Message::Response(resp));
         }
         ExecuteCommand::METHOD => {
             handle_execute_command(params, id, state, connection, rt);
@@ -657,8 +701,19 @@ fn exec_show_translation(
     }
     let original = args.first().and_then(Value::as_str).unwrap_or_default();
     let translated = args.get(1).and_then(Value::as_str).unwrap_or_default();
+    if original.is_empty() && translated.is_empty() {
+        tracing::warn!("rstrans.showTranslation called without non-empty string arguments");
+        let _ = connection.sender.send(Message::Response(Response::new_err(
+            id,
+            error_code(lsp_server::ErrorCode::InvalidParams),
+            "rstrans.showTranslation requires at least one non-empty string argument".to_owned(),
+        )));
+        return;
+    }
     let card_msg = if original.is_empty() {
         format_markdown_hard_breaks(translated).into_owned()
+    } else if translated.is_empty() {
+        format_markdown_hard_breaks(original).into_owned()
     } else {
         format!(
             "---\n\n{}\n\n---\n\n{}",
@@ -773,7 +828,8 @@ fn exec_cache_stats(
 
 fn exec_reload_config(id: RequestId, state: &Arc<ServerState>, connection: &Connection) {
     let ws = state.workspace_root();
-    let resp = match load_config_for_workspace(ws.as_deref())
+    let paths = state.config_paths(ws.as_deref());
+    let resp = match load_config_from_paths(&paths)
         .and_then(|(resolved, source)| state.apply_config(resolved).map(|()| source))
     {
         Ok(source) => {
@@ -941,15 +997,14 @@ mod tests {
             "default should emit both refresh requests"
         );
 
-        let params: InitializeParams = serde_json::from_value(json!({
+        let params = json!({
             "capabilities": {
                 "workspace": {
                     "inlayHint": { "refreshSupport": false },
                     "codeLens": { "refreshSupport": true }
                 }
             }
-        }))
-        .expect("init params");
+        });
         state.set_refresh_capabilities(&params);
         let msgs = workspace_refresh_messages(&state);
         assert_eq!(msgs.len(), 1, "only supported refresh request should emit");
@@ -967,5 +1022,81 @@ mod tests {
         ));
         assert_eq!(format_markdown_hard_breaks("a\nb\nc"), "a  \nb  \nc");
         assert_eq!(format_markdown_hard_breaks("a\r\nb\r\n"), "a  \nb\n");
+    }
+
+    #[test]
+    fn initialize_resets_stale_workspace_config_when_switching_to_default_workspace() {
+        let dir_a = tempfile::tempdir().expect("dir_a");
+        let dir_b = tempfile::tempdir().expect("dir_b");
+        let zed_a = dir_a.path().join(".zed");
+        std::fs::create_dir_all(&zed_a).expect("mkdir .zed");
+        std::fs::write(
+            zed_a.join("rstrans.json"),
+            r#"{ "browse": { "mode": "off" } }"#,
+        )
+        .expect("write dir_a config");
+
+        let mut initial_cfg = ZedConfig::default();
+        initial_cfg.browse.mode = crate::config::BrowseMode::Off;
+        let state = Arc::new(
+            ServerState::new_with_workspace(
+                CacheBackend::InMemory,
+                initial_cfg,
+                Some(dir_a.path().to_path_buf()),
+            )
+            .expect("server state"),
+        );
+
+        let (server_conn, client_conn) = Connection::memory();
+        let state_for_srv = Arc::clone(&state);
+        let rt = Runtime::new().expect("tokio runtime");
+        let srv_thread = std::thread::spawn(move || {
+            run_connection(&server_conn, &state_for_srv, &rt).expect("run_connection");
+        });
+
+        let init_req = Request {
+            id: RequestId::from(1),
+            method: "initialize".to_owned(),
+            params: json!({
+                "capabilities": {},
+                "workspaceFolders": [{ "uri": format!("file://{}", dir_b.path().display()), "name": "b" }]
+            }),
+        };
+        client_conn
+            .sender
+            .send(Message::Request(init_req))
+            .expect("send initialize");
+        let _init_resp = client_conn.receiver.recv().expect("recv initialize resp");
+        client_conn
+            .sender
+            .send(Message::Notification(Notification {
+                method: "initialized".to_owned(),
+                params: json!({}),
+            }))
+            .expect("send initialized");
+        client_conn
+            .sender
+            .send(Message::Request(Request {
+                id: RequestId::from(2),
+                method: "shutdown".to_owned(),
+                params: Value::Null,
+            }))
+            .expect("send shutdown");
+        let _shutdown_resp = client_conn.receiver.recv().expect("recv shutdown resp");
+        client_conn
+            .sender
+            .send(Message::Notification(Notification {
+                method: "exit".to_owned(),
+                params: Value::Null,
+            }))
+            .expect("send exit");
+        srv_thread.join().expect("server thread join");
+
+        assert_eq!(state.workspace_root().as_deref(), Some(dir_b.path()));
+        assert_eq!(
+            state.current_config().browse.mode,
+            crate::config::BrowseMode::CodeLens,
+            "switching from dir_a (Off) to unconfigured dir_b must reset to default CodeLens"
+        );
     }
 }

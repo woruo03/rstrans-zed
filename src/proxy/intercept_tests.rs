@@ -16,6 +16,15 @@ fn batch_item(text: &str) -> rstrans_engine::pipeline::BatchTranslateItem {
     }
 }
 
+fn prose_texts(segs: &[HoverSegment]) -> Vec<String> {
+    segs.iter()
+        .filter_map(|s| match s {
+            HoverSegment::Prose { sentences, .. } => Some(sentences.join(" ")),
+            HoverSegment::Verbatim(_) => None,
+        })
+        .collect()
+}
+
 mod markdown_split {
     use super::*;
     use serde_json::json;
@@ -24,14 +33,10 @@ mod markdown_split {
     fn keeps_clangd_heading_and_code_verbatim_while_translating_doxygen_prose() {
         let md = "### function `epoll_wait`\n\n---\n\nWaits for events on an epoll instance.\n\n```cpp\nint epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout);\n```";
         let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
-        let prose: Vec<String> = segs
-            .iter()
-            .filter_map(|s| match s {
-                HoverSegment::Prose { sentences, .. } => Some(sentences.join(" ")),
-                HoverSegment::Verbatim(_) => None,
-            })
-            .collect();
-        assert_eq!(prose, vec!["Waits for events on an epoll instance."]);
+        assert_eq!(
+            prose_texts(&segs),
+            vec!["Waits for events on an epoll instance."]
+        );
         assert!(
             segs.iter()
                 .any(|s| matches!(s, HoverSegment::Verbatim(v) if v.contains("int epoll_wait")))
@@ -50,17 +55,11 @@ mod markdown_split {
         );
         let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
 
-        let prose_texts: Vec<String> = segs
-            .iter()
-            .filter_map(|s| match s {
-                HoverSegment::Prose { sentences, .. } => Some(sentences.join(" ")),
-                HoverSegment::Verbatim(_) => None,
-            })
-            .collect();
-        assert_eq!(prose_texts.len(), 2);
-        assert_eq!(prose_texts[0], "Message passing");
+        let texts = prose_texts(&segs);
+        assert_eq!(texts.len(), 2);
+        assert_eq!(texts[0], "Message passing");
         assert_eq!(
-            prose_texts[1],
+            texts[1],
             "The most common form of synchronization in a Tokio program is message passing. Use [`oneshot` channel](`LNK0`)."
         );
 
@@ -115,14 +114,7 @@ mod markdown_split {
     fn handles_nested_parens_in_urls_tilde_fences_unclosed_fences_and_crlf() {
         let md = "See [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language))\r\nwith wrap.\r\n\r\n~~~rust\r\nlet a = 1;\r\n~~~\r\n\r\n```c\r\nint unclosed = 0;";
         let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
-        let prose: Vec<String> = segs
-            .iter()
-            .filter_map(|s| match s {
-                HoverSegment::Prose { sentences, .. } => Some(sentences.join(" ")),
-                HoverSegment::Verbatim(_) => None,
-            })
-            .collect();
-        assert_eq!(prose, vec!["See [Rust](`LNK0`) with wrap."]);
+        assert_eq!(prose_texts(&segs), vec!["See [Rust](`LNK0`) with wrap."]);
 
         let targets = match &segs[0] {
             HoverSegment::Prose { link_targets, .. } => link_targets.clone(),
@@ -159,15 +151,8 @@ mod markdown_split {
         });
         let md = extract_hover_markdown(&result).expect("markdown");
         let segs = split_hover_markdown(&md, ClangdHeadingMode::Strip);
-        let prose: Vec<String> = segs
-            .iter()
-            .filter_map(|s| match s {
-                HoverSegment::Prose { sentences, .. } => Some(sentences.join(" ")),
-                HoverSegment::Verbatim(_) => None,
-            })
-            .collect();
         assert_eq!(
-            prose,
+            prose_texts(&segs),
             vec!["Dial connects to the address on the named network."]
         );
         assert!(
@@ -373,6 +358,69 @@ mod markdown_split {
         let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
         let items = vec![batch_item("Use SYM0.")];
         assert!(reassemble_hover_markdown(md, &segs, &items).is_none());
+    }
+
+    #[test]
+    fn unclosed_blockquote_fence_terminates_when_exiting_blockquote() {
+        let md = concat!(
+            "> ```rust\n",
+            "> let x = 1;\n",
+            "\n",
+            "This paragraph must be translated."
+        );
+        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
+        assert!(
+            segs.iter()
+                .any(|s| matches!(s, HoverSegment::Verbatim(v) if v.contains("let x = 1;"))),
+            "blockquote fence must stay Verbatim: {segs:?}"
+        );
+        assert_eq!(
+            prose_texts(&segs),
+            vec!["This paragraph must be translated."]
+        );
+
+        let md_tight = "> ```rust\n> let x = 1;\nImmediate prose line.";
+        let segs_tight = split_hover_markdown(md_tight, ClangdHeadingMode::Strip);
+        assert_eq!(prose_texts(&segs_tight), vec!["Immediate prose line."]);
+    }
+
+    #[test]
+    fn handles_setext_h1_indented_star_code_and_nested_blockquote_fence_depth() {
+        let md = concat!(
+            "Title Line\n",
+            "===\n\n",
+            "    int x = 1;\n",
+            "    * ptr = 2;\n\n",
+            "> > ```rust\n",
+            "> > let inner = 1;\n",
+            "> outer prose after nested fence.\n\n",
+            "    indented before table\n",
+            "| A | B |\n",
+            "| --- | --- |\n",
+            "| 1 | 2 |"
+        );
+        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
+        assert!(
+            segs.iter()
+                .any(|s| matches!(s, HoverSegment::Verbatim(v) if v == "==="))
+        );
+        assert!(segs.iter().any(|s| matches!(
+            s,
+            HoverSegment::Verbatim(v) if v.contains("int x = 1;") && v.contains("* ptr = 2;")
+        )));
+        assert!(segs.iter().any(|s| matches!(
+            s,
+            HoverSegment::Verbatim(v) if v == "> > ```rust\n> > let inner = 1;"
+        )));
+        assert!(segs.iter().any(|s| matches!(
+            s,
+            HoverSegment::Prose { prefix, sentences, .. }
+                if prefix == "> " && sentences == &["outer prose after nested fence."]
+        )));
+        assert!(segs.iter().any(|s| matches!(
+            s,
+            HoverSegment::Verbatim(v) if v == "| A | B |\n| --- | --- |\n| 1 | 2 |"
+        )));
     }
 }
 
@@ -800,6 +848,118 @@ mod link_masking {
         // `](/` and `.html)` trigger link-swallow detection.
         assert!(contains_markdown_link_or_code_tag("see [a](/docs)"));
         assert!(contains_markdown_link_or_code_tag("see [a](index.html)"));
+    }
+
+    #[test]
+    fn adjacent_nested_and_ref_code_links_mask_and_restore_without_leaking_tokens() {
+        // 1. Adjacent code links: [`A`](u1)[<code>B</code>](u2) must never leak literal `SYM0`.
+        let adjacent = "See [`A`](https://a)[<code>B</code>](https://b) here.";
+        let (masked, targets) = mask_markdown_links(adjacent);
+        assert!(
+            !masked.contains("<code>") && !masked.contains("https://"),
+            "masked should hide code/url: {masked}"
+        );
+        let restored = restore_markdown_links(&masked, &targets);
+        assert_eq!(restored, adjacent);
+        assert!(!restored.contains("SYM0"), "must not leak SYM0: {restored}");
+
+        // 2. Nested link inside HTML code label: live LNK target must not be truncated.
+        let nested = "See [<code>A</code>[bar](https://a)](https://b).";
+        let (masked_nested, targets_nested) = mask_markdown_links(nested);
+        let restored_nested = restore_markdown_links(&masked_nested, &targets_nested);
+        assert_eq!(restored_nested, nested);
+
+        // 3. HTML <code> shortcut reference link.
+        let mut refs = HashMap::new();
+        refs.insert(
+            "<code>arc</code>".to_owned(),
+            "https://doc.rust-lang.org/std/sync/struct.Arc.html".to_owned(),
+        );
+        let html_ref = "Use [<code>Arc</code>] safely.";
+        let (masked_html_ref, targets_html_ref) = mask_markdown_links_with_refs(html_ref, &refs);
+        assert!(
+            masked_html_ref.contains("`SYM0`"),
+            "HTML code shortcut ref must resolve and mask as SYM0: {masked_html_ref}"
+        );
+        assert_eq!(
+            restore_markdown_links(&masked_html_ref, &targets_html_ref),
+            "Use [<code>Arc</code>](https://doc.rust-lang.org/std/sync/struct.Arc.html) safely."
+        );
+
+        // 4. Backticked brackets inside full ref label: [`[T]`][`[T]`].
+        let mut bracket_refs = HashMap::new();
+        bracket_refs.insert("`[t]`".to_owned(), "https://example.com/slice".to_owned());
+        let bracket_full = "Type [`[T]`][`[T]`] works.";
+        let (masked_bf, targets_bf) = mask_markdown_links_with_refs(bracket_full, &bracket_refs);
+        assert_eq!(
+            restore_markdown_links(&masked_bf, &targets_bf),
+            "Type [`[T]`](https://example.com/slice) works."
+        );
+
+        // 5. Shortcut ref link followed by unclosed `[` falls back to shortcut lookup.
+        let mut arc_refs = HashMap::new();
+        arc_refs.insert("arc".to_owned(), "https://example.com/arc".to_owned());
+        let shortcut_unclosed = "See [Arc][unclosed";
+        let (masked_su, targets_su) = mask_markdown_links_with_refs(shortcut_unclosed, &arc_refs);
+        assert_eq!(
+            restore_markdown_links(&masked_su, &targets_su),
+            "See [Arc](https://example.com/arc)[unclosed"
+        );
+    }
+
+    #[test]
+    fn preserves_multi_backtick_inner_ticks_and_avoids_corrupting_orphaned_sym_or_ref_defs() {
+        // Multi-backtick span containing inner single backtick must keep inner run intact.
+        assert_eq!(
+            sanitize_unbalanced_backticks("Use ``a `b` c`` and stray` end"),
+            "Use ``a `b` c`` and stray end"
+        );
+
+        // Orphaned `SYM0 before a balanced `code` span must consume the orphaned tick safely.
+        let targets = vec![MaskedLink::Full(
+            "[`Foo`](https://example.com/Foo)".to_owned(),
+        )];
+        assert_eq!(
+            restore_markdown_links("见 `SYM0 说明 `code` 结束", &targets),
+            "见 [`Foo`](https://example.com/Foo) 说明 `code` 结束"
+        );
+
+        // Real inline code span followed by a link must NOT absorb an earlier unclosed backtick
+        // or literal `SYM0` placeholder emitted into `out`.
+        let (masked_orphan, orphan_targets) =
+            mask_markdown_links("See `foo`[<code>B</code>](https://b) and `x`");
+        assert_eq!(masked_orphan, "See `SYM0` and `x`");
+        assert_eq!(
+            orphan_targets,
+            vec![MaskedLink::Full(
+                "`foo`[<code>B</code>](https://b)".to_owned()
+            )]
+        );
+        let (masked_sym_adj, sym_adj_targets) =
+            mask_markdown_links("See [`A`](https://a) x`[<code>B</code>](https://b)");
+        assert_eq!(masked_sym_adj, "See `SYM0` x``SYM1`");
+        assert_eq!(
+            sym_adj_targets,
+            vec![
+                MaskedLink::Full("[`A`](https://a)".to_owned()),
+                MaskedLink::Full("[<code>B</code>](https://b)".to_owned()),
+            ],
+            "unclosed backtick after `SYM0` must never coalesce `SYM0` into `SYM1`"
+        );
+
+        // parse_ref_link_def rejects unclosed `<...` and stray `]` not followed by `:`.
+        assert!(parse_ref_link_def("[foo]: <https://example.com").is_none());
+        assert!(parse_ref_link_def("[foo] bar]: https://example.com").is_none());
+        assert_eq!(
+            parse_ref_link_def("[foo]: <https://example.com/a b>"),
+            Some(("foo", "https://example.com/a b"))
+        );
+
+        // `.html#` and `.html?` trigger link-swallow detection inside single backticks.
+        assert!(contains_markdown_link_or_code_tag(
+            "[m](struct.Arc.html#method.new)"
+        ));
+        assert!(contains_markdown_link_or_code_tag("[m](index.html?q=1)"));
     }
 }
 
@@ -1514,5 +1674,55 @@ mod diagnostics_and_hover {
             prefixes,
             vec!["\\@brief ", "\\@param \\_\\_t ", "\\@return ", "\\@since "]
         );
+    }
+
+    #[test]
+    fn restore_code_action_diagnostics_falls_back_to_message_on_shifted_range() {
+        let interceptor = make_interceptor("http://127.0.0.1:1/v1".to_owned(), 1500);
+        interceptor.diag_states.insert(
+            "file:///tmp/shifted.rs".to_owned(),
+            DiagUriState {
+                generation: 1,
+                seq: 1,
+                cancel: CancellationToken::new(),
+                originals: vec![DiagRestoreEntry {
+                    range: (10, 0, 10, 5),
+                    translated_message: "unused var\n未使用的变量".to_owned(),
+                    original_message: "unused var".to_owned(),
+                }],
+            },
+        );
+        let mut req = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": "file:///tmp/shifted.rs" },
+                "context": {
+                    "diagnostics": [{
+                        "range": { "start": { "line": 12, "character": 0 }, "end": { "line": 12, "character": 5 } },
+                        "message": "unused var\n未使用的变量"
+                    }]
+                }
+            }
+        });
+        assert!(interceptor.restore_code_action_diagnostics(&mut req));
+        assert_eq!(
+            req["params"]["context"]["diagnostics"][0]["message"],
+            "unused var"
+        );
+    }
+
+    #[test]
+    fn register_hover_caps_pending_entries_at_max_pending_hovers() {
+        let interceptor = make_interceptor("http://127.0.0.1:1/v1".to_owned(), 1500);
+        for i in 0..i64::try_from(MAX_PENDING_HOVERS + 10).expect("fits i64") {
+            interceptor.register_hover(RpcId::Num(i));
+        }
+        assert_eq!(interceptor.hover_cancels.len(), MAX_PENDING_HOVERS);
+        assert!(!interceptor.hover_cancels.contains_key(&RpcId::Num(0)));
+        assert!(interceptor.hover_cancels.contains_key(&RpcId::Num(
+            i64::try_from(MAX_PENDING_HOVERS + 9).expect("fits i64")
+        )));
     }
 }

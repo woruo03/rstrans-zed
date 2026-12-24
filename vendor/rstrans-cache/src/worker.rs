@@ -1,12 +1,12 @@
-//! Dedicated SQLite worker thread managing L2 cache and history persistence.
+//! Dedicated SQLite worker thread managing L2 translation cache persistence.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::thread::{self, JoinHandle};
 
-use rstrans_protocol::types::HistoryEntry;
 use rusqlite::{Connection, TransactionBehavior, params, params_from_iter};
 use tokio::sync::{mpsc, oneshot};
 
@@ -62,20 +62,8 @@ pub(crate) struct PutRecord {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct HistoryInsert {
-    pub(crate) source_text: String,
-    pub(crate) translated_text: String,
-    pub(crate) source_lang: String,
-    pub(crate) target_lang: String,
-    pub(crate) provider_id: String,
-    pub(crate) max_entries: usize,
-    pub(crate) now_secs: i64,
-}
-
-#[derive(Debug, Clone)]
 pub(crate) struct DiskStats {
     pub(crate) disk_entries: usize,
-    pub(crate) history_entries: usize,
     pub(crate) db_size_bytes: u64,
 }
 
@@ -97,20 +85,7 @@ pub(crate) enum WorkerCommand {
     ClearTranslations {
         reply: oneshot::Sender<Result<(), CacheError>>,
     },
-    RecordHistory {
-        entry: HistoryInsert,
-        reply: oneshot::Sender<Result<(), CacheError>>,
-    },
-    ListHistory {
-        query: Option<String>,
-        limit: usize,
-        reply: oneshot::Sender<Result<Vec<HistoryEntry>, CacheError>>,
-    },
-    ClearHistory {
-        reply: oneshot::Sender<Result<(), CacheError>>,
-    },
     EnforceMaxDisk {
-        max_disk_entries: usize,
         reply: Option<oneshot::Sender<Result<(), CacheError>>>,
     },
     Shutdown {
@@ -120,7 +95,7 @@ pub(crate) enum WorkerCommand {
 
 pub(crate) fn spawn_worker(
     backend: CacheBackend,
-    initial_max_disk_entries: usize,
+    max_disk_entries: Arc<AtomicUsize>,
 ) -> Result<(mpsc::Sender<WorkerCommand>, JoinHandle<()>), CacheError> {
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<WorkerCommand>(COMMAND_QUEUE_CAPACITY);
     let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(), CacheError>>(1);
@@ -135,7 +110,7 @@ pub(crate) fn spawn_worker(
                         conn,
                         backend,
                         disk_known_empty: false,
-                        max_disk_entries: initial_max_disk_entries,
+                        max_disk_entries,
                         commit_seq: 0,
                     }
                 }
@@ -292,7 +267,7 @@ struct DbWorker {
     conn: Connection,
     backend: CacheBackend,
     disk_known_empty: bool,
-    max_disk_entries: usize,
+    max_disk_entries: Arc<AtomicUsize>,
     commit_seq: u64,
 }
 
@@ -321,30 +296,14 @@ impl DbWorker {
                 WorkerCommand::ClearTranslations { reply } => {
                     let _ = reply.send(self.clear_translations());
                 }
-                WorkerCommand::RecordHistory { entry, reply } => {
-                    let _ = reply.send(self.record_history(&entry));
-                }
-                WorkerCommand::ListHistory {
-                    query,
-                    limit,
-                    reply,
-                } => {
-                    let _ = reply.send(self.list_history(query.as_deref(), limit));
-                }
-                WorkerCommand::ClearHistory { reply } => {
-                    let _ = reply.send(self.clear_history());
-                }
-                WorkerCommand::EnforceMaxDisk {
-                    max_disk_entries,
-                    reply,
-                } => {
-                    let result = self.enforce_max_disk_entries(max_disk_entries);
+                WorkerCommand::EnforceMaxDisk { reply } => {
+                    let result = self.enforce_max_disk_entries();
                     if let Some(tx) = reply {
                         let _ = tx.send(result);
                     } else if let Err(err) = result {
                         tracing::warn!(
                             error = %err,
-                            max_disk_entries,
+                            max_disk_entries = self.max_disk_entries.load(Ordering::Acquire),
                             "background disk cache limit enforcement failed"
                         );
                     }
@@ -395,12 +354,23 @@ impl DbWorker {
         let mut expired_rows: Vec<(String, i64)> = Vec::new();
 
         for chunk in unique_keys.chunks(GET_BATCH_CHUNK_SIZE) {
-            let sql = format!(
-                "SELECT cache_key, translated, created_at, last_accessed \
-                 FROM translations WHERE cache_key IN ({})",
-                build_placeholders(chunk.len())
-            );
-            let mut select_stmt = self.conn.prepare(&sql)?;
+            let mut cached_stmt;
+            let mut ad_hoc_stmt;
+            let select_stmt: &mut rusqlite::Statement<'_> = if chunk.len() == 1 {
+                cached_stmt = self.conn.prepare_cached(
+                    "SELECT cache_key, translated, created_at, last_accessed \
+                     FROM translations WHERE cache_key = ?1",
+                )?;
+                &mut cached_stmt
+            } else {
+                let sql = format!(
+                    "SELECT cache_key, translated, created_at, last_accessed \
+                     FROM translations WHERE cache_key IN ({})",
+                    build_placeholders(chunk.len())
+                );
+                ad_hoc_stmt = self.conn.prepare(&sql)?;
+                &mut ad_hoc_stmt
+            };
             let mut rows = select_stmt.query(params_from_iter(chunk.iter().copied()))?;
 
             while let Some(row) = rows.next()? {
@@ -491,17 +461,12 @@ impl DbWorker {
     }
 
     fn put_batch(&mut self, records: &[PutRecord], now_secs: i64) -> Result<u64, CacheError> {
-        if self.max_disk_entries == 0 {
-            self.enforce_max_disk_entries(0)?;
-            self.commit_seq = self.commit_seq.wrapping_add(1);
-            return Ok(self.commit_seq);
-        }
-        if records.is_empty() {
+        let max_disk_entries = self.max_disk_entries.load(Ordering::Acquire);
+        if max_disk_entries == 0 || records.is_empty() {
             self.commit_seq = self.commit_seq.wrapping_add(1);
             return Ok(self.commit_seq);
         }
 
-        let max_disk_entries = self.max_disk_entries;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -545,8 +510,8 @@ impl DbWorker {
         Ok(self.commit_seq)
     }
 
-    fn enforce_max_disk_entries(&mut self, max_disk_entries: usize) -> Result<(), CacheError> {
-        self.max_disk_entries = max_disk_entries;
+    fn enforce_max_disk_entries(&mut self) -> Result<(), CacheError> {
+        let max_disk_entries = self.max_disk_entries.load(Ordering::Acquire);
         if max_disk_entries == 0
             && self.disk_known_empty
             && matches!(self.backend, CacheBackend::InMemory)
@@ -565,7 +530,6 @@ impl DbWorker {
 
     fn stats(&self) -> Result<DiskStats, CacheError> {
         let disk_entries = query_count(&self.conn, "SELECT COUNT(*) FROM translations")?;
-        let history_entries = query_count(&self.conn, "SELECT COUNT(*) FROM history")?;
         let db_size_bytes = match &self.backend {
             CacheBackend::Persistent(path) => persistent_db_size(path),
             CacheBackend::InMemory => in_memory_db_size(&self.conn),
@@ -573,7 +537,6 @@ impl DbWorker {
 
         Ok(DiskStats {
             disk_entries,
-            history_entries,
             db_size_bytes,
         })
     }
@@ -585,109 +548,6 @@ impl DbWorker {
         tx.execute("DELETE FROM translations", [])?;
         tx.commit()?;
         self.disk_known_empty = true;
-        Ok(())
-    }
-
-    fn record_history(&mut self, entry: &HistoryInsert) -> Result<(), CacheError> {
-        if entry.max_entries == 0 {
-            return Ok(());
-        }
-
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO history (
-                source_text, translated_text, source_lang, target_lang, provider_id, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                entry.source_text,
-                entry.translated_text,
-                entry.source_lang,
-                entry.target_lang,
-                entry.provider_id,
-                entry.now_secs,
-            ],
-        )?;
-
-        let count = query_count(&tx, "SELECT COUNT(*) FROM history")?;
-        if count > entry.max_entries {
-            let excess = i64::try_from(count - entry.max_entries).unwrap_or(i64::MAX);
-            tx.execute(
-                "DELETE FROM history
-                 WHERE id IN (
-                     SELECT id FROM history
-                     ORDER BY created_at ASC, id ASC
-                     LIMIT ?1
-                 )",
-                params![excess],
-            )?;
-        }
-
-        tx.commit()?;
-        Ok(())
-    }
-
-    fn list_history(
-        &self,
-        query: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<HistoryEntry>, CacheError> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-
-        let needle = query
-            .map(str::trim)
-            .filter(|q| !q.is_empty())
-            .map(str::to_lowercase);
-
-        let mut results = Vec::new();
-        if let Some(needle) = needle {
-            // Match in Rust rather than SQL LIKE so `%`, `_`, and `\` are treated
-            // literally (no wildcard injection) and full Unicode case-folding works.
-            // Borrow raw column slices first so non-matching rows skip HistoryEntry allocs.
-            let mut stmt = self.conn.prepare_cached(
-                "SELECT id, source_text, translated_text, source_lang, target_lang, provider_id, created_at
-                 FROM history
-                 ORDER BY created_at DESC, id DESC",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let source_text = row.get_ref(1)?.as_str().unwrap_or("");
-                let translated_text = row.get_ref(2)?.as_str().unwrap_or("");
-                if contains_case_insensitive(source_text, &needle)
-                    || contains_case_insensitive(translated_text, &needle)
-                {
-                    results.push(map_history_row(row)?);
-                    if results.len() >= limit {
-                        break;
-                    }
-                }
-            }
-        } else {
-            let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
-            let mut stmt = self.conn.prepare_cached(
-                "SELECT id, source_text, translated_text, source_lang, target_lang, provider_id, created_at
-                 FROM history
-                 ORDER BY created_at DESC, id DESC
-                 LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![sql_limit], map_history_row)?;
-            for row in rows {
-                results.push(row?);
-            }
-        }
-
-        Ok(results)
-    }
-
-    fn clear_history(&mut self) -> Result<(), CacheError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("DELETE FROM history", [])?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -713,24 +573,6 @@ fn build_placeholders(count: usize) -> String {
         out.push('?');
     }
     out
-}
-
-fn contains_case_insensitive(haystack: &str, lowercase_needle: &str) -> bool {
-    if lowercase_needle.is_empty() {
-        return true;
-    }
-    if haystack.is_ascii() && lowercase_needle.is_ascii() {
-        let h = haystack.as_bytes();
-        let n = lowercase_needle.as_bytes();
-        return h.windows(n.len()).any(|win| win.eq_ignore_ascii_case(n));
-    }
-    if haystack.chars().all(|ch| {
-        let mut lower = ch.to_lowercase();
-        lower.next() == Some(ch) && lower.next().is_none()
-    }) {
-        return haystack.contains(lowercase_needle);
-    }
-    haystack.to_lowercase().contains(lowercase_needle)
 }
 
 fn evict_excess_translations(
@@ -760,18 +602,6 @@ fn evict_excess_translations(
         return Ok(max_disk_entries);
     }
     Ok(count)
-}
-
-fn map_history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
-    Ok(HistoryEntry {
-        id: row.get(0)?,
-        source_text: row.get(1)?,
-        translated_text: row.get(2)?,
-        source_lang: row.get(3)?,
-        target_lang: row.get(4)?,
-        provider_id: row.get(5)?,
-        created_at: row.get(6)?,
-    })
 }
 
 fn query_count(conn: &Connection, sql: &str) -> Result<usize, CacheError> {

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use rstrans_protocol::config::{
     CacheConfig, CircuitBreakerConfig, ExtractConfig, HoverDisplayMode, LanguagesConfig,
-    NetworkConfig, ProviderConfig, ProviderType, RuntimeConfig,
+    NetworkConfig, ProviderConfig, RuntimeConfig,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -198,17 +198,7 @@ impl Default for ZedConfig {
 fn default_google_provider() -> ProviderConfig {
     ProviderConfig {
         id: "google-free".to_owned(),
-        r#type: ProviderType::Google,
-        enabled: true,
-        mirror: None,
-        base_url: None,
-        model: None,
-        api_key_secret: None,
-        api_key_env: None,
-        api_key: None,
-        rate_limit: None,
-        batch: None,
-        timeout_ms: None,
+        ..ProviderConfig::default_google()
     }
 }
 
@@ -235,16 +225,14 @@ impl ZedConfig {
                 .map(str::trim)
                 .filter(|k| !k.is_empty())
                 .map(str::to_owned);
-            if existing_key.is_some() {
-                provider.api_key = existing_key;
-            } else {
-                provider.api_key = provider
+            provider.api_key = existing_key.or_else(|| {
+                provider
                     .api_key_env
                     .as_deref()
                     .and_then(|name| env::var(name).ok())
                     .map(|val| val.trim().to_owned())
-                    .filter(|val| !val.is_empty());
-            }
+                    .filter(|val| !val.is_empty())
+            });
         }
 
         let mut runtime = RuntimeConfig {
@@ -255,16 +243,6 @@ impl ZedConfig {
             cache: self.cache.clone(),
             extract: self.extract.clone(),
             ..RuntimeConfig::default()
-        };
-        runtime.hover.enabled = self.hover.enabled;
-        runtime.hover.content_mode = self.hover.content_mode;
-        runtime.hover.translate_comments = self.hover.translate_comments;
-        runtime.hover.translate_strings = self.hover.translate_strings;
-        runtime.browse.enabled = self.browse.mode != BrowseMode::Off;
-        runtime.browse.max_line_width = if self.browse.max_line_width == 0 {
-            80
-        } else {
-            self.browse.max_line_width.max(20)
         };
         // Workspace glossary is intentionally disabled in the Linux Zed edition.
         runtime.glossary.enabled = false;
@@ -441,6 +419,18 @@ fn merge_json_values(base: &mut Value, overlay: Value) {
     }
 }
 
+fn try_load_project_standalone(paths: &ConfigPaths) -> Result<Option<(ZedConfig, ConfigSource)>> {
+    if let Some(path) = paths.project_standalone.as_deref()
+        && path.is_file()
+    {
+        return Ok(Some((
+            read_standalone_file(path)?,
+            ConfigSource::ProjectStandaloneFile(path.to_path_buf()),
+        )));
+    }
+    Ok(None)
+}
+
 /// Load configuration using explicit candidate paths in strict precedence order:
 /// 1. `<project_root>/.zed/rstrans.json` (standalone override)
 /// 2. Deep-merge of `~/.config/zed/settings.json` <- `<project_root>/.zed/settings.json`
@@ -451,13 +441,8 @@ fn merge_json_values(base: &mut Value, overlay: Value) {
 /// Returns an error if an existing candidate config file cannot be read, parsed as JSONC,
 /// or deserialized into [`ZedConfig`].
 pub fn load_config_from_paths(paths: &ConfigPaths) -> Result<(ZedConfig, ConfigSource)> {
-    if let Some(path) = paths.project_standalone.as_deref()
-        && path.is_file()
-    {
-        return Ok((
-            read_standalone_file(path)?,
-            ConfigSource::ProjectStandaloneFile(path.to_path_buf()),
-        ));
+    if let Some(found) = try_load_project_standalone(paths)? {
+        return Ok(found);
     }
 
     load_zed_settings_layers(paths)
@@ -558,28 +543,23 @@ pub fn load_validated_config_or_default() -> (ZedConfig, RuntimeConfig, ConfigSo
     load_validated_config_from_paths_or_default(&paths)
 }
 
-/// Resolve configuration when LSP receives `initialization_options` or `didChangeConfiguration` from Zed:
+/// Resolve configuration using explicit `ConfigPaths` when LSP receives `initialization_options`
+/// or `didChangeConfiguration` from Zed:
 /// 1. If `<workspace_root>/.zed/rstrans.json` exists, it ALWAYS takes precedence over `settings.json`.
 /// 2. Otherwise, if Zed passed non-empty LSP settings (which already merge `.zed/settings.json` +
 ///    `~/.config/zed/settings.json`), apply that payload.
-/// 3. Otherwise, fall back to disk discovery (`project .zed/settings.json` -> `~/.config/zed/settings.json`
-///    -> defaults).
+/// 3. Otherwise, fall back to disk discovery (`project .zed/settings.json` -> global settings if
+///    present in `paths` -> defaults).
 ///
 /// # Errors
 /// Returns an error if `.zed/rstrans.json`, `incoming_settings`, or a fallback Zed settings
 /// file fails to read, parse, or deserialize into [`ZedConfig`].
-pub fn resolve_for_lsp_update(
-    workspace_root: Option<&Path>,
+pub fn resolve_for_lsp_update_with_paths(
+    paths: &ConfigPaths,
     incoming_settings: Value,
 ) -> Result<(ZedConfig, ConfigSource)> {
-    let paths = ConfigPaths::discover(workspace_root);
-    if let Some(path) = paths.project_standalone.as_deref()
-        && path.is_file()
-    {
-        return Ok((
-            read_standalone_file(path)?,
-            ConfigSource::ProjectStandaloneFile(path.to_path_buf()),
-        ));
+    if let Some(found) = try_load_project_standalone(paths)? {
+        return Ok(found);
     }
 
     let payload = unwrap_rstrans_envelope(incoming_settings);
@@ -593,7 +573,16 @@ pub fn resolve_for_lsp_update(
         return Ok((cfg, ConfigSource::LspPayload));
     }
 
-    load_zed_settings_layers(&paths)
+    load_zed_settings_layers(paths)
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Convert a `file://` LSP URI string to a local Linux [`PathBuf`].
@@ -624,15 +613,10 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let mut i = 0;
     while i < bytes.len() {
         let byte = if bytes[i] == b'%' {
-            let b1 = *bytes.get(i + 1)?;
-            let b2 = *bytes.get(i + 2)?;
-            if !b1.is_ascii_hexdigit() || !b2.is_ascii_hexdigit() {
-                return None;
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
-            let val = u8::from_str_radix(hex, 16).ok()?;
+            let hi = hex_nibble(*bytes.get(i + 1)?)?;
+            let lo = hex_nibble(*bytes.get(i + 2)?)?;
             i += 3;
-            val
+            (hi << 4) | lo
         } else {
             let val = bytes[i];
             i += 1;
@@ -714,6 +698,7 @@ fn extract_zed_lsp_section(mut root: Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstrans_protocol::config::ProviderType;
     use tempfile::tempdir;
 
     #[test]
@@ -837,8 +822,13 @@ mod tests {
         let standalone = zed_dir.join("rstrans.json");
         fs::write(&standalone, r#"{ "languages": { "target": "ko" } }"#).expect("write");
 
-        let (cfg, src) = resolve_for_lsp_update(
-            Some(dir.path()),
+        let paths = ConfigPaths {
+            project_standalone: Some(standalone.clone()),
+            project_zed_settings: None,
+            global_zed_settings: None,
+        };
+        let (cfg, src) = resolve_for_lsp_update_with_paths(
+            &paths,
             serde_json::json!({ "languages": { "target": "zh-CN" } }),
         )
         .expect("resolve");
@@ -849,8 +839,13 @@ mod tests {
     #[test]
     fn lsp_update_uses_payload_when_no_project_standalone_exists() {
         let dir = tempdir().expect("tempdir");
-        let (cfg, src) = resolve_for_lsp_update(
-            Some(dir.path()),
+        let paths = ConfigPaths {
+            project_standalone: Some(project_standalone_config_path(dir.path())),
+            project_zed_settings: Some(project_zed_settings_path(dir.path())),
+            global_zed_settings: None,
+        };
+        let (cfg, src) = resolve_for_lsp_update_with_paths(
+            &paths,
             serde_json::json!({ "browse": { "mode": "inlayHint" } }),
         )
         .expect("resolve");
@@ -858,8 +853,8 @@ mod tests {
         assert_eq!(cfg.browse.mode, BrowseMode::InlayHint);
 
         // Also supports nested `{"rstrans": {...}}` envelope sent by generic LSP clients.
-        let (cfg2, src2) = resolve_for_lsp_update(
-            Some(dir.path()),
+        let (cfg2, src2) = resolve_for_lsp_update_with_paths(
+            &paths,
             serde_json::json!({ "rstrans": { "browse": { "mode": "codeLens" } } }),
         )
         .expect("resolve envelope");
@@ -1013,8 +1008,13 @@ mod tests {
         );
 
         let dir = tempdir().expect("tempdir");
+        let paths = ConfigPaths {
+            project_standalone: Some(project_standalone_config_path(dir.path())),
+            project_zed_settings: Some(project_zed_settings_path(dir.path())),
+            global_zed_settings: None,
+        };
         let (cfg, src) =
-            resolve_for_lsp_update(Some(dir.path()), serde_json::json!({ "rstrans": null }))
+            resolve_for_lsp_update_with_paths(&paths, serde_json::json!({ "rstrans": null }))
                 .expect("null envelope");
         assert_eq!(
             src,
@@ -1157,7 +1157,6 @@ mod tests {
                 mirror: None,
                 base_url: Some("https://api.example.com/v1".to_owned()),
                 model: Some("gpt-4o-mini".to_owned()),
-                api_key_secret: None,
                 api_key_env: Some("  PATH  ".to_owned()),
                 api_key: Some("   ".to_owned()),
                 rate_limit: None,

@@ -1,7 +1,8 @@
 //! Thread-safe document store caching parsed comments and string spans per `(uri, version)`.
 
 use std::cmp::Ordering;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use dashmap::DashMap;
 use rstrans_protocol::types::{DocSyncParams, Position, Range};
@@ -34,8 +35,8 @@ struct DocumentEntry {
     )]
     text: Arc<String>,
     line_index: Arc<LineIndex>,
-    comments: Vec<CommentBlock>,
-    strings: Vec<StringSpan>,
+    comments: Arc<[CommentBlock]>,
+    strings: Arc<[StringSpan]>,
 }
 
 /// Cheap `Arc`-backed immutable snapshot of a synchronized document.
@@ -211,17 +212,35 @@ enum SyncPolicy {
 /// Pre-extracting `Vec<CommentBlock>` and `Vec<StringSpan>` avoids sharing or
 /// locking a `tree-sitter::Tree` across threads while keeping hover and viewport
 /// lookups lock-free and O(log N).
+const fn pack_merge_state(epoch: u64, mode: MergeLineComments) -> u64 {
+    let mode_bit = match mode {
+        MergeLineComments::Enabled => 1,
+        MergeLineComments::Disabled => 0,
+    };
+    (epoch << 1) | mode_bit
+}
+
+const fn unpack_merge_state(packed: u64) -> (u64, MergeLineComments) {
+    let mode = if packed & 1 == 1 {
+        MergeLineComments::Enabled
+    } else {
+        MergeLineComments::Disabled
+    };
+    (packed >> 1, mode)
+}
+
+/// Thread-safe cache of extracted document snapshots keyed by URI.
 #[derive(Debug)]
 pub struct DocStore {
-    docs: DashMap<String, Arc<DocumentEntry>>,
-    merge_state: RwLock<(u64, MergeLineComments)>,
+    docs: DashMap<Arc<str>, Arc<DocumentEntry>>,
+    merge_state: AtomicU64,
 }
 
 impl Default for DocStore {
     fn default() -> Self {
         Self {
             docs: DashMap::new(),
-            merge_state: RwLock::new((0, MergeLineComments::Enabled)),
+            merge_state: AtomicU64::new(pack_merge_state(0, MergeLineComments::Enabled)),
         }
     }
 }
@@ -290,13 +309,13 @@ impl DocStore {
                     self.evict_if_not_newer(&params.uri, params.version);
                 }
                 SyncPolicy::ReplaceAnyVersion => {
-                    self.docs.remove(&params.uri);
+                    self.docs.remove(params.uri.as_str());
                 }
             }
             return SyncOutcome::SkippedTooLarge;
         }
 
-        if let Some(existing) = self.docs.get(&params.uri) {
+        if let Some(existing) = self.docs.get(params.uri.as_str()) {
             if policy == SyncPolicy::IgnoreStaleVersion && params.version < existing.version {
                 return SyncOutcome::Synced;
             }
@@ -309,15 +328,16 @@ impl DocStore {
             }
         }
 
-        let (merge_epoch, _) = *self.merge_state.read().expect("merge_state lock poisoned");
+        let (merge_epoch, _) = unpack_merge_state(self.merge_state.load(AtomicOrdering::Acquire));
         let version = params.version;
         let uri_arc: Arc<str> = Arc::from(params.uri.as_str());
         let language_id: Arc<str> = Arc::from(params.language_id);
         let text = Arc::new(params.text);
         let line_index = Arc::new(LineIndex::new(&text));
         let extracted = extract_spans(&uri_arc, &language_id, &text, &line_index);
-        let comments =
-            merge_comments_with_options(extracted.comments, &text, &line_index, merge_adjacent);
+        let comments: Arc<[CommentBlock]> =
+            merge_comments_with_options(extracted.comments, &text, &line_index, merge_adjacent)
+                .into();
 
         let entry = Arc::new(DocumentEntry {
             uri: Arc::clone(&uri_arc),
@@ -328,16 +348,16 @@ impl DocStore {
             text,
             line_index,
             comments,
-            strings: extracted.strings,
+            strings: extracted.strings.into(),
         });
 
-        self.insert_and_reconcile(params.uri, &entry, policy, merge_epoch);
+        self.insert_and_reconcile(uri_arc, &entry, policy, merge_epoch);
         SyncOutcome::Synced
     }
 
     fn insert_and_reconcile(
         &self,
-        uri_key: String,
+        uri_key: Arc<str>,
         entry: &Arc<DocumentEntry>,
         policy: SyncPolicy,
         merge_epoch: u64,
@@ -373,7 +393,7 @@ impl DocStore {
             .or_insert_with(|| Arc::clone(entry));
 
         let (latest_epoch, latest_mode) =
-            *self.merge_state.read().expect("merge_state lock poisoned");
+            unpack_merge_state(self.merge_state.load(AtomicOrdering::Acquire));
         let target = if let Some((fallback_epoch, fallback_mode)) = stale_epoch_fallback {
             if latest_epoch > fallback_epoch {
                 Some((latest_epoch, latest_mode, Some(fallback_epoch)))
@@ -394,65 +414,91 @@ impl DocStore {
     fn apply_remerged_entry(
         &self,
         entry: &Arc<DocumentEntry>,
-        target_epoch: u64,
-        target_mode: MergeLineComments,
+        mut target_epoch: u64,
+        mut target_mode: MergeLineComments,
         fallback_epoch: Option<u64>,
     ) {
         let version = entry.version;
-        let re_extracted = extract_spans(
-            &entry.uri,
-            &entry.language_id,
-            &entry.text,
-            &entry.line_index,
-        );
-        let remerged = merge_comments_with_options(
-            re_extracted.comments,
-            &entry.text,
-            &entry.line_index,
-            target_mode,
-        );
-        let updated = Arc::new(DocumentEntry {
-            uri: Arc::clone(&entry.uri),
-            version,
-            language_id: Arc::clone(&entry.language_id),
-            merge_adjacent: target_mode,
-            merge_epoch: target_epoch,
-            text: Arc::clone(&entry.text),
-            line_index: Arc::clone(&entry.line_index),
-            comments: remerged,
-            strings: re_extracted.strings,
-        });
-        self.docs.alter(entry.uri.as_ref(), |_, latest| {
-            let can_apply = match fallback_epoch {
-                Some(fb) => {
-                    latest.version == version
-                        && (latest.merge_epoch < target_epoch
-                            || (latest.merge_epoch == fb
-                                && (latest.language_id != entry.language_id
-                                    || latest.text.as_str() != entry.text.as_str())))
-                }
-                None => {
-                    latest.version == version
-                        && latest.merge_epoch < target_epoch
-                        && latest.language_id == entry.language_id
-                        && latest.text.as_str() == entry.text.as_str()
-                }
-            };
-            if can_apply { updated } else { latest }
-        });
+        loop {
+            let re_extracted = extract_spans(
+                &entry.uri,
+                &entry.language_id,
+                &entry.text,
+                &entry.line_index,
+            );
+            let remerged: Arc<[CommentBlock]> = merge_comments_with_options(
+                re_extracted.comments,
+                &entry.text,
+                &entry.line_index,
+                target_mode,
+            )
+            .into();
+            let updated = Arc::new(DocumentEntry {
+                uri: Arc::clone(&entry.uri),
+                version,
+                language_id: Arc::clone(&entry.language_id),
+                merge_adjacent: target_mode,
+                merge_epoch: target_epoch,
+                text: Arc::clone(&entry.text),
+                line_index: Arc::clone(&entry.line_index),
+                comments: remerged,
+                strings: re_extracted.strings.into(),
+            });
+            let mut retry_newer = false;
+            self.docs.alter(entry.uri.as_ref(), |_, latest| {
+                let text_differs = latest.language_id != entry.language_id
+                    || latest.text.as_str() != entry.text.as_str();
+                let can_apply = match fallback_epoch {
+                    Some(fb) => {
+                        if latest.version == version
+                            && latest.merge_epoch > target_epoch
+                            && text_differs
+                        {
+                            retry_newer = true;
+                            false
+                        } else {
+                            latest.version == version
+                                && (latest.merge_epoch < target_epoch
+                                    || (latest.merge_epoch == fb && text_differs))
+                        }
+                    }
+                    None => {
+                        latest.version == version
+                            && latest.merge_epoch < target_epoch
+                            && !text_differs
+                    }
+                };
+                if can_apply { updated } else { latest }
+            });
+            if !retry_newer {
+                break;
+            }
+            let (next_epoch, next_mode) =
+                unpack_merge_state(self.merge_state.load(AtomicOrdering::Acquire));
+            if next_epoch <= target_epoch {
+                break;
+            }
+            target_epoch = next_epoch;
+            target_mode = next_mode;
+        }
     }
 
     /// Re-extract comments for every synced document whose `merge_adjacent` mode or epoch lags behind.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal `merge_state` lock is poisoned.
     pub fn reextract_all(&self, merge_adjacent: MergeLineComments) {
-        let new_epoch = {
-            let mut state = self.merge_state.write().expect("merge_state lock poisoned");
-            let next = state.0.saturating_add(1);
-            *state = (next, merge_adjacent);
-            next
+        let mut current = self.merge_state.load(AtomicOrdering::Acquire);
+        let new_epoch = loop {
+            let (epoch, _) = unpack_merge_state(current);
+            let next_epoch = epoch.saturating_add(1);
+            let next_packed = pack_merge_state(next_epoch, merge_adjacent);
+            match self.merge_state.compare_exchange_weak(
+                current,
+                next_packed,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            ) {
+                Ok(_) => break next_epoch,
+                Err(observed) => current = observed,
+            }
         };
         self.reextract_all_with_epoch(merge_adjacent, new_epoch);
     }
@@ -477,18 +523,19 @@ impl DocStore {
                     merge_epoch: new_epoch,
                     text: Arc::clone(&doc.text),
                     line_index: Arc::clone(&doc.line_index),
-                    comments: doc.comments.clone(),
-                    strings: doc.strings.clone(),
+                    comments: Arc::clone(&doc.comments),
+                    strings: Arc::clone(&doc.strings),
                 })
             } else {
                 let extracted =
                     extract_spans(&doc.uri, &doc.language_id, &doc.text, &doc.line_index);
-                let comments = merge_comments_with_options(
+                let comments: Arc<[CommentBlock]> = merge_comments_with_options(
                     extracted.comments,
                     &doc.text,
                     &doc.line_index,
                     merge_adjacent,
-                );
+                )
+                .into();
                 Arc::new(DocumentEntry {
                     uri: Arc::clone(&doc.uri),
                     version: doc.version,
@@ -498,7 +545,7 @@ impl DocStore {
                     text: Arc::clone(&doc.text),
                     line_index: Arc::clone(&doc.line_index),
                     comments,
-                    strings: extracted.strings,
+                    strings: extracted.strings.into(),
                 })
             };
             // Only replace if no newer document version or merge epoch raced ahead during re-extraction.
@@ -1030,13 +1077,10 @@ mod tests {
         );
 
         // Overlapping reextract_all: newer epoch 2 (Enabled) lands first; stale epoch 1 (Disabled) must not roll back.
-        {
-            let mut state = store
-                .merge_state
-                .write()
-                .expect("merge_state lock poisoned");
-            *state = (2, MergeLineComments::Enabled);
-        }
+        store.merge_state.store(
+            pack_merge_state(2, MergeLineComments::Enabled),
+            AtomicOrdering::Release,
+        );
         store.reextract_all_with_epoch(MergeLineComments::Enabled, 2);
         store.reextract_all_with_epoch(MergeLineComments::Disabled, 1);
         let snap = store.get_snapshot("file:///race.rs").expect("snapshot");
@@ -1069,11 +1113,11 @@ mod tests {
             merge_epoch: 0,
             text,
             line_index,
-            comments,
-            strings: extracted.strings,
+            comments: comments.into(),
+            strings: extracted.strings.into(),
         });
         store.insert_and_reconcile(
-            stale_uri.to_owned(),
+            Arc::from(stale_uri),
             &stale_entry,
             SyncPolicy::IgnoreStaleVersion,
             0,
@@ -1109,11 +1153,11 @@ mod tests {
             merge_epoch: 0,
             text: new_text,
             line_index: new_idx,
-            comments: new_comments,
-            strings: new_spans.strings,
+            comments: new_comments.into(),
+            strings: new_spans.strings.into(),
         });
         store.insert_and_reconcile(
-            stale_uri.to_owned(),
+            Arc::from(stale_uri),
             &same_ver_stale,
             SyncPolicy::IgnoreStaleVersion,
             0,

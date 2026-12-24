@@ -1,4 +1,4 @@
-//! Runtime configuration schema mirroring VS Code `settings.json`.
+//! Runtime configuration schema shared across `rstrans` crates.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -86,9 +86,6 @@ pub struct ProviderConfig {
     /// Optional model identifier for LLM providers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Optional VS Code `SecretStorage` key name for API key resolution.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key_secret: Option<String>,
     /// Optional environment variable name for API key resolution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
@@ -116,7 +113,6 @@ impl fmt::Debug for ProviderConfig {
             .field("mirror", &self.mirror)
             .field("base_url", &self.base_url)
             .field("model", &self.model)
-            .field("api_key_secret", &self.api_key_secret)
             .field("api_key_env", &self.api_key_env)
             .field("api_key", &redacted_key)
             .field("rate_limit", &self.rate_limit)
@@ -143,7 +139,6 @@ impl ProviderConfig {
             mirror: None,
             base_url: None,
             model: None,
-            api_key_secret: None,
             api_key_env: None,
             api_key: None,
             rate_limit: None,
@@ -179,13 +174,39 @@ impl Default for LanguagesConfig {
 }
 
 /// Network transport settings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct NetworkConfig {
-    /// Optional HTTP or SOCKS proxy URL.
+    /// Optional HTTP or SOCKS proxy URL (credentials redacted in `Debug` output).
     pub proxy: Option<String>,
     /// Default request timeout in milliseconds.
     pub timeout_ms: u64,
+}
+
+fn redact_proxy_url(raw: &str) -> String {
+    if let Some((scheme, rest)) = raw.split_once("://") {
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some((_, host)) = authority.rsplit_once('@') {
+            return format!("{scheme}://[REDACTED]@{host}{}", &rest[authority_end..]);
+        }
+        return raw.to_owned();
+    }
+    if raw.contains('@') {
+        "[REDACTED]".to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+impl fmt::Debug for NetworkConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_proxy = self.proxy.as_deref().map(redact_proxy_url);
+        f.debug_struct("NetworkConfig")
+            .field("proxy", &redacted_proxy)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
 }
 
 impl Default for NetworkConfig {
@@ -237,6 +258,9 @@ pub struct CacheConfig {
     /// Maximum entries retained in the SQLite disk cache.
     pub max_disk_entries: usize,
     /// Entry time-to-live in days.
+    ///
+    /// [`RuntimeConfig::validate`] requires `ttl_days >= 1`. A value of `0` disables TTL
+    /// expiration only for direct `rstrans-cache` callers and unit tests.
     pub ttl_days: u64,
 }
 
@@ -286,164 +310,6 @@ pub enum HoverDisplayMode {
     PrependAbove,
 }
 
-/// Hover translation feature settings.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "mirrors VS Code settings.json hover flags"
-)]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct HoverConfig {
-    /// Enable automatic hover translation.
-    pub enabled: bool,
-    /// Hover debounce delay in milliseconds.
-    pub debounce_ms: u64,
-    /// Display mode for hover popups.
-    pub content_mode: HoverDisplayMode,
-    /// Translate comments on hover.
-    pub translate_comments: bool,
-    /// Translate string literals on hover.
-    pub translate_strings: bool,
-    /// Translate LSP hover documentation.
-    pub translate_lsp: bool,
-    /// Translate diagnostic messages on hover.
-    pub translate_diagnostics: bool,
-    /// Include an action link to replace the comment/selection inline.
-    pub show_replace_action: bool,
-}
-
-impl Default for HoverConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            debounce_ms: 100,
-            content_mode: HoverDisplayMode::Replace,
-            translate_comments: true,
-            translate_strings: true,
-            translate_lsp: true,
-            translate_diagnostics: true,
-            show_replace_action: true,
-        }
-    }
-}
-
-/// Viewport comment browse-mode settings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct BrowseConfig {
-    /// Whether global below-line comment contrast is enabled.
-    pub enabled: bool,
-    /// Extra lines above and below the visible range to prefetch.
-    pub viewport_buffer_lines: u32,
-    /// Scroll debounce delay in milliseconds.
-    pub scroll_debounce_ms: u64,
-    /// Target column width for wrapped comment lines.
-    pub max_line_width: usize,
-}
-
-impl Default for BrowseConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            viewport_buffer_lines: 15,
-            scroll_debounce_ms: 300,
-            max_line_width: 80,
-        }
-    }
-}
-
-/// Identifier naming convention for variable-name generation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum NamingStyle {
-    /// `camelCase` identifier style.
-    #[serde(rename = "camelCase")]
-    CamelCase,
-    /// `PascalCase` identifier style.
-    #[serde(rename = "PascalCase")]
-    PascalCase,
-    /// `snake_case` identifier style.
-    #[serde(rename = "snake_case")]
-    SnakeCase,
-    /// `SCREAMING_SNAKE_CASE` identifier style.
-    #[serde(rename = "SCREAMING_SNAKE_CASE")]
-    ScreamingSnakeCase,
-    /// `kebab-case` identifier style.
-    #[serde(rename = "kebab-case")]
-    KebabCase,
-}
-
-impl NamingStyle {
-    /// All supported naming styles in default display order.
-    pub const ALL: [Self; 5] = [
-        Self::CamelCase,
-        Self::PascalCase,
-        Self::SnakeCase,
-        Self::ScreamingSnakeCase,
-        Self::KebabCase,
-    ];
-
-    /// Return all supported naming styles in default display order.
-    #[must_use]
-    pub fn default_styles() -> Vec<Self> {
-        Self::ALL.to_vec()
-    }
-}
-
-/// Edit-assist settings for replacement and identifier generation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct EditAssistConfig {
-    /// Automatically swap between target and secondary languages on replace.
-    pub bidirectional_replace: bool,
-    /// Preserve comment markers and indentation when replacing comments.
-    pub preserve_comment_prefix: bool,
-    /// Naming styles generated for variable-name translation.
-    pub var_name_styles: Vec<NamingStyle>,
-}
-
-impl Default for EditAssistConfig {
-    fn default() -> Self {
-        Self {
-            bidirectional_replace: true,
-            preserve_comment_prefix: true,
-            var_name_styles: NamingStyle::default_styles(),
-        }
-    }
-}
-
-/// Rendering mode for translated Markdown previews.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum MarkdownViewMode {
-    /// Show source and translation together per block.
-    #[default]
-    Bilingual,
-    /// Show only the translated Markdown blocks.
-    Replace,
-}
-
-/// Markdown preview translation settings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct MarkdownConfig {
-    /// Default view mode for Markdown previews.
-    pub default_view_mode: MarkdownViewMode,
-    /// Edit debounce delay in milliseconds before re-rendering.
-    pub edit_debounce_ms: u64,
-    /// Keep editor and preview scroll positions synchronized.
-    pub sync_scroll: bool,
-}
-
-impl Default for MarkdownConfig {
-    fn default() -> Self {
-        Self {
-            default_view_mode: MarkdownViewMode::Bilingual,
-            edit_debounce_ms: 400,
-            sync_scroll: true,
-        }
-    }
-}
-
 /// Glossary and term-protection settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -469,55 +335,7 @@ impl Default for GlossaryConfig {
     }
 }
 
-/// Sidebar UI and history retention settings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct SidebarConfig {
-    /// Record ad-hoc translations in persistent history.
-    pub history_enabled: bool,
-    /// Maximum number of history entries retained.
-    pub max_history_entries: usize,
-}
-
-impl Default for SidebarConfig {
-    fn default() -> Self {
-        Self {
-            history_enabled: true,
-            max_history_entries: 200,
-        }
-    }
-}
-
-/// Daemon log verbosity level.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum LogLevel {
-    /// Error events only.
-    Error,
-    /// Warnings and errors.
-    Warn,
-    /// Informational lifecycle and summary logs.
-    #[default]
-    Info,
-    /// Detailed debugging output.
-    Debug,
-    /// Verbose trace output.
-    Trace,
-}
-
-/// Logging configuration.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct LoggingConfig {
-    /// Active log filter level.
-    pub level: LogLevel,
-}
-
-fn default_providers() -> Vec<ProviderConfig> {
-    vec![ProviderConfig::default_google()]
-}
-
-/// Complete runtime configuration synchronized to the daemon.
+/// Complete runtime configuration shared across engine and cache layers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RuntimeConfig {
@@ -533,40 +351,55 @@ pub struct RuntimeConfig {
     pub cache: CacheConfig,
     /// Tree-sitter extraction settings.
     pub extract: ExtractConfig,
-    /// Hover translation settings.
-    pub hover: HoverConfig,
-    /// Browse-mode viewport settings.
-    pub browse: BrowseConfig,
-    /// Edit-assist replacement and naming settings.
-    pub edit_assist: EditAssistConfig,
-    /// Markdown preview settings.
-    pub markdown: MarkdownConfig,
     /// Glossary and term-protection settings.
     pub glossary: GlossaryConfig,
-    /// Sidebar and history settings.
-    pub sidebar: SidebarConfig,
-    /// Daemon logging settings.
-    pub logging: LoggingConfig,
 }
 
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
-            providers: default_providers(),
+            providers: vec![ProviderConfig::default_google()],
             languages: LanguagesConfig::default(),
             network: NetworkConfig::default(),
             circuit_breaker: CircuitBreakerConfig::default(),
             cache: CacheConfig::default(),
             extract: ExtractConfig::default(),
-            hover: HoverConfig::default(),
-            browse: BrowseConfig::default(),
-            edit_assist: EditAssistConfig::default(),
-            markdown: MarkdownConfig::default(),
             glossary: GlossaryConfig::default(),
-            sidebar: SidebarConfig::default(),
-            logging: LoggingConfig::default(),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AllowAuto {
+    Yes,
+    No,
+}
+
+fn validate_lang_tag(field: &str, value: &str, allow_auto: AllowAuto) -> Result<(), ProtocolError> {
+    if value.trim().is_empty() {
+        return Err(ProtocolError::InvalidConfig(format!(
+            "{field} must not be empty"
+        )));
+    }
+    if value != value.trim() {
+        return Err(ProtocolError::InvalidConfig(format!(
+            "{field} must not have leading or trailing whitespace: {value:?}"
+        )));
+    }
+    if value
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(ProtocolError::InvalidConfig(format!(
+            "{field} must not contain whitespace or control characters: {value:?}"
+        )));
+    }
+    if matches!(allow_auto, AllowAuto::No) && value.eq_ignore_ascii_case("auto") {
+        return Err(ProtocolError::InvalidConfig(format!(
+            "{field} must not be \"auto\""
+        )));
+    }
+    Ok(())
 }
 
 impl RuntimeConfig {
@@ -574,19 +407,16 @@ impl RuntimeConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`ProtocolError::InvalidConfig`] if any provider ID or numeric
-    /// configuration parameter violates its required bounds.
+    /// Returns [`ProtocolError::InvalidConfig`] if any language tag, provider ID,
+    /// or numeric configuration parameter violates its required bounds.
     pub fn validate(&self) -> Result<(), ProtocolError> {
-        if self.languages.source.trim().is_empty() {
-            return Err(ProtocolError::InvalidConfig(
-                "languages.source must not be empty".to_owned(),
-            ));
-        }
-        if self.languages.target.trim().is_empty() {
-            return Err(ProtocolError::InvalidConfig(
-                "languages.target must not be empty".to_owned(),
-            ));
-        }
+        validate_lang_tag("languages.source", &self.languages.source, AllowAuto::Yes)?;
+        validate_lang_tag("languages.target", &self.languages.target, AllowAuto::No)?;
+        validate_lang_tag(
+            "languages.secondary",
+            &self.languages.secondary,
+            AllowAuto::No,
+        )?;
 
         let mut seen_ids = HashSet::with_capacity(self.providers.len());
         for provider in &self.providers {
@@ -609,16 +439,6 @@ impl RuntimeConfig {
         if self.extract.max_file_size_bytes < 1024 {
             return Err(ProtocolError::InvalidConfig(
                 "extract.maxFileSizeBytes must be >= 1024".to_owned(),
-            ));
-        }
-        if self.browse.max_line_width < 20 {
-            return Err(ProtocolError::InvalidConfig(
-                "browse.maxLineWidth must be >= 20".to_owned(),
-            ));
-        }
-        if self.sidebar.max_history_entries < 1 {
-            return Err(ProtocolError::InvalidConfig(
-                "sidebar.maxHistoryEntries must be >= 1".to_owned(),
             ));
         }
 
@@ -788,19 +608,57 @@ mod tests {
             "max_file_size_bytes < 1024 rejected"
         );
 
-        let mut bad_line_width = RuntimeConfig::default();
-        bad_line_width.browse.max_line_width = 19;
-        assert!(
-            bad_line_width.validate().is_err(),
-            "max_line_width < 20 rejected"
-        );
-
-        let mut bad_history = RuntimeConfig::default();
-        bad_history.sidebar.max_history_entries = 0;
-        assert!(
-            bad_history.validate().is_err(),
-            "max_history_entries=0 rejected"
-        );
+        for (label, mut cfg) in [
+            ("target=auto", {
+                let mut c = RuntimeConfig::default();
+                c.languages.target = "auto".to_owned();
+                c
+            }),
+            ("target=AUTO", {
+                let mut c = RuntimeConfig::default();
+                c.languages.target = "AUTO".to_owned();
+                c
+            }),
+            ("target padded", {
+                let mut c = RuntimeConfig::default();
+                c.languages.target = " zh-CN ".to_owned();
+                c
+            }),
+            ("source padded", {
+                let mut c = RuntimeConfig::default();
+                c.languages.source = " en\n".to_owned();
+                c
+            }),
+            ("source internal space", {
+                let mut c = RuntimeConfig::default();
+                c.languages.source = "en US".to_owned();
+                c
+            }),
+            ("secondary empty", {
+                let mut c = RuntimeConfig::default();
+                c.languages.secondary = "  ".to_owned();
+                c
+            }),
+            ("secondary=auto", {
+                let mut c = RuntimeConfig::default();
+                c.languages.secondary = "auto".to_owned();
+                c
+            }),
+            ("secondary control char", {
+                let mut c = RuntimeConfig::default();
+                c.languages.secondary = "zh\tCN".to_owned();
+                c
+            }),
+        ] {
+            assert!(
+                matches!(cfg.validate(), Err(ProtocolError::InvalidConfig(_))),
+                "{label} must be rejected"
+            );
+            cfg.languages.source = "auto".to_owned();
+            cfg.languages.target = "zh-CN".to_owned();
+            cfg.languages.secondary = "en".to_owned();
+            assert!(cfg.validate().is_ok(), "clean tags valid after {label}");
+        }
     }
 
     #[test]

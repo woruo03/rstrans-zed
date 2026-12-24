@@ -143,78 +143,10 @@ fn try_skip_doc_tag(text: &str, start: usize) -> Option<usize> {
     Some(i)
 }
 
+use crate::protect::{advance_eol, find_fenced_code_block_end, try_skip_inline_code_span};
+
 fn try_skip_fenced_code_block(bytes: &[u8], start: usize) -> Option<usize> {
-    let ch = *bytes.get(start)?;
-    if ch != b'`' && ch != b'~' {
-        return None;
-    }
-    let fence_len = bytes[start..].iter().take_while(|&&b| b == ch).count();
-    if fence_len < 3 {
-        return None;
-    }
-    let after_fence = start + fence_len;
-    let line_end = bytes[after_fence..]
-        .iter()
-        .position(|&b| b == b'\n')
-        .map_or(bytes.len(), |rel| after_fence + rel);
-    if ch == b'`' && bytes[after_fence..line_end].contains(&b'`') {
-        return None;
-    }
-    if line_end == bytes.len() {
-        return Some(bytes.len());
-    }
-
-    let mut scan = line_end + 1;
-    while scan < bytes.len() {
-        let lp = skip_horizontal_spaces(bytes, scan);
-        let close_len = bytes[lp..].iter().take_while(|&&b| b == ch).count();
-        let close_after = lp + close_len;
-        let close_line_end = bytes[close_after..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(bytes.len(), |rel| close_after + rel);
-        if close_len >= fence_len
-            && bytes[close_after..close_line_end]
-                .iter()
-                .all(|&b| matches!(b, b' ' | b'\t' | b'\r'))
-        {
-            return Some(if close_line_end < bytes.len() {
-                close_line_end + 1
-            } else {
-                close_line_end
-            });
-        }
-        scan = if close_line_end < bytes.len() {
-            close_line_end + 1
-        } else {
-            bytes.len()
-        };
-    }
-    // Unclosed fenced block extends to end of comment text.
-    Some(bytes.len())
-}
-
-fn try_skip_inline_code_span(bytes: &[u8], start: usize) -> Option<usize> {
-    if *bytes.get(start)? != b'`' {
-        return None;
-    }
-    let open_ticks = bytes[start..].iter().take_while(|&&b| b == b'`').count();
-    let mut j = start + open_ticks;
-    while j < bytes.len() {
-        if matches!(bytes[j], b'\n' | b'\r') {
-            return None;
-        }
-        if bytes[j] == b'`' {
-            let close_ticks = bytes[j..].iter().take_while(|&&b| b == b'`').count();
-            if close_ticks == open_ticks {
-                return (j > start + open_ticks).then_some(j + close_ticks);
-            }
-            j += close_ticks;
-            continue;
-        }
-        j += 1;
-    }
-    None
+    find_fenced_code_block_end(bytes, start).map(|end| advance_eol(bytes, end))
 }
 
 /// Strip non-prose code markup (fenced code blocks, Doxygen/JSDoc tags, inline backtick code
@@ -457,7 +389,6 @@ pub fn is_target_language(text: &str, target: &str) -> bool {
                 && counts.thai == 0
                 && counts.hebrew == 0
                 && counts.latin > 0
-                && counts.latin * 10 >= total * 7
         }
         _ => detect_language_from_counts(&counts) == target_base,
     }

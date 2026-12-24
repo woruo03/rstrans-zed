@@ -2,17 +2,22 @@
 
 use lsp_types::{Hover, HoverContents, HoverParams, MarkupContent, MarkupKind};
 use rstrans_engine::TranslationEngine;
-use rstrans_engine::pipeline::{BatchTranslateRequest, SkipTargetLang};
-use rstrans_engine::providers::TranslateMode;
 use rstrans_extract::is_meaningful_content;
+use rstrans_protocol::config::HoverDisplayMode;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ZedConfig;
 use crate::doc::{DocumentManager, to_lsp_range, to_rstrans_pos};
 use crate::features::{
     LineSplitMode, build_line_specs, collect_block_translation, format_hover_markdown,
-    format_markdown_hard_breaks, unwrap_comment_soft_newlines,
+    format_markdown_hard_breaks, standard_batch_request, unwrap_comment_soft_newlines,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HoverTarget {
+    Comment,
+    StringLiteral,
+}
 
 /// Translate the comment block or meaningful string literal at the hover position.
 ///
@@ -37,15 +42,23 @@ pub async fn handle_hover(
     let pos = to_rstrans_pos(params.text_document_position_params.position);
     let snapshot = docs.snapshot(uri)?;
 
-    let (source_text, span_range) = if config.hover.translate_comments
+    let (source_text, span_range, target) = if config.hover.translate_comments
         && let Some(comment) = snapshot.comment_at(pos)
     {
-        (comment.clean_text.as_str(), comment.range)
+        (
+            comment.clean_text.as_str(),
+            comment.range,
+            HoverTarget::Comment,
+        )
     } else if config.hover.translate_strings
         && let Some(string_span) = snapshot.string_at(pos)
         && (!config.extract.filter_trivial_strings || is_meaningful_content(&string_span.content))
     {
-        (string_span.content.as_str(), string_span.range)
+        (
+            string_span.content.as_str(),
+            string_span.range,
+            HoverTarget::StringLiteral,
+        )
     } else {
         return None;
     };
@@ -54,20 +67,22 @@ pub async fn handle_hover(
         return None;
     }
 
-    let skip = SkipTargetLang::from(config.languages.skip_if_target_lang);
-    let normalized = unwrap_comment_soft_newlines(source_text);
+    let (normalized, split_mode) = match target {
+        HoverTarget::Comment => (
+            unwrap_comment_soft_newlines(source_text),
+            LineSplitMode::PerLine,
+        ),
+        HoverTarget::StringLiteral => (
+            std::borrow::Cow::Borrowed(source_text),
+            LineSplitMode::VerbatimLines,
+        ),
+    };
     let mut texts = Vec::new();
-    let specs = build_line_specs(&normalized, LineSplitMode::PerLine, &mut texts);
+    let specs = build_line_specs(&normalized, split_mode, &mut texts);
     if texts.is_empty() {
         return None;
     }
-    let req = BatchTranslateRequest {
-        items: texts,
-        source_lang: None,
-        target_lang: None,
-        skip_target_lang: skip,
-        mode: TranslateMode::Standard,
-    };
+    let req = standard_batch_request(texts, config);
     let batch = match engine.translate_batch(req, cancel).await {
         Ok(batch) => batch,
         Err(err) => {
@@ -75,11 +90,15 @@ pub async fn handle_hover(
             return None;
         }
     };
-    let mut item_iter = batch.items.into_iter();
+    let mut item_iter = batch.items.into_iter().map(Some);
     let cleaned_translation = collect_block_translation(&normalized, &specs, &mut item_iter)?;
-    let orig_md = format_markdown_hard_breaks(source_text);
     let trans_md = format_markdown_hard_breaks(&cleaned_translation);
-    let body = format_hover_markdown(&orig_md, trans_md, config.hover.content_mode);
+    let body = if config.hover.content_mode == HoverDisplayMode::Replace {
+        trans_md.into_owned()
+    } else {
+        let orig_md = format_markdown_hard_breaks(source_text);
+        format_hover_markdown(&orig_md, trans_md, config.hover.content_mode)
+    };
     Some(Hover {
         contents: HoverContents::Markup(MarkupContent {
             kind: MarkupKind::Markdown,
@@ -330,6 +349,97 @@ mod tests {
         assert_eq!(
             mc.value,
             "@brief 构造草图  \n@param depth 哈希函数数  \n@throws std::invalid_argument 如果宽度或深度为零。"
+        );
+    }
+
+    #[tokio::test]
+    async fn hover_preserves_blank_paragraph_breaks_between_comment_paragraphs() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": {
+                        "content": "[\"第一段。\", \"第二段。\"]"
+                    }
+                }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (engine, mut cfg) = make_engine(format!("{}/v1", mock.uri()));
+        cfg.hover.enabled = true;
+        cfg.hover.content_mode = HoverDisplayMode::Replace;
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/hover_para.rs";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "// First paragraph.\n//\n// Second paragraph.\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let hovered = handle_hover(
+            &hover_params(uri, 0, 5),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("paragraph hover");
+        let HoverContents::Markup(mc) = hovered.contents else {
+            panic!("expected markup hover");
+        };
+        assert_eq!(mc.value, "第一段。\n\n第二段。");
+    }
+
+    #[tokio::test]
+    async fn hover_preserves_multiline_string_literal_breaks_and_at_tokens_verbatim() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": {
+                        "content": "[\"第一行。\", \"@throw away 第二行\"]"
+                    }
+                }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (engine, mut cfg) = make_engine(format!("{}/v1", mock.uri()));
+        cfg.hover.enabled = true;
+        cfg.hover.content_mode = HoverDisplayMode::Replace;
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/hover_multiline_str.rs";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "let msg = \"First line.\r\n@throw away second line\";\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let hovered = handle_hover(
+            &hover_params(uri, 0, 14),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("multiline string hover");
+        let HoverContents::Markup(mc) = hovered.contents else {
+            panic!("expected markup hover");
+        };
+        assert_eq!(
+            mc.value, "第一行。  \n@throw away 第二行",
+            "string literal hover must preserve line breaks and keep @throw away verbatim"
         );
     }
 }

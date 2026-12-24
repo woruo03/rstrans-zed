@@ -184,7 +184,12 @@ impl Glossary {
         // Sort longest-first so multi-word terms win over shorter substrings.
         let mut do_not_translate: Vec<String> = dnt_set.into_iter().collect();
         do_not_translate.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        let mut seen_dnt_lower = HashSet::with_capacity(do_not_translate.len());
+        do_not_translate.retain(|term| seen_dnt_lower.insert(term.to_lowercase()));
+
         terms.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        let mut seen_terms_lower = HashSet::with_capacity(terms.len());
+        terms.retain(|(src, _)| seen_terms_lower.insert(src.to_lowercase()));
 
         // Length-prefix entries so characters like '=' or control bytes can never collide.
         update_len_prefixed(&mut hasher, b"dnt");
@@ -308,15 +313,18 @@ impl Glossary {
         }
 
         let mut matched_terms = BTreeSet::new();
+        let mut matched_term_keys_lower = HashSet::new();
         let mut matched_dnt = BTreeSet::new();
         for text in texts {
             for (src, dst) in self.match_terms(text) {
+                matched_term_keys_lower.insert(src.to_lowercase());
                 matched_terms.insert((src, dst));
             }
             for term in self.match_dnt(text) {
                 matched_dnt.insert(term);
             }
         }
+        matched_dnt.retain(|term| !matched_term_keys_lower.contains(&term.to_lowercase()));
 
         if matched_terms.is_empty() && matched_dnt.is_empty() {
             return None;
@@ -424,12 +432,12 @@ pub(crate) fn find_term_span(haystack: &str, term: &str, from: usize) -> Option<
                     || haystack[..abs_start]
                         .chars()
                         .next_back()
-                        .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_');
+                        .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_');
                 let right_ok = !check_right
                     || haystack[abs_end..]
                         .chars()
                         .next()
-                        .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_');
+                        .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_');
                 if left_ok && right_ok {
                     return Some((abs_start, abs_end));
                 }
@@ -493,11 +501,11 @@ fn build_alternation_regex<'a>(entries: impl IntoIterator<Item = &'a str>) -> Op
         if entry.is_ascii() {
             let bytes = entry.as_bytes();
             if is_word_byte(bytes[0]) {
-                pattern.push_str(r"\b");
+                pattern.push_str(r"(?-u:\b)");
             }
             pattern.push_str(&regex::escape(entry));
             if is_word_byte(bytes[bytes.len() - 1]) {
-                pattern.push_str(r"\b");
+                pattern.push_str(r"(?-u:\b)");
             }
         } else {
             pattern.push_str(&regex::escape(entry));

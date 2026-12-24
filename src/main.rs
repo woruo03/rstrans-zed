@@ -75,6 +75,10 @@ fn main() -> Result<()> {
         Some(Command::CheckConfig) => {
             let (cfg, source) = rstrans_lsp::config::load_config()?;
             let validated = cfg.to_runtime_config()?;
+            for provider in validated.providers.iter().filter(|p| p.enabled) {
+                rstrans_engine::providers::build_provider(provider, &validated.network)
+                    .map_err(|err| anyhow::anyhow!("invalid provider '{}': {err}", provider.id))?;
+            }
             let enabled_providers: Vec<&str> = validated
                 .providers
                 .iter()

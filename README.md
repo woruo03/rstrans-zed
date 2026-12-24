@@ -15,7 +15,7 @@ Linux-focused code translation LSP and transparent stdio proxy for [Zed](https:/
 
 - **Standalone LSP (`zed-extension`)**: Rust, C, C++, Go, CMake, Make, TOML, Shell Script, YAML, JSONC, Dockerfile, Python, SQL, Lua.
 - **Transparent Stdio Proxy (`rstrans-lsp proxy`)**: Tested with `rust-analyzer` (Rust), `clangd` (C/C++), and `gopls` (Go).
-- **Requirements**: Linux (`x86_64` or `aarch64`), Rust toolchain (`rustup`, `cargo`), Zed.
+- **Requirements**: Linux (`x86_64` or `aarch64`), Rust toolchain (`rustup`, `cargo`, MSRV `>= 1.89`, Rust 2024 edition), Zed.
 
 ## Installation
 
@@ -52,10 +52,12 @@ First enable Zed's corresponding UI features in `~/.config/zed/settings.json`:
 
 Then configure `lsp.rstrans.settings.browse.mode`:
 
-- `"codeLens"` (default): Batch-translates comments and displays a summary directly below (`"below"`, default) or above (`"above"`) each comment block; supports both single-entry `"block"` (default) and multi-line `"perLine"` layouts. Clicking opens a full translation card via `rstrans.showTranslation`.
+- `"codeLens"` (default): Batch-translates comments and displays a summary directly below (`"below"`, default) or above (`"above"`) each comment block; supports both multi-line `"perLine"` (default) and single-entry `"block"` layouts. Clicking opens a full translation card via `rstrans.showTranslation`.
 - `"inlayHint"`: Batch-translates comments in the visible range and appends a single-line translation hint at the end of each comment (with full Markdown translation in the hover tooltip).
 - `"both"`: Enables both `inlayHint` and `codeLens`.
 - `"off"`: Disables global comment contrast.
+
+Both `codeLens` and `inlayHint` preserve already-cached translations when upstream providers are rate-limited (`429`).
 
 ### 2. Comment & String Hover Translation (`hover.enabled`, default `false`)
 
@@ -95,8 +97,8 @@ To translate symbol hover docs and compiler diagnostics from `rust-analyzer`, `c
 Runtime behavior:
 
 - **Zero-parse passthrough**: Unrelated LSP traffic (completion, formatting, go-to-definition, semantic tokens) is forwarded without JSON parsing.
-- **Hover docs**: Splits Markdown blocks to translate prose only while preserving fenced/indented code blocks, tables, inline code/symbol links, reference links, `range`, and `rust-analyzer` `actions`. If translation exceeds `proxy.hoverTimeoutMs` (default `1500` ms), the original hover is returned immediately while translation completes in the background to warm the cache.
-- **Two-phase diagnostics**: Original diagnostics are forwarded in `0 ms`, followed by asynchronous translated updates. On `textDocument/codeAction`, original diagnostic text is restored before forwarding to the native server.
+- **Hover docs**: Splits Markdown blocks to translate prose only while preserving fenced/indented code blocks, tables, inline code/symbol links, reference links, `range`, and `rust-analyzer` `actions`. If translation exceeds `proxy.hoverTimeoutMs` (default `500` ms), the original hover is returned immediately while translation completes in the background to warm the cache.
+- **Two-phase diagnostics**: Original diagnostics are forwarded in `0 ms`, followed by asynchronous translated updates. On `textDocument/codeAction`, original diagnostic text is restored before forwarding to the native server (matching exact `(range, message)` first and falling back to exact translated message if edits shifted line ranges).
 
 ### 4. CLI & Built-In LSP Commands
 
@@ -113,7 +115,8 @@ rstrans-lsp clear-cache
 # Print resolved SQLite cache path
 rstrans-lsp cache-path
 
-# Validate and inspect active configuration for the current directory
+# Validate schema bounds, enabled provider construction, and active config summary
+# (normal LSP/proxy startup warns and falls back to defaults on invalid config so Zed still starts)
 rstrans-lsp check-config
 ```
 
@@ -166,7 +169,7 @@ Both standalone `rstrans-lsp` and `rstrans-lsp proxy` load configuration from hi
           "translateHover": true,
           "translateDiagnostics": true,
           "hoverContentMode": "prependAbove",
-          "hoverTimeoutMs": 1500
+          "hoverTimeoutMs": 500
         }
       }
     }
@@ -216,7 +219,7 @@ Both standalone `rstrans-lsp` and `rstrans-lsp proxy` load configuration from hi
 }
 ```
 
-> Environment variables (such as `DEEPSEEK_API_KEY`, `GOOGLE2_API_KEY`, `RUST_LOG=info`) can be passed via `lsp.rstrans.binary.env` and `lsp.rust-analyzer.binary.env`.
+> `zed-extension` automatically inherits Zed's worktree shell environment (`worktree.shell_env()`). You can override or supply additional environment variables (such as `DEEPSEEK_API_KEY`, `GOOGLE2_API_KEY`, `RUST_LOG=info`) via `lsp.rstrans.binary.env` and `lsp.rust-analyzer.binary.env`.
 
 ## Complete Configuration Reference
 
@@ -236,33 +239,32 @@ When omitted or empty, defaults to a single free Google provider (`id: "google-f
 | `model` | `string \| null` | Model name | `null` | Model identifier sent to `openaiCompatible` endpoints |
 | `apiKeyEnv` | `string \| null` | Env var name | `null` | Environment variable holding the API key (recommended) |
 | `apiKey` | `string \| null` | Secret string | `null` | Direct API key value (redacted in logs) |
-| `apiKeySecret` | `string \| null` | Compatibility field | `null` | VS Code `SecretStorage` key; ignored on Linux Zed—use `apiKeyEnv` or `apiKey` instead |
-| `timeoutMs` | `u64 \| null` | Milliseconds | `15000` (default provider) / inherits `network.timeoutMs` | Per-provider HTTP timeout override |
+| `timeoutMs` | `u64 \| null` | Positive integer (ms) (`> 0`) | `null` (inherits `network.timeoutMs`) | Per-provider HTTP timeout override |
 | `rateLimit` | `object \| null` | See below | Provider default | Per-provider token-bucket rate limiter override |
 | `batch` | `object \| null` | See below | Provider default | Per-provider batching limit override |
 
 **`providers[].rateLimit`**:
 
-| Key | Type | Default | Purpose |
-| :--- | :--- | :--- | :--- |
-| `maxConcurrency` | `usize` | `2` | Maximum concurrent in-flight HTTP requests per provider |
-| `requestsPerSec` | `f64` | `4.0` | Token-bucket refill rate per second |
-| `burst` | `u32` | `8` | Maximum burst capacity |
+| Key | Type | Allowed Values | Default | Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| `maxConcurrency` | `usize` | `>= 1` | `2` | Maximum concurrent in-flight HTTP requests per provider |
+| `requestsPerSec` | `f64` | Finite `> 0.0` | `4.0` | Token-bucket refill rate per second |
+| `burst` | `u32` | `>= 1` | `8` | Maximum burst capacity |
 
 **`providers[].batch`**:
 
-| Key | Type | Default | Purpose |
-| :--- | :--- | :--- | :--- |
-| `maxItems` | `usize` | `20` | Maximum text items packed into one batch request |
-| `maxChars` | `usize` | `4000` | Maximum combined characters per batch request |
+| Key | Type | Allowed Values | Default | Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| `maxItems` | `usize` | `>= 1` | `20` | Maximum text items packed into one batch request |
+| `maxChars` | `usize` | `>= 1` | `4000` | Maximum combined characters per batch request |
 
 ### 2. `languages`
 
 | Key | Type | Allowed Values | Default | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| `source` | `string` | `"auto"` or BCP-47 code | `"auto"` | Source language (`"auto"` enables auto-detection) |
-| `target` | `string` | Language code (e.g. `"zh-CN"`, `"en"`, `"ja"`) | `"zh-CN"` | Primary target language |
-| `secondary` | `string` | Language code | `"en"` | Secondary language reserved for bidirectional rules |
+| `source` | `string` | `"auto"` or non-empty BCP-47 code without whitespace | `"auto"` | Source language (`"auto"` enables auto-detection) |
+| `target` | `string` | Non-empty language code without whitespace (cannot be `"auto"`) | `"zh-CN"` | Primary target language |
+| `secondary` | `string` | Non-empty language code without whitespace (cannot be `"auto"`) | `"en"` | Secondary language reserved for bidirectional rules |
 | `skipIfTargetLang` | `bool` | `true` \| `false` | `true` | Skip translating text already detected as the target language |
 
 ### 3. `hover` (Standalone Comment & String LSP)
@@ -282,9 +284,9 @@ Controls `rstrans-lsp` hover behavior on source comments and string literals (do
 | :--- | :--- | :--- | :--- | :--- |
 | `mode` | `string` | `"off"` \| `"inlayHint"` \| `"codeLens"` \| `"both"` | `"codeLens"` | Global contrast display mode |
 | `maxLineWidth` | `usize` | `0` (unlimited) or positive integer | `80` | Max terminal column width for `inlayHint` truncation and `codeLensLayout: "perLine"` wrapping (CJK counts as 2 columns). `CodeLens` always displays the full translation without `…` truncation |
-| `inlineCommentLens` | `bool` | `true` \| `false` | `false` | Also emit `CodeLens` for trailing inline comments (`let x = 1; // note`) |
+| `inlineCommentLens` | `bool` | `true` \| `false` | `true` | Also emit `CodeLens` for trailing inline comments (`let x = 1; // note`) |
 | `codeLensPosition` | `string` | `"above"` \| `"below"` | `"below"` | Place `CodeLens` directly below the comment block (`"below"`, anchored to `end.line + 1` with last-line fallback) or above it (`"above"`) |
-| `codeLensLayout` | `string` | `"block"` \| `"perLine"` | `"block"` | Multi-line comment layout: `"block"` emits one `CodeLens` per block; `"perLine"` wraps translations across each comment line |
+| `codeLensLayout` | `string` | `"block"` \| `"perLine"` | `"perLine"` | Multi-line comment layout: `"perLine"` (default) wraps translations across each comment line; `"block"` emits one `CodeLens` per block |
 
 ### 5. `proxy` (`rstrans-lsp proxy`)
 
@@ -292,31 +294,31 @@ Controls `rstrans-lsp` hover behavior on source comments and string literals (do
 | :--- | :--- | :--- | :--- | :--- |
 | `translateHover` | `bool` | `true` \| `false` | `true` | Translate symbol hover documentation from the proxied LSP |
 | `translateDiagnostics` | `bool` | `true` \| `false` | `true` | Enable two-phase asynchronous translation for `publishDiagnostics` |
-| `hoverTimeoutMs` | `u64` | Milliseconds (clamped to `>= 100`) | `1500` | Hard wait limit before returning the original hover while warming the cache in the background |
-| `hoverContentMode` | `string` | `"appendBelow"` \| `"prependAbove"` \| `"replace"` | `"appendBelow"` | Proxied hover layout: `"appendBelow"` (original first), `"prependAbove"` (translation first), or `"replace"` (translation only) |
+| `hoverTimeoutMs` | `u64` | Milliseconds (clamped to `>= 100`) | `500` | Hard wait limit before returning the original hover while warming the cache in the background |
+| `hoverContentMode` | `string` | `"appendBelow"` \| `"prependAbove"` \| `"replace"` | `"prependAbove"` | Proxied hover layout: `"prependAbove"` (translation first), `"appendBelow"` (original first), or `"replace"` (translation only) |
 | `stripClangdHeading` | `bool` | `true` \| `false` | `true` | Keep `clangd` signature headings (e.g. `### function epoll_wait`) verbatim instead of translating them |
 
 ### 6. `network`
 
 | Key | Type | Allowed Values | Default | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| `proxy` | `string \| null` | `http://...` \| `https://...` \| `socks5://...` | `null` | Optional HTTP/SOCKS5 proxy URL for translation requests |
-| `timeoutMs` | `u64` | Milliseconds | `15000` | Default HTTP timeout when a provider does not override `timeoutMs` |
+| `proxy` | `string \| null` | `http://...` \| `https://...` \| `socks5://...` | `null` | Optional HTTP/SOCKS5 proxy URL for translation requests (credentials redacted in debug output) |
+| `timeoutMs` | `u64` | Positive integer (ms) (`> 0`) | `15000` | Default HTTP timeout when a provider does not override `timeoutMs` |
 
 ### 7. `cache`
 
 | Key | Type | Allowed Values | Default | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
 | `enabled` | `bool` | `true` \| `false` | `true` | Enable in-memory LRU and SQLite disk caching |
-| `maxMemoryEntries` | `usize` | Positive integer | `5000` | Max entries per process in the in-memory LRU cache |
-| `maxDiskEntries` | `usize` | Positive integer | `100000` | Max entries stored in `$XDG_CACHE_HOME/rstrans/cache.sqlite3` |
-| `ttlDays` | `u64` | Days | `30` | Disk cache expiration in days |
+| `maxMemoryEntries` | `usize` | Non-negative integer (`0` disables L1) | `5000` | Max entries per process in the in-memory LRU cache |
+| `maxDiskEntries` | `usize` | Non-negative integer (`0` disables L2 without reading or wiping shared SQLite) | `100000` | Max entries stored in `$XDG_CACHE_HOME/rstrans/cache.sqlite3` |
+| `ttlDays` | `u64` | Positive integer (`>= 1`) | `30` | Disk cache expiration in days |
 
 ### 8. `extract`
 
 | Key | Type | Allowed Values | Default | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| `maxFileSizeBytes` | `usize` | Bytes | `2097152` (2 MiB) | Skip tree-sitter extraction for files larger than this limit |
+| `maxFileSizeBytes` | `usize` | Bytes (`>= 1024`) | `2097152` (2 MiB) | Skip tree-sitter extraction for files larger than this limit |
 | `mergeAdjacentLineComments` | `bool` | `true` \| `false` | `true` | Merge consecutive single-line comments into one logical block |
 | `filterTrivialStrings` | `bool` | `true` \| `false` | `true` | Ignore URLs, file paths, and identifier-like strings |
 
@@ -327,7 +329,7 @@ Controls `rstrans-lsp` hover behavior on source comments and string literals (do
 | `failureThreshold` | `u32` | Positive integer | `3` | Consecutive failures required to open the circuit breaker |
 | `baseCooldownSecs` | `u64` | Seconds | `30` | Base cooldown after normal network/server failures |
 | `captchaBaseCooldownSecs` | `u64` | Seconds | `60` | Base cooldown after CAPTCHA or HTML challenge responses |
-| `maxCooldownSecs` | `u64` | Seconds | `300` | Maximum cooldown cap |
+| `maxCooldownSecs` | `u64` | Seconds (`>= max(baseCooldownSecs, captchaBaseCooldownSecs)`) | `300` | Maximum cooldown cap |
 | `jitterRatio` | `f64` | `0.0` – `0.5` | `0.1` | Random jitter fraction applied to cooldown durations |
 
 ## Troubleshooting
@@ -355,16 +357,18 @@ Upstream `woruo03/rstrans` uses Git SHA-256 object format, which causes current 
 
 ```bash
 # Format & strict lint across the entire workspace
-cargo fmt --all -- --check
-cargo clippy --workspace --lib --bins -- -D warnings -W clippy::perf -W clippy::redundant_clone
+cargo fmt --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-# Run all workspace unit, CLI, and end-to-end tests (284 tests)
+# Run all workspace unit, CLI, and end-to-end tests (379 tests)
 cargo test --workspace
 
+# Generate workspace documentation without warnings
+cargo doc --workspace --no-deps
+
 # Lint & build the Zed Wasm extension
-cd zed-extension
-cargo clippy --target wasm32-wasip2 --no-deps -- -D warnings -D clippy::nursery
-cargo build --target wasm32-wasip2 --release
+cargo clippy --manifest-path zed-extension/Cargo.toml --all-targets -- -W clippy::pedantic -D warnings
+cargo build --manifest-path zed-extension/Cargo.toml --target wasm32-wasip2 --release
 ```
 
 ## License

@@ -5,18 +5,18 @@ use lsp_types::{
     Position,
 };
 use rstrans_engine::TranslationEngine;
-use rstrans_engine::pipeline::{BatchTranslateRequest, SkipTargetLang};
-use rstrans_engine::providers::TranslateMode;
+use rstrans_engine::pipeline::PartialBatchOutcome;
 use rstrans_protocol::types::{Position as RsPosition, Range as RsRange};
 use tokio_util::sync::CancellationToken;
 
 use std::borrow::Cow;
 
 use crate::config::ZedConfig;
-use crate::doc::{DocumentManager, to_rstrans_range};
+use crate::doc::{DocumentManager, to_lsp_pos, to_rstrans_range};
 use crate::features::{
     LineSpec, LineSplitMode, build_line_specs, collect_block_translation,
-    format_markdown_hard_breaks, truncate_single_line, unwrap_comment_soft_newlines,
+    format_markdown_hard_breaks, standard_batch_request, truncate_single_line,
+    unwrap_comment_soft_newlines,
 };
 
 const fn pos_le(a: RsPosition, b: RsPosition) -> bool {
@@ -63,36 +63,42 @@ pub async fn handle_inlay_hint(
             continue;
         }
         let orig = unwrap_comment_soft_newlines(clean);
+        let texts_before = texts.len();
         let specs = build_line_specs(&orig, LineSplitMode::DoxygenOnly, &mut texts);
-        if !specs.is_empty() {
-            entries.push((
-                Position {
-                    line: block.range.end.line,
-                    character: block.range.end.character,
-                },
-                orig,
-                specs,
-            ));
+        if texts.len() > texts_before && !specs.is_empty() {
+            entries.push((to_lsp_pos(block.range.end), orig, specs));
         }
     }
-    if texts.is_empty() {
+    if texts.is_empty() || cancel.is_cancelled() {
         return Vec::new();
     }
 
-    let skip = SkipTargetLang::from(config.languages.skip_if_target_lang);
-    let req = BatchTranslateRequest {
-        items: texts,
-        source_lang: None,
-        target_lang: None,
-        skip_target_lang: skip,
-        mode: TranslateMode::Standard,
-    };
-    let Ok(batch) = engine.translate_batch(req, cancel).await else {
-        return Vec::new();
-    };
+    let req = standard_batch_request(texts, config);
+    let partial_items: Vec<Option<rstrans_engine::pipeline::BatchTranslateItem>> =
+        match engine.translate_batch_partial(req, cancel).await {
+            Ok(PartialBatchOutcome::Complete(batch)) => batch.items.into_iter().map(Some).collect(),
+            Ok(PartialBatchOutcome::RateLimited {
+                next_retry_after_secs,
+                items,
+                cache_hits,
+                skipped_count,
+            }) => {
+                tracing::debug!(
+                    next_retry_after_secs,
+                    cache_hits,
+                    skipped_count,
+                    "inlay hint batch rate-limited; emitting cached entries only"
+                );
+                items
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "inlay hint translation skipped/failed");
+                return Vec::new();
+            }
+        };
 
     let mut hints = Vec::with_capacity(entries.len());
-    let mut item_iter = batch.items.into_iter();
+    let mut item_iter = partial_items.into_iter();
     for (pos, orig, specs) in entries {
         let Some(cleaned) = collect_block_translation(&orig, &specs, &mut item_iter) else {
             continue;

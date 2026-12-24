@@ -27,7 +27,6 @@ pub(crate) mod test_support {
                 mirror: None,
                 base_url: Some(base_url),
                 model: Some("test".to_owned()),
-                api_key_secret: None,
                 api_key_env: None,
                 api_key: Some("key".to_owned()),
                 rate_limit: None,

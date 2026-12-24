@@ -75,12 +75,6 @@ impl<'a> CacheKeyRef<'a> {
         update_len_prefixed(&mut hasher, &normalized_text);
         hasher.finalize()
     }
-
-    /// Compute a lowercase hex BLAKE3 digest string using length-prefixed field encoding.
-    #[must_use]
-    pub fn digest(&self) -> String {
-        self.digest_hash().to_hex().to_string()
-    }
 }
 
 /// Identifies a unique cached translation entry.
@@ -123,23 +117,8 @@ impl CacheKey {
         }
     }
 
-    /// Attach a provider configuration fingerprint (e.g. model/base URL/mirror hash).
-    #[must_use]
-    pub fn with_provider_fingerprint(mut self, fingerprint: &str) -> Self {
-        fingerprint.clone_into(&mut self.provider_fingerprint);
-        self
-    }
-
-    /// Attach a glossary configuration hash.
-    #[must_use]
-    pub fn with_glossary_hash(mut self, glossary_hash: &str) -> Self {
-        glossary_hash.clone_into(&mut self.glossary_hash);
-        self
-    }
-
     /// Borrow this owned key as a [`CacheKeyRef`].
-    #[must_use]
-    pub fn as_ref_key(&self) -> CacheKeyRef<'_> {
+    pub(crate) fn as_ref_key(&self) -> CacheKeyRef<'_> {
         CacheKeyRef {
             provider_id: &self.provider_id,
             provider_fingerprint: &self.provider_fingerprint,
@@ -151,20 +130,21 @@ impl CacheKey {
         }
     }
 
-    /// Compute the stack-allocated BLAKE3 digest hash using length-prefixed field encoding.
-    #[must_use]
-    pub fn digest_hash(&self) -> blake3::Hash {
-        self.as_ref_key().digest_hash()
+    #[cfg(test)]
+    fn with_provider_fingerprint(mut self, fingerprint: &str) -> Self {
+        fingerprint.clone_into(&mut self.provider_fingerprint);
+        self
     }
 
-    /// Compute a lowercase hex BLAKE3 digest using length-prefixed field encoding.
-    ///
-    /// Length-prefixing each component guarantees that moving characters across
-    /// field boundaries never produces the same hash input. Language tags are
-    /// trimmed and canonicalized (BCP-47 ASCII casing, `_` normalized to `-`).
-    #[must_use]
-    pub fn digest(&self) -> String {
-        self.as_ref_key().digest()
+    #[cfg(test)]
+    fn with_glossary_hash(mut self, glossary_hash: &str) -> Self {
+        glossary_hash.clone_into(&mut self.glossary_hash);
+        self
+    }
+
+    #[cfg(test)]
+    fn digest(&self) -> String {
+        self.as_ref_key().digest_hash().to_hex().to_string()
     }
 }
 
@@ -382,13 +362,13 @@ mod tests {
                 .with_glossary_hash("g-123");
 
         assert_eq!(
-            owned.digest_hash(),
+            owned.as_ref_key().digest_hash(),
             borrowed.digest_hash(),
             "CacheKey and CacheKeyRef must produce identical BLAKE3 hashes"
         );
         assert_eq!(
             owned.digest(),
-            borrowed.digest(),
+            borrowed.digest_hash().to_hex().to_string(),
             "CacheKey and CacheKeyRef must produce identical hex digests"
         );
         assert_eq!(

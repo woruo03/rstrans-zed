@@ -1,6 +1,6 @@
 //! Quote-aware state-machine fallback lexer for languages without tree-sitter grammars.
 
-use crate::filter::strip_string_quotes;
+use crate::filter::strip_string_quotes_for_language;
 use crate::line_index::LineIndex;
 use crate::merge::{CommentKind, RawComment, StringSpan};
 use crate::ts_parser::ExtractedSpans;
@@ -79,6 +79,12 @@ enum ExtraSyntax {
     CmakeBrackets,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SingleQuoteBoundary {
+    Any,
+    NotAfterWordChar,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct LexerProfile {
     line_markers: &'static [&'static str],
@@ -86,6 +92,7 @@ struct LexerProfile {
     nested_block: NestedBlockMode,
     double_quote: DoubleQuoteMode,
     single_quote: SingleQuoteMode,
+    single_quote_boundary: SingleQuoteBoundary,
     backtick_strings: BacktickMode,
     triple_quotes: TripleQuoteConfig,
     hash_boundary: HashBoundary,
@@ -99,6 +106,7 @@ impl LexerProfile {
         nested_block: NestedBlockMode::Disabled,
         double_quote: DoubleQuoteMode::Disabled,
         single_quote: SingleQuoteMode::Disabled,
+        single_quote_boundary: SingleQuoteBoundary::Any,
         backtick_strings: BacktickMode::Disabled,
         triple_quotes: TripleQuoteConfig::DISABLED,
         hash_boundary: HashBoundary::Any,
@@ -141,6 +149,7 @@ impl LexerProfile {
                 line_markers: &["#"],
                 double_quote: DoubleQuoteMode::Backslash,
                 single_quote: SingleQuoteMode::Doubled,
+                single_quote_boundary: SingleQuoteBoundary::NotAfterWordChar,
                 hash_boundary: HashBoundary::LineStartOrSpace,
                 ..Self::BASE
             },
@@ -282,7 +291,6 @@ impl LexerProfile {
             },
             "lua" => Self {
                 line_markers: &["--"],
-                block_markers: &[("--[[", "]]")],
                 double_quote: DoubleQuoteMode::Backslash,
                 single_quote: SingleQuoteMode::Backslash,
                 extra: ExtraSyntax::LuaLongBrackets,
@@ -294,6 +302,7 @@ impl LexerProfile {
                 nested_block: NestedBlockMode::Enabled,
                 double_quote: DoubleQuoteMode::Backslash,
                 single_quote: SingleQuoteMode::Backslash,
+                single_quote_boundary: SingleQuoteBoundary::NotAfterWordChar,
                 ..Self::BASE
             },
             "php" => Self {
@@ -384,38 +393,44 @@ pub fn extract_with_fallback(
                     .and_then(|esc| scan_triple_quote(text, pos, "'''", esc))
             });
         if let Some(end) = triple_end {
-            push_string(&mut strings, pos..end, text, line_index);
+            push_string(&mut strings, pos..end, text, language_id, line_index);
             pos = end;
             continue;
         }
 
-        // 2. C# verbatim strings (@"...", "" escape, no backslash escape, multiline).
+        // 2. C# verbatim strings (@"...", $@"...", @$"...", "" escape, no backslash escape, multiline).
         if profile.extra == ExtraSyntax::CSharpVerbatim
-            && bytes.get(pos..pos + 2) == Some(b"@\"")
+            && let Some(quote_offset) = match_csharp_verbatim_open(bytes, pos)
             && let Some(end) = scan_delimited_string(
                 bytes,
-                pos + 1,
+                pos + quote_offset,
                 b'"',
                 EscapeStyle::Doubled,
                 NewlineBehavior::AllowMultiline,
             )
         {
-            push_string(&mut strings, pos..end, text, line_index);
+            push_string(&mut strings, pos..end, text, language_id, line_index);
             pos = end;
             continue;
         }
 
         // 3. Quoted strings (must win over comment markers so "https://..." stays a string).
         if let Some(end) = try_scan_string(bytes, pos, &profile) {
-            push_string(&mut strings, pos..end, text, line_index);
+            push_string(&mut strings, pos..end, text, language_id, line_index);
             pos = end;
             continue;
         }
 
         // 4-6. Language-specific bracket/long-bracket syntax.
-        if let Some(next_pos) =
-            try_scan_extra_syntax(text, pos, &profile, &mut comments, &mut strings, line_index)
-        {
+        if let Some(next_pos) = try_scan_extra_syntax(
+            text,
+            pos,
+            language_id,
+            &profile,
+            &mut comments,
+            &mut strings,
+            line_index,
+        ) {
             pos = next_pos;
             continue;
         }
@@ -461,9 +476,20 @@ pub fn extract_with_fallback(
     ExtractedSpans { comments, strings }
 }
 
+fn match_csharp_verbatim_open(bytes: &[u8], pos: usize) -> Option<usize> {
+    if bytes.get(pos..pos + 2) == Some(b"@\"") {
+        Some(1)
+    } else if matches!(bytes.get(pos..pos + 3), Some(b"$@\"" | b"@$\"")) {
+        Some(2)
+    } else {
+        None
+    }
+}
+
 fn try_scan_extra_syntax(
     text: &str,
     pos: usize,
+    language_id: &str,
     profile: &LexerProfile,
     comments: &mut Vec<RawComment>,
     strings: &mut Vec<StringSpan>,
@@ -474,7 +500,7 @@ fn try_scan_extra_syntax(
         ExtraSyntax::LuaLongBrackets => {
             if let Some((open_len, eq_count)) = match_long_bracket(text, pos) {
                 let end = scan_long_bracket_end(text, pos + open_len, eq_count).unwrap_or(len);
-                push_string(strings, pos..end, text, line_index);
+                push_string(strings, pos..end, text, language_id, line_index);
                 return Some(end);
             }
             if text[pos..].starts_with("--")
@@ -669,6 +695,12 @@ fn try_scan_string(bytes: &[u8], pos: usize, profile: &LexerProfile) -> Option<u
         );
     }
     if ch == b'\'' {
+        if profile.single_quote_boundary == SingleQuoteBoundary::NotAfterWordChar
+            && pos > 0
+            && (bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_')
+        {
+            return None;
+        }
         let escape = match profile.single_quote {
             SingleQuoteMode::Doubled => EscapeStyle::Doubled,
             SingleQuoteMode::Literal => EscapeStyle::None,
@@ -783,12 +815,13 @@ fn push_string(
     strings: &mut Vec<StringSpan>,
     byte_range: std::ops::Range<usize>,
     text: &str,
+    language_id: &str,
     line_index: &LineIndex,
 ) {
     if let Some(raw) = text.get(byte_range.start..byte_range.end) {
         strings.push(StringSpan {
             range: line_index.byte_range_to_range(byte_range.start..byte_range.end),
-            content: strip_string_quotes(raw).to_owned(),
+            content: strip_string_quotes_for_language(raw, language_id).to_owned(),
             raw_text: raw.to_owned(),
             byte_range,
         });
@@ -1182,5 +1215,30 @@ mod tests {
         let u_ext = extract_with_fallback("css", unclosed, &LineIndex::new(unclosed));
         assert_eq!(u_ext.comments.len(), 1, "unclosed block comment emitted");
         assert_eq!(u_ext.comments[0].text, unclosed, "unclosed text intact");
+    }
+
+    #[test]
+    fn handles_csharp_interpolated_verbatim_and_yaml_apostrophes() {
+        let cs = "var a = @$\"C:\\dir\\\"; // after at-dollar\nvar b = $@\"line1\n// not a comment\nline2\"; // real\n";
+        let cs_ext = extract_with_fallback("csharp", cs, &LineIndex::new(cs));
+        assert_eq!(
+            cs_ext.comments.len(),
+            2,
+            "expected two real comments around @$/$@ verbatim strings: {:?}",
+            cs_ext.comments
+        );
+        assert_eq!(cs_ext.comments[0].text, "// after at-dollar");
+        assert_eq!(cs_ext.comments[1].text, "// real");
+        assert_eq!(cs_ext.strings[0].raw_text, "@$\"C:\\dir\\\"");
+        assert!(cs_ext.strings[1].raw_text.starts_with("$@\"line1"));
+
+        let yaml = "note: don't # comment isn't lost\n";
+        let yaml_ext = extract_with_fallback("yaml", yaml, &LineIndex::new(yaml));
+        assert_eq!(
+            yaml_ext.comments.len(),
+            1,
+            "YAML apostrophes must not swallow comment"
+        );
+        assert_eq!(yaml_ext.comments[0].text, "# comment isn't lost");
     }
 }

@@ -453,7 +453,7 @@ fn standalone_lsp_e2e_cancel_request_returns_request_canceled_error() {
     );
 
     std::thread::sleep(Duration::from_millis(30));
-    client.notify("$/cancelRequest", json!({ "id": 2 }));
+    client.notify("$/cancelRequest", json!({ "id": req_id }));
 
     let resp = match client.recv_timeout(Duration::from_millis(250)) {
         Message::Response(r) => r,

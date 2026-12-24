@@ -30,22 +30,19 @@ const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Appl
 const MAX_ERROR_BODY_CHARS: usize = 300;
 pub(crate) const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(200);
 
-/// Mode controlling provider prompt behavior (primarily for LLM providers).
+/// Mode controlling provider prompt behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TranslateMode {
     /// Standard code comment, documentation, or prose translation.
     #[default]
     Standard,
-    /// Concise English phrase translation optimized for identifier naming.
-    VarName,
 }
 
 impl TranslateMode {
-    /// Return the stable lowercase wire/cache tag for this mode (`"standard"` or `"varname"`).
+    /// Return the stable lowercase wire/cache tag for this mode (`"standard"`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Standard => "standard",
-            Self::VarName => "varname",
         }
     }
 }
@@ -130,8 +127,9 @@ fn build_http_client_inner(
     if matches!(policy, ProxyPolicy::BypassForLocalhost) {
         builder = builder.no_proxy();
     } else if let Some(proxy_url) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
-        let reqwest_proxy = reqwest::Proxy::all(proxy_url)
-            .map_err(|err| EngineError::Config(format!("invalid proxy URL: {err}")))?;
+        let reqwest_proxy = reqwest::Proxy::all(proxy_url).map_err(|err| {
+            EngineError::Config(format!("invalid proxy URL: {}", err.without_url()))
+        })?;
         builder = builder.proxy(reqwest_proxy);
     }
 
@@ -428,53 +426,65 @@ fn extract_response_meta(response: &reqwest::Response) -> ResponseMeta {
     }
 }
 
-/// Send an HTTP request, read its body cancellably, classify non-2xx statuses,
-/// and detect HTTP 200 CAPTCHA challenge pages (without cloning headers or URL).
-pub(crate) async fn send_checked_text(
-    req: reqwest::RequestBuilder,
-    cancel: &CancellationToken,
-) -> Result<String, EngineError> {
-    let response = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(EngineError::Cancelled),
-        res = req.send() => res.map_err(|err| map_reqwest_error(&err))?,
-    };
-    let meta = extract_response_meta(&response);
-    let body = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(EngineError::Cancelled),
-        res = response.text() => res.map_err(|err| map_reqwest_error(&err))?,
-    };
-    check_response(&meta, body)
+#[derive(Clone, Copy)]
+enum HtmlCaptchaCheck {
+    OnSuccessAndError,
+    OnErrorOnly,
 }
 
-/// Variant of [`send_checked_text`] that also returns the final post-redirect URL
-/// (used by Bing Web Translator auth to preserve the regional origin).
-pub(crate) async fn send_checked_text_with_url(
+async fn send_checked_response(
     req: reqwest::RequestBuilder,
     cancel: &CancellationToken,
+    captcha_check: HtmlCaptchaCheck,
 ) -> Result<(reqwest::Url, String), EngineError> {
     let response = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(EngineError::Cancelled),
-        res = req.send() => res.map_err(|err| map_reqwest_error(&err))?,
+        res = req.send() => res.map_err(map_reqwest_error)?,
     };
     let meta = extract_response_meta(&response);
     let final_url = response.url().clone();
     let body = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(EngineError::Cancelled),
-        res = response.text() => res.map_err(|err| map_reqwest_error(&err))?,
+        res = response.text() => res.map_err(map_reqwest_error)?,
     };
-    let body = check_response(&meta, body)?;
+    let body = check_response(&meta, body, captcha_check)?;
     Ok((final_url, body))
 }
 
-fn check_response(meta: &ResponseMeta, body: String) -> Result<String, EngineError> {
+/// Send an HTTP request, read its body cancellably, classify non-2xx statuses,
+/// and detect HTTP 200 CAPTCHA challenge pages (without cloning headers or URL).
+pub(crate) async fn send_checked_text(
+    req: reqwest::RequestBuilder,
+    cancel: &CancellationToken,
+) -> Result<String, EngineError> {
+    let (_, body) = send_checked_response(req, cancel, HtmlCaptchaCheck::OnSuccessAndError).await?;
+    Ok(body)
+}
+
+/// Variant of [`send_checked_text`] that also returns the final post-redirect URL
+/// and defers HTTP 200 HTML CAPTCHA detection to the caller (used by Bing Web Translator
+/// auth so legitimate `/translator` pages containing `"ShowCaptcha"` JS still parse tokens).
+pub(crate) async fn send_checked_text_with_url(
+    req: reqwest::RequestBuilder,
+    cancel: &CancellationToken,
+) -> Result<(reqwest::Url, String), EngineError> {
+    send_checked_response(req, cancel, HtmlCaptchaCheck::OnErrorOnly).await
+}
+
+fn check_response(
+    meta: &ResponseMeta,
+    body: String,
+    captcha_check: HtmlCaptchaCheck,
+) -> Result<String, EngineError> {
     if !meta.status.is_success() {
         return Err(classify_http_error(meta, &body));
     }
-    if !meta.is_json && detect_captcha_html(&body) {
+    if matches!(captcha_check, HtmlCaptchaCheck::OnSuccessAndError)
+        && !meta.is_json
+        && detect_captcha_html(&body)
+    {
         return Err(EngineError::CaptchaDetected);
     }
     Ok(body)
@@ -529,12 +539,15 @@ fn classify_http_error(meta: &ResponseMeta, body: &str) -> EngineError {
     }
 }
 
-pub(crate) fn map_reqwest_error(err: &reqwest::Error) -> EngineError {
+pub(crate) fn map_reqwest_error(mut err: reqwest::Error) -> EngineError {
     if err.is_timeout() {
-        EngineError::Timeout
-    } else {
-        EngineError::Network(err.to_string())
+        return EngineError::Timeout;
     }
+    if let Some(url) = err.url_mut() {
+        url.set_query(None);
+        let _ = url.set_password(None);
+    }
+    EngineError::Network(err.to_string())
 }
 
 pub(crate) fn truncate_body(body: &str) -> String {
@@ -588,7 +601,6 @@ mod tests {
             mirror: Some("mirror.example.com".to_owned()),
             base_url: Some("   ".to_owned()),
             model: None,
-            api_key_secret: None,
             api_key_env: None,
             api_key: None,
             rate_limit: None,

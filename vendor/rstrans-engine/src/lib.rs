@@ -1,12 +1,11 @@
 //! Translation engine with 4 provider adapters, 6-layer anti-429 protection,
-//! glossary/placeholder shielding, local language detection, and variable-name generation.
+//! glossary/placeholder shielding, and local language detection.
 
 pub mod circuit;
 pub mod dedup;
 pub mod error;
 pub mod glossary;
 pub mod lang;
-pub mod naming;
 pub mod pipeline;
 pub mod protect;
 pub mod providers;
@@ -23,7 +22,6 @@ pub use glossary::{BUILTIN_TECH_DNT, Glossary};
 pub use lang::{
     base_lang, detect_language, is_noise_text, is_target_language, resolve_bidirectional_target,
 };
-pub use naming::{format_words, generate_candidates};
 pub use pipeline::{
     BatchTranslateItem, BatchTranslateRequest, BatchTranslateResult, PartialBatchOutcome,
     SkipTargetLang, TranslationEngine,

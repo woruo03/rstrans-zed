@@ -3,9 +3,7 @@
 use dashmap::DashMap;
 use lsp_types::{Position as LspPosition, Range as LspRange, TextDocumentContentChangeEvent};
 use ropey::Rope;
-use rstrans_extract::{
-    CommentLineMeta, CommentLineRole, DocStore, DocumentSnapshot, MergeLineComments,
-};
+use rstrans_extract::{DocStore, DocumentSnapshot, MergeLineComments};
 use rstrans_protocol::types::{DocSyncParams, Position, Range};
 
 #[derive(Debug, Clone)]
@@ -176,31 +174,6 @@ impl DocumentManager {
         }
     }
 
-    /// Collect 0-based line numbers for `CommentLineRole::Content` lines whose body after the
-    /// comment marker prefix is non-empty, scanning the rope in-place under a single read guard.
-    pub(crate) fn non_blank_content_lines(&self, uri: &str, lines: &[CommentLineMeta]) -> Vec<u32> {
-        let entry = self.buffers.get(uri);
-        let mut out = Vec::with_capacity(lines.len());
-        for meta in lines {
-            if meta.role != CommentLineRole::Content {
-                continue;
-            }
-            let is_blank = entry.as_ref().is_some_and(|buf| {
-                let Ok(idx) = usize::try_from(meta.line) else {
-                    return false;
-                };
-                if idx >= buf.rope.len_lines() {
-                    return false;
-                }
-                is_rope_comment_line_blank(buf.rope.line(idx), &meta.prefix, meta.line)
-            });
-            if !is_blank {
-                out.push(meta.line);
-            }
-        }
-        out
-    }
-
     /// Return the current text of a single 0-based line (without trailing newline).
     #[cfg(test)]
     fn line_text(&self, uri: &str, line: u32) -> Option<String> {
@@ -218,22 +191,12 @@ impl DocumentManager {
     }
 }
 
-fn is_rope_comment_line_blank(line: ropey::RopeSlice<'_>, prefix: &str, line_no: u32) -> bool {
-    let mut raw_chars = line.chars().peekable();
-    if line_no == 0 && raw_chars.peek() == Some(&'\u{FEFF}') {
-        let _ = raw_chars.next();
+/// Convert `rstrans_protocol::types::Position` into `lsp_types::Position`.
+pub(crate) const fn to_lsp_pos(pos: Position) -> LspPosition {
+    LspPosition {
+        line: pos.line,
+        character: pos.character,
     }
-    let mut chars = raw_chars.skip_while(|c| c.is_whitespace());
-    if !prefix.is_empty() {
-        let mut probe = chars.clone();
-        let matched = prefix
-            .chars()
-            .all(|expected| probe.next() == Some(expected));
-        if matched {
-            chars = probe;
-        }
-    }
-    chars.all(char::is_whitespace)
 }
 
 /// Convert an `lsp_types::Position` into `rstrans_protocol::types::Position`.
@@ -255,14 +218,8 @@ pub const fn to_rstrans_range(range: LspRange) -> Range {
 /// Convert `rstrans_protocol::types::Range` into `lsp_types::Range`.
 pub const fn to_lsp_range(range: Range) -> LspRange {
     LspRange {
-        start: LspPosition {
-            line: range.start.line,
-            character: range.start.character,
-        },
-        end: LspPosition {
-            line: range.end.line,
-            character: range.end.character,
-        },
+        start: to_lsp_pos(range.start),
+        end: to_lsp_pos(range.end),
     }
 }
 
@@ -656,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn lower_version_oversized_reopen_evicts_stale_snapshot_and_bom_blank_line_detected() {
+    fn lower_version_oversized_reopen_evicts_stale_snapshot() {
         let mgr = DocumentManager::new();
         let uri = "file:///tmp/reopen_evict.rs".to_owned();
         mgr.open(
@@ -681,55 +638,6 @@ mod tests {
         assert!(
             mgr.snapshot(&uri).is_none(),
             "lower-version oversized reopen must evict stale higher-version snapshot"
-        );
-
-        let bom_uri = "file:///tmp/bom_blank.rs".to_owned();
-        mgr.open(
-            bom_uri.clone(),
-            1,
-            "rust".to_owned(),
-            "\u{FEFF}//   \n// actual text\n".to_owned(),
-            1024,
-            MergeLineComments::Enabled,
-        );
-        let metas = vec![
-            CommentLineMeta {
-                line: 0,
-                indent: String::new(),
-                prefix: "//".to_owned(),
-                range: Range {
-                    start: Position {
-                        line: 0,
-                        character: 0,
-                    },
-                    end: Position {
-                        line: 0,
-                        character: 6,
-                    },
-                },
-                role: CommentLineRole::Content,
-            },
-            CommentLineMeta {
-                line: 1,
-                indent: String::new(),
-                prefix: "//".to_owned(),
-                range: Range {
-                    start: Position {
-                        line: 1,
-                        character: 0,
-                    },
-                    end: Position {
-                        line: 1,
-                        character: 14,
-                    },
-                },
-                role: CommentLineRole::Content,
-            },
-        ];
-        assert_eq!(
-            mgr.non_blank_content_lines(&bom_uri, &metas),
-            vec![1],
-            "line 0 with leading BOM and empty comment body must be treated as blank"
         );
     }
 }

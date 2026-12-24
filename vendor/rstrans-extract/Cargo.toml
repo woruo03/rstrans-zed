@@ -19,7 +19,6 @@ tree-sitter-java.workspace = true
 tree-sitter-bash.workspace = true
 dashmap.workspace = true
 regex.workspace = true
-unicode-width.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

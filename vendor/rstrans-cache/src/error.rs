@@ -1,4 +1,4 @@
-//! Error types for the multi-tier translation cache and history store.
+//! Error types for the multi-tier translation cache.
 
 use thiserror::Error;
 
@@ -30,4 +30,24 @@ pub enum CacheError {
     /// Cache shutdown failed on an earlier or concurrent invocation.
     #[error("cache shutdown failed: {0}")]
     ShutdownFailed(String),
+}
+
+impl CacheError {
+    /// Return `true` when this error indicates a corrupt or non-SQLite database file.
+    pub fn is_corrupt_database(&self) -> bool {
+        let Self::Sqlite(err) = self else {
+            return false;
+        };
+        if matches!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+        ) {
+            return true;
+        }
+        let msg = err.to_string().to_ascii_lowercase();
+        msg.contains("not a database")
+            || msg.contains("malformed")
+            || msg.contains("corrupt")
+            || msg.contains("file is encrypted")
+    }
 }

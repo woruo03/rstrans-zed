@@ -5,7 +5,6 @@ use std::cell::RefCell;
 use tree_sitter::{Language, Parser, Tree};
 
 use crate::error::ExtractError;
-use crate::filter::strip_string_quotes;
 use crate::line_index::LineIndex;
 use crate::merge::{
     CommentKind, RawComment, StringSpan, block_comment_delimiters, line_comment_prefix,
@@ -189,7 +188,8 @@ pub fn extract_with_tree_sitter(
             } else if is_string_node(language, kind) {
                 if comment_only_since.is_none() {
                     if !node.is_missing()
-                        && let Some(span) = build_string_span(node.byte_range(), text, line_index)
+                        && let Some(span) =
+                            build_string_span(language, node.byte_range(), text, line_index)
                     {
                         strings.push(span);
                     }
@@ -237,7 +237,9 @@ fn string_may_have_interpolated_comments(language: TsLanguage, kind: &str) -> bo
         TsLanguage::TypeScript | TsLanguage::Tsx | TsLanguage::JavaScript => {
             kind == "template_string"
         }
-        TsLanguage::Python | TsLanguage::Bash => kind == "string",
+        TsLanguage::Python => kind == "string",
+        TsLanguage::Bash => matches!(kind, "string" | "translated_string"),
+        TsLanguage::Java => kind == "string_literal",
         _ => false,
     }
 }
@@ -315,6 +317,7 @@ fn is_block_comment_text(trimmed: &str) -> bool {
 }
 
 fn build_string_span(
+    language: TsLanguage,
     byte_range: std::ops::Range<usize>,
     text: &str,
     line_index: &LineIndex,
@@ -323,7 +326,8 @@ fn build_string_span(
     if raw.is_empty() {
         return None;
     }
-    let content = strip_string_quotes(raw).to_owned();
+    let content =
+        crate::filter::strip_string_quotes_for_language(raw, language_id_hint(language)).to_owned();
     let range = line_index.byte_range_to_range(byte_range.start..byte_range.end);
     Some(StringSpan {
         byte_range,
@@ -331,6 +335,15 @@ fn build_string_span(
         raw_text: raw.to_owned(),
         content,
     })
+}
+
+const fn language_id_hint(language: TsLanguage) -> &'static str {
+    match language {
+        TsLanguage::Python => "python",
+        TsLanguage::Cpp => "cpp",
+        TsLanguage::Rust => "rust",
+        _ => "",
+    }
 }
 
 #[cfg(test)]
@@ -578,6 +591,18 @@ mod tests {
                 .any(|c| c.text.contains("inner bash comment")),
             "comment inside Bash command substitution collected: {:?}",
             sh_ext.comments
+        );
+
+        let sh_tr = "s=$\"hello $(\n  # translated inner comment\n  echo hi\n) world\"\n";
+        let sh_tr_ext = extract_with_tree_sitter(TsLanguage::Bash, sh_tr, &LineIndex::new(sh_tr))
+            .expect("parse bash translated_string");
+        assert!(
+            sh_tr_ext
+                .comments
+                .iter()
+                .any(|c| c.text.contains("translated inner comment")),
+            "comment inside Bash translated_string command substitution collected: {:?}",
+            sh_tr_ext.comments
         );
     }
 }

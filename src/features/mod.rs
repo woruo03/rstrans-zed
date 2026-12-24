@@ -7,8 +7,51 @@ pub mod inlay_hint;
 use std::borrow::Cow;
 use std::ops::Range as ByteRange;
 
+use rstrans_engine::pipeline::{BatchTranslateItem, BatchTranslateRequest, SkipTargetLang};
+use rstrans_engine::providers::TranslateMode;
 use rstrans_protocol::config::HoverDisplayMode;
 use unicode_width::UnicodeWidthChar;
+
+use crate::config::ZedConfig;
+
+/// Build a standard [`BatchTranslateRequest`] honoring the active `skip_if_target_lang` policy.
+pub(crate) fn standard_batch_request(
+    items: Vec<String>,
+    config: &ZedConfig,
+) -> BatchTranslateRequest {
+    BatchTranslateRequest {
+        items,
+        source_lang: None,
+        target_lang: None,
+        skip_target_lang: SkipTargetLang::from(config.languages.skip_if_target_lang),
+        mode: TranslateMode::Standard,
+    }
+}
+
+/// Split `text` into lines on `\r\n`, `\n`, and standalone `\r` without allocating.
+/// Preserves trailing empty segments consistently with `str::split('\n')`.
+pub(crate) fn split_lines_all_eols(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        if let Some(idx) = rest.find(['\r', '\n']) {
+            let line = &rest[..idx];
+            let after = &rest[idx..];
+            rest = if let Some(stripped) = after.strip_prefix("\r\n") {
+                stripped
+            } else {
+                &after[1..]
+            };
+            Some(line)
+        } else {
+            done = true;
+            Some(rest)
+        }
+    })
+}
 
 /// Format a translated hover body relative to the original text according to `mode`.
 pub fn format_hover_markdown(
@@ -73,11 +116,14 @@ pub fn truncate_single_line(text: &str, max_cols: usize) -> String {
     let mut prev_was_zwj = false;
     let mut last_ellipsis_end = 0_usize;
 
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for line in split_lines_all_eols(text)
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+    {
         if need_space {
             if !unlimited && width + 1 > effective_max {
                 out.truncate(last_ellipsis_end);
-                trim_trailing_ascii_space(&mut out);
+                trim_trailing_whitespace(&mut out);
                 out.push('…');
                 return out;
             }
@@ -100,7 +146,7 @@ pub fn truncate_single_line(text: &str, max_cols: usize) -> String {
 
             if !unlimited && !extends && width + ch_width > effective_max {
                 out.truncate(last_ellipsis_end);
-                trim_trailing_ascii_space(&mut out);
+                trim_trailing_whitespace(&mut out);
                 out.push('…');
                 return out;
             }
@@ -117,61 +163,20 @@ pub fn truncate_single_line(text: &str, max_cols: usize) -> String {
     out
 }
 
-fn trim_trailing_ascii_space(buf: &mut String) {
+fn trim_trailing_whitespace(buf: &mut String) {
     let trimmed = buf.trim_end().len();
     buf.truncate(trimmed);
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OverflowBehavior {
-    Truncate,
-    KeepFull,
-}
-
-/// Wrap translated text into at most `max_lines` display lines, each fitting within `max_cols`
-/// terminal columns (defaulting to `80` when `max_cols == 0`).
-///
-/// Preserves paragraph breaks across lines when space permits; if the text still overflows the
-/// final available line, streams the remainder directly and appends `…` (or keeps the full
-/// remainder when `max_cols == 0`).
-pub fn wrap_to_lines(text: &str, max_cols: usize, max_lines: usize) -> Vec<String> {
-    wrap_to_lines_with_overflow(text, max_cols, max_lines, OverflowBehavior::Truncate)
 }
 
 /// Wrap translated text into at most `max_lines` lines using `max_cols` as the wrap width
 /// (defaulting to `80` when `max_cols == 0`), keeping the complete remaining text on the final
 /// line without appending `…`.
 pub fn wrap_to_lines_full(text: &str, max_cols: usize, max_lines: usize) -> Vec<String> {
-    wrap_to_lines_with_overflow(text, max_cols, max_lines, OverflowBehavior::KeepFull)
-}
-
-fn finish_truncated_lines(
-    mut lines: Vec<String>,
-    mut current: String,
-    ellipsis_end: usize,
-) -> Vec<String> {
-    current.truncate(ellipsis_end);
-    trim_trailing_ascii_space(&mut current);
-    current.push('…');
-    lines.push(current);
-    lines
-}
-
-fn wrap_to_lines_with_overflow(
-    text: &str,
-    max_cols: usize,
-    max_lines: usize,
-    overflow: OverflowBehavior,
-) -> Vec<String> {
     if max_lines == 0 {
         return Vec::new();
     }
     if max_lines == 1 {
-        let single_limit = match overflow {
-            OverflowBehavior::Truncate => max_cols,
-            OverflowBehavior::KeepFull => 0,
-        };
-        let single = truncate_single_line(text, single_limit);
+        let single = truncate_single_line(text, 0);
         return if single.is_empty() {
             Vec::new()
         } else {
@@ -179,48 +184,40 @@ fn wrap_to_lines_with_overflow(
         };
     }
 
-    let unlimited = max_cols == 0 || overflow == OverflowBehavior::KeepFull;
     let wrap_width = if max_cols == 0 { 80 } else { max_cols.max(12) };
-    let ellipsis_limit = wrap_width.saturating_sub(1);
-    let mut lines: Vec<String> = Vec::with_capacity(max_lines);
+    let mut lines: Vec<String> = Vec::with_capacity(max_lines.min(64));
     let mut current = String::new();
     let mut current_width = 0_usize;
     let mut overflow_started = false;
-    let mut overflow_ellipsis_end = 0_usize;
 
-    for raw_line in text.lines() {
+    for raw_line in split_lines_all_eols(text) {
         let trimmed = raw_line.trim();
         if !current.is_empty() {
             if lines.len() + 1 < max_lines {
-                trim_trailing_ascii_space(&mut current);
+                trim_trailing_whitespace(&mut current);
                 lines.push(std::mem::take(&mut current));
                 current_width = 0;
                 if lines.len() + 1 >= max_lines {
                     overflow_started = true;
-                    overflow_ellipsis_end = 0;
                 }
             } else {
                 overflow_started = true;
             }
         }
-        let mut prev_zwj = false;
         if trimmed.is_empty() {
             continue;
         }
         if overflow_started && !current.is_empty() {
-            if !unlimited && current_width + 1 > wrap_width {
-                return finish_truncated_lines(lines, current, overflow_ellipsis_end);
-            }
             current.push(' ');
             current_width += 1;
-            prev_zwj = false;
-            if current_width <= ellipsis_limit {
-                overflow_ellipsis_end = current.len();
-            }
         }
 
+        let mut prev_zwj = false;
         for ch in trimmed.chars() {
             let normalized_ch = if ch == '\t' { ' ' } else { ch };
+            if current_width == 0 && normalized_ch.is_whitespace() {
+                continue;
+            }
             let ch_width = if prev_zwj {
                 0
             } else {
@@ -233,31 +230,23 @@ fn wrap_to_lines_with_overflow(
                 && current_width > 0
                 && current_width + ch_width > wrap_width
             {
-                trim_trailing_ascii_space(&mut current);
+                trim_trailing_whitespace(&mut current);
                 lines.push(std::mem::take(&mut current));
                 current_width = 0;
-                prev_zwj = false;
                 if lines.len() + 1 >= max_lines {
                     overflow_started = true;
-                    overflow_ellipsis_end = 0;
                 }
                 if normalized_ch.is_whitespace() {
                     continue;
                 }
             }
-            if overflow_started && !unlimited && !extends && current_width + ch_width > wrap_width {
-                return finish_truncated_lines(lines, current, overflow_ellipsis_end);
-            }
             current.push(normalized_ch);
             current_width += ch_width;
             prev_zwj = normalized_ch == '\u{200D}';
-            if overflow_started && !prev_zwj && current_width <= ellipsis_limit {
-                overflow_ellipsis_end = current.len();
-            }
         }
     }
     if !current.is_empty() {
-        trim_trailing_ascii_space(&mut current);
+        trim_trailing_whitespace(&mut current);
         lines.push(current);
     }
     lines
@@ -341,7 +330,7 @@ fn ends_with_hard_line_break(trimmed: &str) -> bool {
 /// blank-line paragraph breaks, sentence-ending hard breaks, headings, list items, blockquotes,
 /// and fenced code blocks.
 pub(crate) fn unwrap_comment_soft_newlines(text: &str) -> Cow<'_, str> {
-    if !text.contains('\n') {
+    if !text.contains(['\n', '\r']) {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
@@ -349,8 +338,7 @@ pub(crate) fn unwrap_comment_soft_newlines(text: &str) -> Cow<'_, str> {
     let mut in_para = false;
     let mut prev_hard_break = false;
 
-    for raw in text.split('\n') {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
+    for line in split_lines_all_eols(text) {
         let trimmed = line.trim();
 
         if let Some((fc, min_len)) = fence {
@@ -394,6 +382,15 @@ pub(crate) fn unwrap_comment_soft_newlines(text: &str) -> Cow<'_, str> {
             prev_hard_break = false;
             continue;
         }
+        if trimmed == ">" {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push('>');
+            in_para = false;
+            prev_hard_break = false;
+            continue;
+        }
         let starts_block = trimmed.starts_with("- ")
             || trimmed.starts_with("* ")
             || trimmed.starts_with("+ ")
@@ -428,7 +425,11 @@ pub(crate) fn unwrap_comment_soft_newlines(text: &str) -> Cow<'_, str> {
     if trimmed_start > 0 {
         out.drain(..trimmed_start);
     }
-    Cow::Owned(out)
+    if out == text {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(out)
+    }
 }
 
 /// Split a Doxygen / `JSDoc` / Javadoc tag line (e.g. `@brief ...`, `\@brief ...`,
@@ -456,11 +457,20 @@ pub(crate) fn split_doxygen_tag_prefix(line: &str) -> Option<(&str, &str)> {
     }
     let tag_name = &after_sigil[..tag_len];
     let mut cursor = sigil_len + tag_len;
-    // Optional Doxygen direction qualifier like `@param[in]`, `@param[in,out]`.
-    if trimmed.as_bytes().get(cursor) == Some(&b'[')
-        && let Some(close_rel) = trimmed[cursor..].find(']')
+    // Optional Doxygen direction qualifier restricted to `@param[in]`, `@param[in,out]`.
+    if tag_name.eq_ignore_ascii_case("param")
+        && trimmed.as_bytes().get(cursor) == Some(&b'[')
+        && let Some(close_rel) = trimmed[cursor + 1..].find(']')
     {
-        cursor += close_rel + 1;
+        let inner = &trimmed[cursor + 1..cursor + 1 + close_rel];
+        let valid_dir = !inner.is_empty()
+            && inner.len() <= 16
+            && inner
+                .bytes()
+                .all(|b| b.is_ascii_alphabetic() || b == b',' || b == b' ');
+        if valid_dir {
+            cursor += close_rel + 2;
+        }
     }
     // Must be followed by whitespace or end-of-line (avoid matching `@foo.bar` / email addresses).
     if let Some(&next_byte) = trimmed.as_bytes().get(cursor) {
@@ -475,6 +485,44 @@ pub(crate) fn split_doxygen_tag_prefix(line: &str) -> Option<(&str, &str)> {
         .take_while(|&b| b == b' ' || b == b'\t')
         .count();
     cursor += ws_after_tag;
+
+    // Skip balanced JSDoc `{ ... }` type annotations before identifier/description.
+    let takes_jsdoc_type = [
+        "param",
+        "returns",
+        "return",
+        "type",
+        "throws",
+        "throw",
+        "exception",
+        "typedef",
+    ]
+    .iter()
+    .any(|kw| tag_name.eq_ignore_ascii_case(kw));
+    if takes_jsdoc_type && trimmed.as_bytes().get(cursor) == Some(&b'{') {
+        let mut depth = 0_usize;
+        let mut end = None;
+        for (off, ch) in trimmed[cursor..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(cursor + off + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(after_type) = end {
+            let ws = trimmed[after_type..]
+                .bytes()
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count();
+            cursor = after_type + ws;
+        }
+    }
 
     // Keep the identifier token verbatim for tags whose first argument is a symbol/value name.
     let takes_ident_arg = ["param", "tparam", "retval", "throw", "throws", "exception"]
@@ -504,6 +552,8 @@ pub(crate) enum LineSplitMode {
     PerLine,
     /// Keep non-Doxygen blocks as a single item; split only when Doxygen tag lines are present.
     DoxygenOnly,
+    /// Split multi-line string literals line-by-line without interpreting Doxygen tag prefixes.
+    VerbatimLines,
 }
 
 /// Zero-allocation byte-range slice descriptor referencing a normalized comment string.
@@ -538,15 +588,12 @@ fn subslice_range(base: &str, sub: &str) -> ByteRange<usize> {
 /// Convert single `\n` line breaks into `CommonMark` hard line breaks (`  \n`) while preserving
 /// blank paragraph breaks and leaving fenced code blocks untouched.
 pub(crate) fn format_markdown_hard_breaks(text: &str) -> Cow<'_, str> {
-    if !text.contains('\n') {
+    if !text.contains(['\n', '\r']) {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len() + 16);
     let mut fence: Option<(char, usize)> = None;
-    let mut lines = text
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .peekable();
+    let mut lines = split_lines_all_eols(text).peekable();
     while let Some(line) = lines.next() {
         let next = lines.peek().copied();
         let in_fence = if let Some((fc, min_len)) = fence {
@@ -562,7 +609,13 @@ pub(crate) fn format_markdown_hard_breaks(text: &str) -> Cow<'_, str> {
         };
         out.push_str(line);
         if let Some(next_line) = next {
-            if !in_fence && !line.trim().is_empty() && !next_line.trim().is_empty() {
+            let trailing_backslashes = line.bytes().rev().take_while(|&b| b == b'\\').count();
+            let has_backslash_break = trailing_backslashes % 2 == 1;
+            if !in_fence
+                && !has_backslash_break
+                && !line.trim().is_empty()
+                && !next_line.trim().is_empty()
+            {
                 out.push_str("  \n");
             } else {
                 out.push('\n');
@@ -580,47 +633,53 @@ pub(crate) fn build_line_specs(
     mode: LineSplitMode,
     texts: &mut Vec<String>,
 ) -> Vec<LineSpec> {
-    let mut fence_scan: Option<(char, usize)> = None;
-    let has_doxygen = normalized.split('\n').any(|raw| {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        if let Some((fc, min_len)) = fence_scan {
-            if is_closing_fence(line, fc, min_len) {
-                fence_scan = None;
-            }
-            return false;
-        }
-        if let Some(fence) = opening_fence(line) {
-            fence_scan = Some(fence);
-            return false;
-        }
-        split_doxygen_tag_prefix(line.trim()).is_some()
-    });
-    if (mode == LineSplitMode::PerLine && normalized.contains('\n')) || has_doxygen {
+    let parse_doxygen = mode != LineSplitMode::VerbatimLines;
+    let has_eol = normalized.contains(['\n', '\r']);
+    let has_structured = parse_doxygen
+        && split_lines_all_eols(normalized).any(|line| {
+            opening_fence(line).is_some() || split_doxygen_tag_prefix(line.trim()).is_some()
+        });
+    if (matches!(mode, LineSplitMode::PerLine | LineSplitMode::VerbatimLines) && has_eol)
+        || has_structured
+    {
         let mut specs = Vec::new();
         let mut fence: Option<(char, usize)> = None;
-        for raw in normalized.split('\n') {
-            let line = raw.strip_suffix('\r').unwrap_or(raw);
-            if let Some((fc, min_len)) = fence {
-                if is_closing_fence(line, fc, min_len) {
-                    fence = None;
+        let mut pending_blank = false;
+        for line in split_lines_all_eols(normalized) {
+            if parse_doxygen {
+                if let Some((fc, min_len)) = fence {
+                    if is_closing_fence(line, fc, min_len) {
+                        fence = None;
+                    }
+                    if line.is_empty() {
+                        specs.push(LineSpec::VerbatimBlank);
+                    } else {
+                        specs.push(LineSpec::Verbatim(subslice_range(normalized, line)));
+                    }
+                    continue;
                 }
-                if line.is_empty() {
-                    specs.push(LineSpec::VerbatimBlank);
-                } else {
+                if let Some(f) = opening_fence(line) {
+                    if pending_blank {
+                        specs.push(LineSpec::VerbatimBlank);
+                        pending_blank = false;
+                    }
+                    fence = Some(f);
                     specs.push(LineSpec::Verbatim(subslice_range(normalized, line)));
+                    continue;
                 }
-                continue;
-            }
-            if let Some(f) = opening_fence(line) {
-                fence = Some(f);
-                specs.push(LineSpec::Verbatim(subslice_range(normalized, line)));
-                continue;
             }
             let trimmed = line.trim();
             if trimmed.is_empty() {
+                if !specs.is_empty() {
+                    pending_blank = true;
+                }
                 continue;
             }
-            if let Some((prefix, body)) = split_doxygen_tag_prefix(trimmed) {
+            if pending_blank {
+                specs.push(LineSpec::VerbatimBlank);
+                pending_blank = false;
+            }
+            if parse_doxygen && let Some((prefix, body)) = split_doxygen_tag_prefix(trimmed) {
                 let has_body = !body.is_empty();
                 if has_body {
                     texts.push(body.to_owned());
@@ -651,13 +710,16 @@ pub(crate) fn build_line_specs(
 }
 
 /// Reassemble translated batch items for a single comment block, restoring verbatim Doxygen tag
-/// prefixes directly into a pre-sized buffer. Returns `None` if nothing changed.
+/// prefixes directly into a pre-sized buffer. Always consumes every `has_batch_item` slot in
+/// `specs` from `item_iter` so subsequent blocks remain aligned on partial failures.
+/// Returns `None` if any item was missing (`None`) or nothing changed.
 pub(crate) fn collect_block_translation(
     orig: &str,
     specs: &[LineSpec],
-    item_iter: &mut std::vec::IntoIter<rstrans_engine::pipeline::BatchTranslateItem>,
+    item_iter: &mut impl Iterator<Item = Option<BatchTranslateItem>>,
 ) -> Option<String> {
     let mut any_translated = false;
+    let mut any_missing = false;
     let mut has_emitted = false;
     let mut merged = String::with_capacity(orig.len());
     for spec in specs {
@@ -683,9 +745,13 @@ pub(crate) fn collect_block_translation(
                 let prefix = &orig[prefix.clone()];
                 let orig_body = &orig[body.clone()];
                 if *has_batch_item {
-                    let Some(item) = item_iter.next() else {
-                        break;
+                    let Some(Some(item)) = item_iter.next() else {
+                        any_missing = true;
+                        continue;
                     };
+                    if any_missing {
+                        continue;
+                    }
                     let trimmed = item.text.trim();
                     let translated_body: Cow<'_, str> = if item.skipped || trimmed.is_empty() {
                         Cow::Borrowed(orig_body)
@@ -705,6 +771,9 @@ pub(crate) fn collect_block_translation(
                     merged.push_str(&translated_body);
                     has_emitted = true;
                 } else {
+                    if any_missing {
+                        continue;
+                    }
                     let bare = prefix.trim_end();
                     if bare.is_empty() {
                         continue;
@@ -718,7 +787,7 @@ pub(crate) fn collect_block_translation(
             }
         }
     }
-    (any_translated && !merged.is_empty()).then_some(merged)
+    (!any_missing && any_translated && !merged.is_empty()).then_some(merged)
 }
 
 /// Return byte length of an ordered list prefix like `1. ` or `2) ` if present.
@@ -817,6 +886,77 @@ fn push_bold_edit(
     *copied_up_to = next_copied;
 }
 
+fn skip_backtick_run_or_span(bytes: &[u8], pos: usize) -> usize {
+    skip_inline_code_span(bytes, pos)
+        .unwrap_or_else(|| pos + bytes[pos..].iter().take_while(|&&b| b == b'`').count())
+}
+
+fn process_bold_marker(
+    text: &str,
+    i: usize,
+    after: &str,
+    in_bold: &mut bool,
+    out: &mut Option<String>,
+    copied_up_to: &mut usize,
+) -> usize {
+    if *in_bold {
+        *in_bold = false;
+        let end_ws_start = text[..i].trim_end_matches(' ').len();
+        let had_trailing_space = end_ws_start < i;
+        let need_space_after = matches!(
+            (text[..end_ws_start].chars().next_back(), after.chars().next()),
+            (Some(prev), Some(next))
+                if is_cjk_or_ascii_punct(prev)
+                    && !next.is_whitespace()
+                    && !is_cjk_or_ascii_punct(next)
+        );
+        if had_trailing_space || need_space_after {
+            let pad = if need_space_after {
+                BoldPad::After
+            } else {
+                BoldPad::None
+            };
+            push_bold_edit(out, text, copied_up_to, end_ws_start, pad, i + 2);
+        }
+        return i + 2;
+    }
+
+    let prev_ws = text[..i]
+        .chars()
+        .next_back()
+        .is_some_and(char::is_whitespace);
+    let next_ws = after.chars().next().is_some_and(char::is_whitespace);
+    let can_open = if prev_ws && next_ws {
+        isolated_double_star_opens_bold(after)
+    } else {
+        has_nonempty_closing_double_star(after)
+    };
+    if !can_open {
+        // Unmatched `**`, empty `**  **`, or operator like `2 ** 8`: leave untouched.
+        return i + 2;
+    }
+    let ws_len = after.len() - after.trim_start_matches(' ').len();
+    let need_space_before = matches!(
+        (text[..i].chars().next_back(), after[ws_len..].chars().next()),
+        (Some(prev), Some(next))
+            if !prev.is_whitespace()
+                && !is_cjk_or_ascii_punct(prev)
+                && is_cjk_or_ascii_punct(next)
+    );
+    *in_bold = true;
+    if need_space_before || ws_len > 0 {
+        let pad = if need_space_before {
+            BoldPad::Before
+        } else {
+            BoldPad::None
+        };
+        push_bold_edit(out, text, copied_up_to, i, pad, i + 2 + ws_len);
+        i + 2 + ws_len
+    } else {
+        i + 2
+    }
+}
+
 fn fix_cjk_bold_delimiters(text: &str) -> Cow<'_, str> {
     if !text.contains("**") {
         return Cow::Borrowed(text);
@@ -829,8 +969,7 @@ fn fix_cjk_bold_delimiters(text: &str) -> Cow<'_, str> {
 
     while i < bytes.len() {
         if bytes[i] == b'`' {
-            i = skip_inline_code_span(bytes, i)
-                .unwrap_or_else(|| i + bytes[i..].iter().take_while(|&&b| b == b'`').count());
+            i = skip_backtick_run_or_span(bytes, i);
             continue;
         }
         if let Some(end) = skip_markdown_link_dest(bytes, i) {
@@ -843,63 +982,7 @@ fn fix_cjk_bold_delimiters(text: &str) -> Cow<'_, str> {
             continue;
         }
         if let Some(after) = rest.strip_prefix("**") {
-            if in_bold {
-                in_bold = false;
-                let end_ws_start = text[..i].trim_end_matches(' ').len();
-                let had_trailing_space = end_ws_start < i;
-                let need_space_after = matches!(
-                    (text[..end_ws_start].chars().next_back(), after.chars().next()),
-                    (Some(prev), Some(next))
-                        if is_cjk_or_ascii_punct(prev)
-                            && !next.is_whitespace()
-                            && !is_cjk_or_ascii_punct(next)
-                );
-                if had_trailing_space || need_space_after {
-                    push_bold_edit(
-                        &mut out,
-                        text,
-                        &mut copied_up_to,
-                        end_ws_start,
-                        if need_space_after {
-                            BoldPad::After
-                        } else {
-                            BoldPad::None
-                        },
-                        i + 2,
-                    );
-                }
-                i += 2;
-            } else if has_nonempty_closing_double_star(after) {
-                let ws_len = after.len() - after.trim_start_matches(' ').len();
-                let need_space_before = matches!(
-                    (text[..i].chars().next_back(), after[ws_len..].chars().next()),
-                    (Some(prev), Some(next))
-                        if !prev.is_whitespace()
-                            && !is_cjk_or_ascii_punct(prev)
-                            && is_cjk_or_ascii_punct(next)
-                );
-                if need_space_before || ws_len > 0 {
-                    push_bold_edit(
-                        &mut out,
-                        text,
-                        &mut copied_up_to,
-                        i,
-                        if need_space_before {
-                            BoldPad::Before
-                        } else {
-                            BoldPad::None
-                        },
-                        i + 2 + ws_len,
-                    );
-                    i += 2 + ws_len;
-                } else {
-                    i += 2;
-                }
-                in_bold = true;
-            } else {
-                // Unmatched `**` or empty `**  **` (e.g. `2 ** 8 = 256`): leave untouched.
-                i += 2;
-            }
+            i = process_bold_marker(text, i, after, &mut in_bold, &mut out, &mut copied_up_to);
             continue;
         }
         i += rest.chars().next().map_or(1, char::len_utf8);
@@ -918,21 +1001,21 @@ fn fix_cjk_bold_delimiters(text: &str) -> Cow<'_, str> {
     }
 }
 
-/// Check whether `after` contains a matching closing `**` with at least one non-whitespace
-/// character inside, outside inline code spans, `***+` runs, and before a blank-line break.
-fn has_nonempty_closing_double_star(after: &str) -> bool {
+fn scan_double_stars_before_blank(after: &str) -> (usize, bool, bool) {
     let bytes = after.as_bytes();
     let mut i = 0_usize;
     let mut saw_non_ws = false;
+    let mut count = 0_usize;
+    let mut first_valid_closing = false;
+    let mut first_closing_preceded_by_ws = false;
+
     while i < bytes.len() {
         let rest = &after[i..];
         if rest.starts_with("\n\n") || rest.starts_with("\r\n\r\n") {
-            return false;
+            break;
         }
         if bytes[i] == b'`' {
-            let end = skip_inline_code_span(bytes, i)
-                .unwrap_or_else(|| i + bytes[i..].iter().take_while(|&&b| b == b'`').count());
-            i = end;
+            i = skip_backtick_run_or_span(bytes, i);
             saw_non_ws = true;
             continue;
         }
@@ -942,13 +1025,21 @@ fn has_nonempty_closing_double_star(after: &str) -> bool {
             continue;
         }
         if rest.starts_with("***") {
-            let stars = bytes[i..].iter().take_while(|&&b| b == b'*').count();
-            i += stars;
+            i += bytes[i..].iter().take_while(|&&b| b == b'*').count();
             saw_non_ws = true;
             continue;
         }
         if rest.starts_with("**") {
-            return saw_non_ws;
+            if count == 0 {
+                first_valid_closing = saw_non_ws;
+                first_closing_preceded_by_ws = after[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace);
+            }
+            count += 1;
+            i += 2;
+            continue;
         }
         let ch = rest.chars().next().unwrap_or(' ');
         if !ch.is_whitespace() {
@@ -956,7 +1047,22 @@ fn has_nonempty_closing_double_star(after: &str) -> bool {
         }
         i += ch.len_utf8();
     }
-    false
+    (count, first_valid_closing, first_closing_preceded_by_ws)
+}
+
+/// Check whether `after` contains a matching closing `**` with at least one non-whitespace
+/// character inside, outside inline code spans, `***+` runs, and before a blank-line break.
+fn has_nonempty_closing_double_star(after: &str) -> bool {
+    let (count, first_valid, _) = scan_double_stars_before_blank(after);
+    count > 0 && first_valid
+}
+
+/// For a `**` surrounded by whitespace on both sides, only treat it as opening bold when the
+/// remaining non-code `**` count before the next blank line is odd and its matching `**` is
+/// preceded by whitespace (protecting expressions like `计算 2 ** 8，**注意：**不能溢出`).
+fn isolated_double_star_opens_bold(after: &str) -> bool {
+    let (count, first_valid, closing_preceded_by_ws) = scan_double_stars_before_blank(after);
+    first_valid && count % 2 == 1 && closing_preceded_by_ws
 }
 
 const fn is_cjk_or_ascii_punct(ch: char) -> bool {
@@ -1036,13 +1142,27 @@ fn has_adjacent_cjk_punct_space(text: &str) -> bool {
     false
 }
 
-/// Check if the current output line ends with a Markdown list/blockquote prefix (`- `, `* `,
-/// `+ `, `> `, `1. `) so we never eat the structural space before CJK opening quotes/punctuation.
+/// Check if the current output line ends with a Markdown structural prefix (ATX heading,
+/// nested blockquote, list marker, or whitespace-only indent) so we never eat structural spaces
+/// before CJK punctuation.
 fn ends_with_markdown_line_prefix(out: &str) -> bool {
-    let line = out.rsplit('\n').next().unwrap_or(out);
-    let trimmed_start = line.trim_start();
-    matches!(trimmed_start, "- " | "* " | "+ " | "> ")
-        || ordered_list_prefix_len(trimmed_start).is_some_and(|n| n == trimmed_start.len())
+    let line = out.rsplit(['\n', '\r']).next().unwrap_or(out);
+    let mut rest = line.trim_start_matches([' ', '\t']);
+    if rest.is_empty() {
+        return true;
+    }
+    while let Some(after) = rest.strip_prefix("> ") {
+        rest = after.trim_start_matches([' ', '\t']);
+        if rest.is_empty() {
+            return true;
+        }
+    }
+    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) && rest[hashes..].eq(" ") {
+        return true;
+    }
+    matches!(rest, "- " | "* " | "+ ")
+        || ordered_list_prefix_len(rest).is_some_and(|n| n == rest.len())
 }
 
 /// Strip spurious ASCII spaces injected by MT around `<span class="notranslate">` next to CJK
@@ -1062,8 +1182,7 @@ pub(crate) fn normalize_cjk_translation_punctuation(text: &str) -> Cow<'_, str> 
 
     while i < bytes.len() {
         if bytes[i] == b'`' {
-            let end = skip_inline_code_span(bytes, i)
-                .unwrap_or_else(|| i + bytes[i..].iter().take_while(|&&b| b == b'`').count());
+            let end = skip_backtick_run_or_span(bytes, i);
             out.push_str(&text[i..end]);
             i = end;
             continue;
@@ -1075,34 +1194,24 @@ pub(crate) fn normalize_cjk_translation_punctuation(text: &str) -> Cow<'_, str> 
         }
 
         let ch = text[i..].chars().next().unwrap_or(' ');
-        if is_cjk_no_space_before(ch) {
-            if !ends_with_markdown_line_prefix(&out) {
-                while out.ends_with(' ') {
-                    out.pop();
-                    changed = true;
-                }
-            }
-            out.push(ch);
-            i += ch.len_utf8();
-            if is_cjk_no_space_after(ch) {
-                while bytes.get(i) == Some(&b' ') {
-                    i += 1;
-                    changed = true;
-                }
-            }
-            continue;
-        }
-        if is_cjk_no_space_after(ch) {
-            out.push(ch);
-            i += ch.len_utf8();
-            while bytes.get(i) == Some(&b' ') {
-                i += 1;
+        if is_cjk_no_space_before(ch) && !ends_with_markdown_line_prefix(&out) {
+            while out.ends_with(' ') {
+                out.pop();
                 changed = true;
             }
-            continue;
         }
         out.push(ch);
         i += ch.len_utf8();
+        if is_cjk_no_space_after(ch) {
+            let mut probe = i;
+            while bytes.get(probe) == Some(&b' ') {
+                probe += 1;
+            }
+            if probe > i && !matches!(bytes.get(probe), Some(b'\n' | b'\r')) {
+                i = probe;
+                changed = true;
+            }
+        }
     }
 
     let base: &str = if changed { &out } else { text };
@@ -1125,14 +1234,23 @@ fn skip_code_or_link_span(text: &str, pos: usize) -> Option<usize> {
     }
     if bytes.get(pos) == Some(&b'[') {
         let mut j = pos + 1;
+        let mut bracket_depth = 1_usize;
         while j < bytes.len() {
             if bytes[j] == b'`' {
-                let end = skip_inline_code_span(bytes, j)
-                    .unwrap_or_else(|| j + bytes[j..].iter().take_while(|&&b| b == b'`').count());
-                j = end;
+                j = skip_backtick_run_or_span(bytes, j);
+                continue;
+            }
+            if bytes[j] == b'[' {
+                bracket_depth += 1;
+                j += 1;
                 continue;
             }
             if bytes[j] == b']' {
+                bracket_depth -= 1;
+                if bracket_depth > 0 {
+                    j += 1;
+                    continue;
+                }
                 if let Some(end) = skip_markdown_link_dest(bytes, j) {
                     return Some(end);
                 }
@@ -1165,6 +1283,8 @@ fn repair_unclosed_cjk_open_paren(text: &str) -> Option<String> {
     }
     let bytes = text.as_bytes();
     let mut stack: Vec<usize> = Vec::new();
+    let mut ascii_open = 0_usize;
+    let mut ascii_close = 0_usize;
     let mut i = 0_usize;
 
     while i < bytes.len() {
@@ -1183,6 +1303,10 @@ fn repair_unclosed_cjk_open_paren(text: &str) -> Option<String> {
             stack.push(i);
         } else if ch == '）' {
             stack.pop();
+        } else if ch == '(' {
+            ascii_open += 1;
+        } else if ch == ')' {
+            ascii_close += 1;
         }
         i += ch.len_utf8();
     }
@@ -1232,10 +1356,17 @@ fn repair_unclosed_cjk_open_paren(text: &str) -> Option<String> {
         }
     }
 
-    let mut after_close = end_of_items;
-    while bytes.get(after_close) == Some(&b' ') {
-        after_close += 1;
+    let mut probe = end_of_items;
+    while bytes.get(probe) == Some(&b' ') {
+        probe += 1;
     }
+    let after_close = if bytes.get(probe) == Some(&b')') && ascii_close > ascii_open {
+        probe + 1
+    } else if text[probe..].chars().next().is_some_and(|c| !c.is_ascii()) {
+        probe
+    } else {
+        end_of_items
+    };
     let mut repaired = String::with_capacity(text.len() + '）'.len_utf8());
     repaired.push_str(&text[..end_of_items]);
     repaired.push('）');
@@ -1406,6 +1537,11 @@ mod tests {
             fix_cjk_markdown_emphasis("使用**（重要）**功能"),
             "使用 **（重要）** 功能"
         );
+        assert_eq!(
+            fix_cjk_markdown_emphasis("计算 2 ** 8，**注意：**不能溢出"),
+            "计算 2 ** 8，**注意：** 不能溢出",
+            "power operator ** must not pair with a later bold opener"
+        );
     }
 
     #[test]
@@ -1423,9 +1559,14 @@ mod tests {
             "- [`Arc`](file:///sync.rs)：原子引用计数指针，包括 `AtomicBool`、`AtomicIsize` 等（`thumbv6m-*`）。"
         );
         assert_eq!(
-            normalize_cjk_translation_punctuation("- 「保留前缀空格」"),
-            "- 「保留前缀空格」",
-            "list marker space before CJK quote must be preserved"
+            normalize_cjk_translation_punctuation("- ”保留”\n## ”标题”\n> - ”条目”"),
+            "- ”保留”\n## ”标题”\n> - ”条目”",
+            "Markdown structural prefix spaces before CJK closing quotes must be preserved"
+        );
+        assert_eq!(
+            normalize_cjk_translation_punctuation("注意：  \n下一行"),
+            "注意：  \n下一行",
+            "trailing Markdown hard break spaces after CJK colon must be preserved"
         );
         assert_eq!(
             normalize_cjk_translation_punctuation("保留 `a ： b` 和 [链接](https://example.com/a)"),
@@ -1440,16 +1581,13 @@ mod tests {
         assert!(!full.ends_with('…'), "max_cols=0 must not truncate");
         assert!(full.contains("第一段") && full.contains("第二段"));
 
-        let wrapped = wrap_to_lines("第一段中文说明\n\n第二段中文说明", 20, 4);
+        let wrapped = wrap_to_lines_full("第一段中文说明\n\n第二段中文说明", 20, 4);
         assert_eq!(wrapped, vec!["第一段中文说明", "第二段中文说明"]);
 
-        let folded = wrap_to_lines("一二三四五六七八九十\n\n第二段\n\n第三段", 16, 2);
+        let folded = wrap_to_lines_full("一二三四五六七八九十\n\n第二段\n\n第三段", 16, 2);
         assert_eq!(folded.len(), 2, "must cap at max_lines=2");
         assert_eq!(folded[0], "一二三四五六七八");
-        assert!(
-            folded[1].ends_with('…'),
-            "overflow line must end with ellipsis"
-        );
+        assert_eq!(folded[1], "九十 第二段 第三段");
     }
 
     #[test]
@@ -1485,12 +1623,11 @@ mod tests {
 
     #[test]
     fn wrap_to_lines_boundary_cases_single_line_and_zero_width() {
-        let single = wrap_to_lines("第一段很长的中文内容\n\n第二段内容", 12, 1);
-        assert_eq!(single.len(), 1);
-        assert!(single[0].ends_with('…'));
+        let single = truncate_single_line("第一段很长的中文内容\n\n第二段内容", 12);
+        assert!(single.ends_with('…'));
 
-        assert_eq!(wrap_to_lines("hello", 0, 3), vec!["hello"]);
-        assert_eq!(wrap_to_lines("hello", 10, 0), Vec::<String>::new());
+        assert_eq!(wrap_to_lines_full("hello", 0, 3), vec!["hello"]);
+        assert_eq!(wrap_to_lines_full("hello", 10, 0), Vec::<String>::new());
     }
 
     #[test]
@@ -1547,14 +1684,6 @@ mod tests {
         assert_eq!(wrapped[0], "Line one.");
         assert_eq!(wrapped[1], "Line two.");
         assert!(wrapped[2].starts_with("这是一段超过八十列"));
-
-        let truncated = wrap_to_lines(&text, 80, 3);
-        assert_eq!(
-            truncated.len(),
-            3,
-            "truncate mode must also respect max_lines=3"
-        );
-        assert!(truncated[2].ends_with('…'));
     }
 
     #[test]
@@ -1562,6 +1691,19 @@ mod tests {
         assert_eq!(
             split_doxygen_tag_prefix("@param[in,out] buf Output buffer."),
             Some(("@param[in,out] buf ", "Output buffer."))
+        );
+        assert_eq!(
+            split_doxygen_tag_prefix("@param {string} name User name."),
+            Some(("@param {string} name ", "User name."))
+        );
+        assert_eq!(
+            split_doxygen_tag_prefix("@returns {Promise<number>} Count."),
+            Some(("@returns {Promise<number>} ", "Count."))
+        );
+        assert_eq!(
+            split_doxygen_tag_prefix("@note[not_a_dir] text"),
+            None,
+            "direction qualifier [...] must be restricted to @param"
         );
         assert_eq!(
             split_doxygen_tag_prefix(r"\@param \_\_t Arbitrary value."),
@@ -1593,7 +1735,7 @@ mod tests {
     fn wrap_to_lines_boundary_limits_zero_and_one() {
         assert_eq!(wrap_to_lines_full("hello", 80, 0), Vec::<String>::new());
         assert_eq!(wrap_to_lines_full("a\nb\nc", 80, 1), vec!["a b c"]);
-        assert_eq!(wrap_to_lines("   \n  ", 80, 1), Vec::<String>::new());
+        assert_eq!(wrap_to_lines_full("   \n  ", 80, 1), Vec::<String>::new());
     }
 
     #[test]
@@ -1604,12 +1746,12 @@ mod tests {
         assert_eq!(texts, vec!["Width of the sketch"]);
         assert_eq!(specs.len(), 3);
 
-        let items = vec![rstrans_engine::pipeline::BatchTranslateItem {
+        let items = vec![Some(BatchTranslateItem {
             text: "草图的宽度".to_owned(),
             provider_id: "mock".to_owned(),
             from_cache: false,
             skipped: false,
-        }];
+        })];
         let mut iter = items.into_iter();
         let merged = collect_block_translation(&normalized, &specs, &mut iter)
             .expect("bare tags with translated sibling should reassemble");
@@ -1627,6 +1769,11 @@ mod tests {
             format_markdown_hard_breaks(input).as_ref(),
             "@brief 构造草图  \n@param width 宽度\n\n```cpp\nint a = 1;\nint b = 2;\n```"
         );
+        assert_eq!(
+            format_markdown_hard_breaks("line one\\\nline two").as_ref(),
+            "line one\\\nline two",
+            "CommonMark backslash hard break must not get double trailing spaces"
+        );
     }
 
     #[test]
@@ -1635,6 +1782,11 @@ mod tests {
         assert_eq!(
             unwrap_comment_soft_newlines(input),
             "Intro paragraph wraps here.\n```rust\nfn main() {\n\n    let x = 1;\n}\n```\nAfter fence wraps cleanly."
+        );
+        assert_eq!(
+            unwrap_comment_soft_newlines("> quote line\n>\n> second quote line"),
+            "> quote line\n>\n> second quote line",
+            "bare blockquote marker must separate paragraphs"
         );
     }
 
@@ -1651,18 +1803,18 @@ mod tests {
             "fenced code lines must not be queued for translation"
         );
         let items = vec![
-            rstrans_engine::pipeline::BatchTranslateItem {
+            Some(BatchTranslateItem {
                 text: "介绍行".to_owned(),
                 provider_id: "mock".to_owned(),
                 from_cache: false,
                 skipped: false,
-            },
-            rstrans_engine::pipeline::BatchTranslateItem {
+            }),
+            Some(BatchTranslateItem {
                 text: "结尾行".to_owned(),
                 provider_id: "mock".to_owned(),
                 from_cache: false,
                 skipped: false,
-            },
+            }),
         ];
         let merged =
             collect_block_translation(&normalized, &specs, &mut items.into_iter()).expect("merged");
@@ -1680,12 +1832,12 @@ mod tests {
             vec!["Summary"],
             "DoxygenOnly mode must keep fenced @decorator code verbatim"
         );
-        let d_items = vec![rstrans_engine::pipeline::BatchTranslateItem {
+        let d_items = vec![Some(BatchTranslateItem {
             text: "摘要".to_owned(),
             provider_id: "mock".to_owned(),
             from_cache: false,
             skipped: false,
-        }];
+        })];
         let d_merged = collect_block_translation(&doxygen, &d_specs, &mut d_items.into_iter())
             .expect("doxygen merged");
         assert_eq!(
@@ -1698,7 +1850,7 @@ mod tests {
         let f_specs = build_line_specs(&fence_only, LineSplitMode::PerLine, &mut f_texts);
         assert_eq!(f_texts, Vec::<String>::new());
         assert_eq!(
-            collect_block_translation(&fence_only, &f_specs, &mut Vec::new().into_iter()),
+            collect_block_translation(&fence_only, &f_specs, &mut std::iter::empty()),
             None,
             "fence-only block with no prose must return None"
         );
@@ -1712,6 +1864,106 @@ mod tests {
             wrapped,
             vec![format!("{}👩‍🚀", "a".repeat(10)), "end".to_owned()],
             "ZWJ emoji at wrap_width on a non-overflow line must not split after U+200D"
+        );
+    }
+
+    #[test]
+    fn build_line_specs_protects_fences_in_doxygen_only_and_preserves_paragraph_breaks() {
+        let fenced_only_prose = "Intro line\n```rust\nlet x = 1;\n```\nOutro line";
+        let mut d_texts = Vec::new();
+        let d_specs = build_line_specs(fenced_only_prose, LineSplitMode::DoxygenOnly, &mut d_texts);
+        assert_eq!(
+            d_texts,
+            vec!["Intro line", "Outro line"],
+            "DoxygenOnly mode must keep fenced code blocks out of translation payload"
+        );
+        assert!(
+            d_specs.iter().any(|s| matches!(s, LineSpec::Verbatim(_))),
+            "fenced lines must be marked Verbatim"
+        );
+
+        let multi_para = "\n\nFirst paragraph.\n\n\nSecond paragraph.\n\n";
+        let mut p_texts = Vec::new();
+        let p_specs = build_line_specs(multi_para, LineSplitMode::PerLine, &mut p_texts);
+        assert_eq!(p_texts, vec!["First paragraph.", "Second paragraph."]);
+        let p_items = vec![
+            Some(BatchTranslateItem {
+                text: "第一段。".to_owned(),
+                provider_id: "mock".to_owned(),
+                from_cache: false,
+                skipped: false,
+            }),
+            Some(BatchTranslateItem {
+                text: "第二段。".to_owned(),
+                provider_id: "mock".to_owned(),
+                from_cache: false,
+                skipped: false,
+            }),
+        ];
+        let merged = collect_block_translation(multi_para, &p_specs, &mut p_items.into_iter())
+            .expect("merged paragraphs");
+        assert_eq!(merged, "第一段。\n\n第二段。");
+        assert_eq!(format_markdown_hard_breaks(&merged), "第一段。\n\n第二段。");
+    }
+
+    #[test]
+    fn collect_block_translation_consumes_all_slots_on_partial_missing_items() {
+        let block = "First line\nSecond line";
+        let mut texts = Vec::new();
+        let specs = build_line_specs(block, LineSplitMode::PerLine, &mut texts);
+        let mut iter = vec![
+            None,
+            Some(BatchTranslateItem {
+                text: "第二行".to_owned(),
+                provider_id: "mock".to_owned(),
+                from_cache: false,
+                skipped: false,
+            }),
+            Some(BatchTranslateItem {
+                text: "下一块".to_owned(),
+                provider_id: "mock".to_owned(),
+                from_cache: false,
+                skipped: false,
+            }),
+        ]
+        .into_iter();
+        assert_eq!(collect_block_translation(block, &specs, &mut iter), None);
+        assert_eq!(
+            iter.next().flatten().map(|i| i.text),
+            Some("下一块".to_owned()),
+            "must advance past both slots of the failed block"
+        );
+    }
+
+    #[test]
+    fn repair_unclosed_cjk_open_paren_avoids_doubling_mixed_ascii_close() {
+        assert_eq!(
+            repair_unclosed_cjk_open_paren("（如 `AtomicBool`)。").as_deref(),
+            Some("（如 `AtomicBool`）。")
+        );
+        assert_eq!(
+            repair_unclosed_cjk_open_paren("（如 `AtomicBool` ) 进行初始化").as_deref(),
+            Some("（如 `AtomicBool`） 进行初始化")
+        );
+        assert_eq!(
+            repair_unclosed_cjk_open_paren("(说明（如 `foo`)").as_deref(),
+            Some("(说明（如 `foo`）)")
+        );
+        assert_eq!(
+            repair_unclosed_cjk_open_paren("（如 `AtomicBool` 进行初始化").as_deref(),
+            Some("（如 `AtomicBool`）进行初始化"),
+            "space before CJK continuation is trimmed when closing dropped paren"
+        );
+        assert_eq!(
+            repair_unclosed_cjk_open_paren("（如 `AtomicBool` is used").as_deref(),
+            Some("（如 `AtomicBool`） is used"),
+            "trailing space before ASCII continuation is preserved when no ')' is consumed"
+        );
+        assert_eq!(
+            repair_unclosed_cjk_open_paren("（如 [[u8; 4]](https://example.com)进行初始化")
+                .as_deref(),
+            Some("（如 [[u8; 4]](https://example.com)）进行初始化"),
+            "nested brackets inside link label must stay intact"
         );
     }
 }

@@ -8,8 +8,8 @@ use tokio_util::sync::CancellationToken;
 use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
-    ProviderFuture, TranslateMode, TranslationProvider, build_http_client_for_url,
-    normalize_base_url, push_form_component, send_checked_text,
+    ProviderFuture, TranslateMode, TranslationProvider, append_path_segment,
+    build_http_client_for_url, normalize_base_url, push_form_component, send_checked_text,
 };
 
 /// Default base URL for Google Translate.
@@ -114,11 +114,11 @@ impl GoogleProvider {
         proxy: Option<&str>,
         timeout_ms: u64,
     ) -> Result<Self, EngineError> {
-        let endpoint = format!("{}/translate_a/single", normalize_base_url(base_url));
+        let endpoint = append_path_segment(&normalize_base_url(base_url), "/translate_a/single");
         let fallback_endpoint = fallback_base_url
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|b| format!("{}/translate_a/t", normalize_base_url(b)));
+            .map(|b| append_path_segment(&normalize_base_url(b), "/translate_a/t"));
         let client = build_http_client_for_url(&endpoint, proxy, timeout_ms)?;
         Ok(Self {
             id,
@@ -352,7 +352,7 @@ fn parse_google_response(body: &str) -> Result<String, EngineError> {
             out.push_str(piece);
         }
     }
-    if segments.is_empty() || out.is_empty() {
+    if out.is_empty() {
         return Err(EngineError::InvalidResponse(
             "google response contained no translatable string segments".to_owned(),
         ));
@@ -379,7 +379,7 @@ fn parse_google_dj_response(body: &str) -> Result<String, EngineError> {
             out.push_str(trans);
         }
     }
-    if sentences.is_empty() || out.is_empty() {
+    if out.is_empty() {
         return Err(EngineError::InvalidResponse(
             "google dj response contained no translated sentences".to_owned(),
         ));
@@ -411,7 +411,7 @@ fn parse_clients5_response(body: &str) -> Result<String, EngineError> {
             out.push_str(s);
         }
     }
-    if entries.is_empty() || out.is_empty() {
+    if out.is_empty() {
         return Err(EngineError::InvalidResponse(
             "google clients5 response contained no translated text".to_owned(),
         ));

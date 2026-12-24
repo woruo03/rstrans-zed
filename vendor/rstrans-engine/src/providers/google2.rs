@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
-    ProviderFuture, TRANSIENT_RETRY_DELAY, TranslateMode, TranslationProvider,
+    ProviderFuture, TRANSIENT_RETRY_DELAY, TranslateMode, TranslationProvider, append_path_segment,
     build_http_client_for_url, normalize_base_url, send_checked_text,
 };
 
@@ -43,7 +43,7 @@ impl Google2Provider {
         proxy: Option<&str>,
         timeout_ms: u64,
     ) -> Result<Self, EngineError> {
-        let endpoint = format!("{}/v1/translateHtml", normalize_base_url(base_url));
+        let endpoint = append_path_segment(&normalize_base_url(base_url), "/v1/translateHtml");
         let client = build_http_client_for_url(&endpoint, proxy, timeout_ms)?;
         let resolved_key = api_key
             .map(|k| k.trim().to_owned())
@@ -75,8 +75,25 @@ impl Google2Provider {
             .body(serialized.to_owned());
 
         let body = send_checked_text(req, cancel).await?;
-        parse_google2_response(&body, expected_len)
+        let results = parse_google2_response(&body, expected_len)?;
+        Ok(results)
     }
+}
+
+fn ensure_non_empty_translations(
+    items: &[&str],
+    results: Vec<String>,
+) -> Result<Vec<String>, EngineError> {
+    if items
+        .iter()
+        .zip(&results)
+        .any(|(src, dst)| !src.trim().is_empty() && dst.trim().is_empty())
+    {
+        return Err(EngineError::InvalidResponse(
+            "google2 returned empty translation for non-empty input".to_owned(),
+        ));
+    }
+    Ok(results)
 }
 
 impl TranslationProvider for Google2Provider {
@@ -136,7 +153,7 @@ impl TranslationProvider for Google2Provider {
                 })?;
 
             let first = self.send_once(&serialized, items.len(), &cancel).await;
-            match first {
+            let results = match first {
                 Ok(translations) => Ok(translations),
                 // Never retry 429, CAPTCHA, 403, 401, cancellation, or Timeout (which would
                 // double worst-case stall while holding ProbeGuard and RateLimitPermit).
@@ -149,7 +166,8 @@ impl TranslationProvider for Google2Provider {
                     }
                     self.send_once(&serialized, items.len(), &cancel).await
                 }
-            }
+            }?;
+            ensure_non_empty_translations(items, results)
         })
     }
 }

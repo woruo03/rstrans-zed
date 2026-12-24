@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use zed_extension_api::{self as zed, settings::LspSettings};
 
 const SERVER_ID: &str = "rstrans";
@@ -19,13 +21,13 @@ impl zed::Extension for RsTransExtension {
             return Err(format!("unknown language server: {language_server_id}"));
         }
 
-        let lsp_settings = LspSettings::for_worktree(SERVER_ID, worktree)?;
-        let (path, args, env) = match lsp_settings.binary {
-            Some(b) => (b.path, b.arguments, b.env),
-            None => (None, None, None),
-        };
+        let (path, args, env) = LspSettings::for_worktree(SERVER_ID, worktree)
+            .ok()
+            .and_then(|settings| settings.binary)
+            .map_or((None, None, None), |b| (b.path, b.arguments, b.env));
 
         let command = path
+            .filter(|p| !p.trim().is_empty())
             .or_else(|| worktree.which(BINARY_NAME))
             .ok_or_else(|| {
                 format!(
@@ -33,10 +35,15 @@ impl zed::Extension for RsTransExtension {
                 )
             })?;
 
+        let mut env_map: BTreeMap<String, String> = worktree.shell_env().into_iter().collect();
+        if let Some(overrides) = env {
+            env_map.extend(overrides);
+        }
+
         Ok(zed::Command {
             command,
             args: args.unwrap_or_default(),
-            env: env.unwrap_or_default().into_iter().collect(),
+            env: env_map.into_iter().collect(),
         })
     }
 
