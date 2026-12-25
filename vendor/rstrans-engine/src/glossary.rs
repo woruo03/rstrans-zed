@@ -93,7 +93,7 @@ struct GlossaryInner {
     dnt_lower: Vec<String>,
     terms: Vec<(String, String)>,
     terms_lower_keys: Vec<String>,
-    terms_lower: HashMap<String, String>,
+    terms_lower: HashMap<String, usize>,
     terms_regex: Option<Regex>,
     dnt_regex: Option<Regex>,
     hash: String,
@@ -209,11 +209,9 @@ impl Glossary {
         let dnt_lower: Vec<String> = do_not_translate.iter().map(|t| t.to_lowercase()).collect();
         let mut terms_lower_keys = Vec::with_capacity(terms.len());
         let mut terms_lower = HashMap::with_capacity(terms.len());
-        for (src, dst) in &terms {
+        for (idx, (src, _)) in terms.iter().enumerate() {
             let lower = src.to_lowercase();
-            terms_lower
-                .entry(lower.clone())
-                .or_insert_with(|| dst.clone());
+            terms_lower.insert(lower.clone(), idx);
             terms_lower_keys.push(lower);
         }
         let terms_regex = build_alternation_regex(terms.iter().map(|(src, _)| src.as_str()));
@@ -270,10 +268,19 @@ impl Glossary {
             .bytes()
             .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
         {
-            return self.inner.terms_lower.get(matched).map(String::as_str);
+            return self
+                .inner
+                .terms_lower
+                .get(matched)
+                .and_then(|&idx| self.inner.terms.get(idx))
+                .map(|(_, dst)| dst.as_str());
         }
         let lower = matched.to_lowercase();
-        self.inner.terms_lower.get(&lower).map(String::as_str)
+        self.inner
+            .terms_lower
+            .get(&lower)
+            .and_then(|&idx| self.inner.terms.get(idx))
+            .map(|(_, dst)| dst.as_str())
     }
 
     /// Return explicit glossary terms appearing in `text` (case-insensitive boundary check).
@@ -461,9 +468,11 @@ fn find_unicode_case_insensitive(haystack: &str, needle: &str) -> Option<(usize,
         let mut hay_chars = haystack[start_byte..].char_indices();
         let mut matched_len = 0usize;
         let mut needle_pos = 0usize;
+        let mut matched_ok = true;
 
         while needle_pos < needle_lower.len() {
             let Some((rel_byte, ch)) = hay_chars.next() else {
+                matched_ok = false;
                 break;
             };
             let mut char_ok = true;
@@ -476,12 +485,13 @@ fn find_unicode_case_insensitive(haystack: &str, needle: &str) -> Option<(usize,
                 }
             }
             if !char_ok {
+                matched_ok = false;
                 break;
             }
             matched_len = rel_byte + ch.len_utf8();
         }
 
-        if needle_pos == needle_lower.len() {
+        if matched_ok && needle_pos == needle_lower.len() {
             return Some((start_byte, start_byte + matched_len));
         }
     }
@@ -647,6 +657,11 @@ mod tests {
             g1.hash(),
             g2.hash(),
             "adding a dnt term must change the glossary cache hash"
+        );
+        assert_eq!(
+            find_unicode_case_insensitive("éİ", "éi"),
+            None,
+            "partial multi-char lowercase expansion must not return truncated prefix match"
         );
     }
 }

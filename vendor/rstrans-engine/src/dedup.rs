@@ -153,6 +153,12 @@ impl<V: Clone + Send + Sync + 'static> SingleFlight<V> {
         };
 
         let mut rx = flight.tx.subscribe();
+        let mut guard = WaiterGuard {
+            key,
+            map: &self.flights,
+            flight: Arc::clone(&flight),
+            completed: false,
+        };
         if is_leader {
             let task_map = Arc::clone(&self.flights);
             let task_flight = Arc::clone(&flight);
@@ -173,13 +179,6 @@ impl<V: Clone + Send + Sync + 'static> SingleFlight<V> {
                 let _ = cleanup.flight.tx.send(Some(result));
             });
         }
-
-        let mut guard = WaiterGuard {
-            key,
-            map: &self.flights,
-            flight,
-            completed: false,
-        };
 
         tokio::select! {
             biased;
@@ -360,5 +359,47 @@ mod tests {
             res_b, "completed",
             "remaining waiter b must still receive upstream result"
         );
+    }
+
+    #[tokio::test]
+    async fn dropping_leader_future_cancels_upstream_and_evicts_flight() {
+        let sf: SingleFlight<String> = SingleFlight::new();
+        let started = Arc::new(Notify::new());
+        let started_bg = Arc::clone(&started);
+        let upstream_cancelled = Arc::new(Notify::new());
+        let upstream_cancelled_bg = Arc::clone(&upstream_cancelled);
+        let cancel = CancellationToken::new();
+
+        {
+            let mut fut = std::pin::pin!(sf.execute(
+                key("dropped-leader"),
+                &cancel,
+                move |upstream| async move {
+                    started_bg.notify_one();
+                    upstream.cancelled().await;
+                    upstream_cancelled_bg.notify_one();
+                    Err(EngineError::Cancelled)
+                },
+            ));
+
+            tokio::select! {
+                _ = &mut fut => panic!("leader future must not finish before drop"),
+                () = started.notified() => {}
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(1), upstream_cancelled.notified())
+            .await
+            .expect("dropping leader future must cancel upstream via WaiterGuard");
+
+        let recovered = sf
+            .execute(
+                key("dropped-leader"),
+                &CancellationToken::new(),
+                |_| async { Ok("recovered".to_owned()) },
+            )
+            .await
+            .expect("key must be evicted and reusable after leader drop");
+        assert_eq!(recovered, "recovered");
     }
 }

@@ -260,7 +260,7 @@ impl ZedConfig {
     ///
     /// # Errors
     /// Returns an error if `value` does not conform to the [`ZedConfig`] JSON schema.
-    pub fn from_json_value(value: Value) -> Result<Self> {
+    fn from_json_value(value: Value) -> Result<Self> {
         if value.is_null() {
             return Ok(Self::default());
         }
@@ -281,6 +281,18 @@ pub enum ConfigSource {
     LspPayload,
     /// Built-in defaults.
     Default,
+}
+
+impl std::fmt::Display for ConfigSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ProjectStandaloneFile(path)
+            | Self::ProjectZedSettingsFile(path)
+            | Self::GlobalZedSettingsFile(path) => write!(f, "{}", path.display()),
+            Self::LspPayload => f.write_str("LSP client configuration"),
+            Self::Default => f.write_str("built-in defaults"),
+        }
+    }
 }
 
 fn xdg_dir_from(
@@ -304,7 +316,7 @@ fn xdg_dir_from(
 }
 
 /// Return the XDG config root on Linux (`$XDG_CONFIG_HOME` or `$HOME/.config`).
-pub fn xdg_config_home() -> Option<PathBuf> {
+fn xdg_config_home() -> Option<PathBuf> {
     xdg_dir_from(
         env::var_os("XDG_CONFIG_HOME"),
         env::var_os("HOME"),
@@ -313,7 +325,7 @@ pub fn xdg_config_home() -> Option<PathBuf> {
 }
 
 /// Return the XDG cache root on Linux (`$XDG_CACHE_HOME` or `$HOME/.cache`).
-pub fn xdg_cache_home() -> Option<PathBuf> {
+fn xdg_cache_home() -> Option<PathBuf> {
     xdg_dir_from(env::var_os("XDG_CACHE_HOME"), env::var_os("HOME"), ".cache")
 }
 
@@ -331,17 +343,17 @@ fn fallback_cache_root() -> PathBuf {
 }
 
 /// Project-level standalone config path: `<workspace_root>/.zed/rstrans.json`.
-pub fn project_standalone_config_path(workspace_root: &Path) -> PathBuf {
+fn project_standalone_config_path(workspace_root: &Path) -> PathBuf {
     workspace_root.join(".zed").join("rstrans.json")
 }
 
 /// Project-level Zed settings path: `<workspace_root>/.zed/settings.json`.
-pub fn project_zed_settings_path(workspace_root: &Path) -> PathBuf {
+fn project_zed_settings_path(workspace_root: &Path) -> PathBuf {
     workspace_root.join(".zed").join("settings.json")
 }
 
 /// Global Zed settings path: `$XDG_CONFIG_HOME/zed/settings.json`.
-pub fn global_zed_settings_path() -> Option<PathBuf> {
+fn global_zed_settings_path() -> Option<PathBuf> {
     xdg_config_home().map(|dir| dir.join("zed").join("settings.json"))
 }
 
@@ -357,7 +369,7 @@ pub fn default_cache_db_path() -> PathBuf {
 ///
 /// # Errors
 /// Returns an error if `input` contains invalid JSONC syntax.
-pub fn parse_jsonc(input: &str) -> Result<Value> {
+fn parse_jsonc(input: &str) -> Result<Value> {
     let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
     let parsed = jsonc_parser::parse_to_serde_value(input, &jsonc_parser::ParseOptions::default())
         .map_err(|err| anyhow::anyhow!("JSONC parse error: {err}"))?;
@@ -440,7 +452,7 @@ fn try_load_project_standalone(paths: &ConfigPaths) -> Result<Option<(ZedConfig,
 /// # Errors
 /// Returns an error if an existing candidate config file cannot be read, parsed as JSONC,
 /// or deserialized into [`ZedConfig`].
-pub fn load_config_from_paths(paths: &ConfigPaths) -> Result<(ZedConfig, ConfigSource)> {
+pub(crate) fn load_config_from_paths(paths: &ConfigPaths) -> Result<(ZedConfig, ConfigSource)> {
     if let Some(found) = try_load_project_standalone(paths)? {
         return Ok(found);
     }
@@ -488,32 +500,17 @@ fn load_zed_settings_layers(paths: &ConfigPaths) -> Result<(ZedConfig, ConfigSou
     }
 }
 
-/// Load configuration for a given workspace root (or current working directory if `None`).
-///
-/// # Errors
-/// Returns an error if an existing discovered config file fails to read, parse, or deserialize.
-pub fn load_config_for_workspace(
-    workspace_root: Option<&Path>,
-) -> Result<(ZedConfig, ConfigSource)> {
-    let cwd = workspace_root
-        .is_none()
-        .then(|| env::current_dir().ok())
-        .flatten();
-    let effective_root = workspace_root.or(cwd.as_deref());
-    load_config_from_paths(&ConfigPaths::discover(effective_root))
-}
-
 /// Load configuration from the current working directory + global Zed `settings.json`.
 ///
 /// # Errors
 /// Returns an error if an existing discovered config file fails to read, parse, or deserialize.
 pub fn load_config() -> Result<(ZedConfig, ConfigSource)> {
-    load_config_for_workspace(None)
+    load_config_from_paths(&ConfigPaths::discover(env::current_dir().ok().as_deref()))
 }
 
 /// Load and semantically validate configuration from explicit paths, logging a warning and
 /// falling back to built-in defaults if loading or validation fails.
-pub fn load_validated_config_from_paths_or_default(
+fn load_validated_config_from_paths_or_default(
     paths: &ConfigPaths,
 ) -> (ZedConfig, RuntimeConfig, ConfigSource) {
     let loaded = load_config_from_paths(paths).and_then(|(cfg, source)| {
@@ -538,7 +535,7 @@ pub fn load_validated_config_from_paths_or_default(
 
 /// Load and semantically validate configuration from the current working directory + global Zed
 /// `settings.json`, falling back to built-in defaults on any load or validation failure.
-pub fn load_validated_config_or_default() -> (ZedConfig, RuntimeConfig, ConfigSource) {
+pub(crate) fn load_validated_config_or_default() -> (ZedConfig, RuntimeConfig, ConfigSource) {
     let paths = ConfigPaths::discover(env::current_dir().ok().as_deref());
     load_validated_config_from_paths_or_default(&paths)
 }
@@ -554,7 +551,7 @@ pub fn load_validated_config_or_default() -> (ZedConfig, RuntimeConfig, ConfigSo
 /// # Errors
 /// Returns an error if `.zed/rstrans.json`, `incoming_settings`, or a fallback Zed settings
 /// file fails to read, parse, or deserialize into [`ZedConfig`].
-pub fn resolve_for_lsp_update_with_paths(
+pub(crate) fn resolve_for_lsp_update_with_paths(
     paths: &ConfigPaths,
     incoming_settings: Value,
 ) -> Result<(ZedConfig, ConfigSource)> {
@@ -586,7 +583,7 @@ const fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 /// Convert a `file://` LSP URI string to a local Linux [`PathBuf`].
-pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let scheme = uri.get(..7)?;
     if !scheme.eq_ignore_ascii_case("file://") {
         return None;
@@ -642,7 +639,7 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
 ///
 /// Checks all `workspaceFolders` entries for the first valid `file://` URI, then `rootUri`,
 /// then non-empty `rootPath`.
-pub fn extract_workspace_root_from_json(params: &Value) -> Option<PathBuf> {
+pub(crate) fn extract_workspace_root_from_json(params: &Value) -> Option<PathBuf> {
     if let Some(folders) = params.get("workspaceFolders").and_then(Value::as_array)
         && let Some(path) = folders
             .iter()
@@ -1213,5 +1210,39 @@ mod tests {
             rt_cfg.network.timeout_ms,
             ZedConfig::default().network.timeout_ms
         );
+    }
+
+    #[test]
+    fn config_source_display_and_syntax_error_fallback() {
+        let p = PathBuf::from("/tmp/proj/.zed/rstrans.json");
+        assert_eq!(
+            ConfigSource::ProjectStandaloneFile(p.clone()).to_string(),
+            "/tmp/proj/.zed/rstrans.json"
+        );
+        assert_eq!(
+            ConfigSource::ProjectZedSettingsFile(p.clone()).to_string(),
+            "/tmp/proj/.zed/rstrans.json"
+        );
+        assert_eq!(
+            ConfigSource::GlobalZedSettingsFile(p).to_string(),
+            "/tmp/proj/.zed/rstrans.json"
+        );
+        assert_eq!(
+            ConfigSource::LspPayload.to_string(),
+            "LSP client configuration"
+        );
+        assert_eq!(ConfigSource::Default.to_string(), "built-in defaults");
+
+        let dir = tempdir().expect("tempdir");
+        let broken = dir.path().join("rstrans.json");
+        fs::write(&broken, "{ broken").expect("write broken jsonc");
+        let paths = ConfigPaths {
+            project_standalone: Some(broken),
+            project_zed_settings: None,
+            global_zed_settings: None,
+        };
+        let (cfg, _rt, source) = load_validated_config_from_paths_or_default(&paths);
+        assert_eq!(source, ConfigSource::Default);
+        assert_eq!(cfg, ZedConfig::default());
     }
 }

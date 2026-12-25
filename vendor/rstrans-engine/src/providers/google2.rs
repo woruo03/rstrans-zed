@@ -10,7 +10,8 @@ use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
     ProviderFuture, TRANSIENT_RETRY_DELAY, TranslateMode, TranslationProvider, append_path_segment,
-    build_http_client_for_url, normalize_base_url, send_checked_text,
+    build_http_client_for_url, ensure_non_empty_translations, normalize_base_url,
+    normalize_source_lang, send_checked_text,
 };
 
 /// Default base URL for Google Translate v2.
@@ -53,6 +54,11 @@ impl Google2Provider {
                     "provider '{id}' (google2) requires an explicit API key via apiKey or apiKeyEnv"
                 ))
             })?;
+        reqwest::header::HeaderValue::from_str(&resolved_key).map_err(|_| {
+            EngineError::Config(format!(
+                "provider '{id}' (google2) API key contains invalid HTTP header characters"
+            ))
+        })?;
         Ok(Self {
             id,
             endpoint,
@@ -78,22 +84,6 @@ impl Google2Provider {
         let results = parse_google2_response(&body, expected_len)?;
         Ok(results)
     }
-}
-
-fn ensure_non_empty_translations(
-    items: &[&str],
-    results: Vec<String>,
-) -> Result<Vec<String>, EngineError> {
-    if items
-        .iter()
-        .zip(&results)
-        .any(|(src, dst)| !src.trim().is_empty() && dst.trim().is_empty())
-    {
-        return Err(EngineError::InvalidResponse(
-            "google2 returned empty translation for non-empty input".to_owned(),
-        ));
-    }
-    Ok(results)
 }
 
 impl TranslationProvider for Google2Provider {
@@ -138,11 +128,7 @@ impl TranslationProvider for Google2Provider {
                 return Ok(Vec::new());
             }
 
-            let src = if source_lang.trim().is_empty() {
-                "auto"
-            } else {
-                source_lang.trim()
-            };
+            let src = normalize_source_lang(source_lang);
             let tgt = target_lang.trim();
             // Serialize directly from borrowed tuple once before any retry (zero json! DOM alloc).
             let serialized =
@@ -167,7 +153,7 @@ impl TranslationProvider for Google2Provider {
                     self.send_once(&serialized, items.len(), &cancel).await
                 }
             }?;
-            ensure_non_empty_translations(items, results)
+            ensure_non_empty_translations("google2", items, results)
         })
     }
 }
@@ -184,7 +170,7 @@ fn parse_google2_response(body: &str, expected_len: usize) -> Result<Vec<String>
             EngineError::InvalidResponse("google2 response missing outer array at [0]".to_owned())
         })?;
 
-    // Alternate nested shape: [[["t1", "s1"], ["t2", "s2"], ...]] (outer.len() == 1, inner.len() == expected_len)
+    // Alternate nested shape: [[[["t1", "s1"], ["t2", "s2"], ...]]] (outer.len() == 1, inner.len() == expected_len)
     // Require all inner elements to be arrays so 1-item [[["你好", "en"]]] is never misparsed
     // as 2 translations ["你好", "en"].
     if outer.len() == 1
@@ -316,6 +302,17 @@ mod tests {
         assert!(
             !dbg.contains("secret-key-123") && dbg.contains("[REDACTED]"),
             "Debug output must redact API key: {dbg}"
+        );
+        let bad_header = Google2Provider::new(
+            "g2".to_owned(),
+            DEFAULT_BASE_URL,
+            Some("bad\u{200b}key".to_owned()),
+            None,
+            3000,
+        );
+        assert!(
+            matches!(bad_header, Err(EngineError::Config(_))),
+            "non-ASCII header chars in apiKey must fail with EngineError::Config"
         );
     }
 }

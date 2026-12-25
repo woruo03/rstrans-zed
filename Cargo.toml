@@ -33,8 +33,6 @@ tokio = { version = "1.54", features = [
     "io-std",
     "io-util",
     "process",
-    "signal",
-    "fs",
 ] }
 tokio-util = "0.7"
 tracing = "0.1"
@@ -113,9 +111,9 @@ missing_errors_doc = "allow"
 [package]
 name = "rstrans-lsp"
 version = "0.1.0"
-edition = "2024"
-rust-version = "1.89"
-license = "Apache-2.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "Linux-focused Zed LSP and transparent stdio proxy powered by RsTrans"
 
 [dependencies]

@@ -360,7 +360,7 @@ Upstream `woruo03/rstrans` uses Git SHA-256 object format, which causes current 
 cargo fmt --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-# Run all workspace unit, CLI, and end-to-end tests (379 tests)
+# Run all workspace unit, CLI, and end-to-end tests (417 tests)
 cargo test --workspace
 
 # Generate workspace documentation without warnings

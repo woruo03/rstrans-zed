@@ -13,7 +13,11 @@ struct OpenDoc {
     rope: Rope,
 }
 
-/// Thread-safe incremental document manager paired with [`DocStore`].
+/// Incremental document manager paired with [`DocStore`].
+///
+/// Mutating operations (`open`, `apply_changes`, `close`, `reconcile_max_file_size`,
+/// `reextract_all`) are serialized by the LSP event loop, while [`Self::snapshot`] is safe
+/// for concurrent background readers.
 #[derive(Debug, Default)]
 pub struct DocumentManager {
     buffers: DashMap<String, OpenDoc>,
@@ -149,7 +153,7 @@ impl DocumentManager {
         for (uri, version, len_bytes) in entries {
             if len_bytes > max_file_size_bytes {
                 self.store.evict_if_not_newer(&uri, version);
-            } else if self.store.get_snapshot(&uri).is_err() {
+            } else if !self.store.contains(&uri) {
                 let Some(buf) = self.buffers.get(&uri) else {
                     continue;
                 };
@@ -200,7 +204,7 @@ pub(crate) const fn to_lsp_pos(pos: Position) -> LspPosition {
 }
 
 /// Convert an `lsp_types::Position` into `rstrans_protocol::types::Position`.
-pub const fn to_rstrans_pos(pos: LspPosition) -> Position {
+pub(crate) const fn to_rstrans_pos(pos: LspPosition) -> Position {
     Position {
         line: pos.line,
         character: pos.character,
@@ -208,7 +212,7 @@ pub const fn to_rstrans_pos(pos: LspPosition) -> Position {
 }
 
 /// Convert an `lsp_types::Range` into `rstrans_protocol::types::Range`.
-pub const fn to_rstrans_range(range: LspRange) -> Range {
+pub(crate) const fn to_rstrans_range(range: LspRange) -> Range {
     Range {
         start: to_rstrans_pos(range.start),
         end: to_rstrans_pos(range.end),
@@ -216,7 +220,7 @@ pub const fn to_rstrans_range(range: LspRange) -> Range {
 }
 
 /// Convert `rstrans_protocol::types::Range` into `lsp_types::Range`.
-pub const fn to_lsp_range(range: Range) -> LspRange {
+pub(crate) const fn to_lsp_range(range: Range) -> LspRange {
     LspRange {
         start: to_lsp_pos(range.start),
         end: to_lsp_pos(range.end),

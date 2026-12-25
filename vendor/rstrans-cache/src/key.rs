@@ -77,7 +77,8 @@ impl<'a> CacheKeyRef<'a> {
     }
 }
 
-/// Identifies a unique cached translation entry.
+/// Identifies a unique cached translation entry (used by unit tests).
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
     /// Translation provider identifier (e.g. `"google2"`, `"bing"`).
@@ -96,6 +97,7 @@ pub struct CacheKey {
     pub text: String,
 }
 
+#[cfg(test)]
 impl CacheKey {
     /// Construct a new cache key with empty `provider_fingerprint` and `glossary_hash`.
     #[must_use]
@@ -149,7 +151,7 @@ impl CacheKey {
 }
 
 /// Normalize line endings to `\n` and trim outer whitespace in a single pass.
-pub(crate) fn normalize_text(text: &str) -> Cow<'_, str> {
+fn normalize_text(text: &str) -> Cow<'_, str> {
     let trimmed = text.trim();
     let Some(first_cr) = trimmed.find('\r') else {
         return Cow::Borrowed(trimmed);
@@ -183,48 +185,35 @@ fn write_normalized_lang(lang: &str, mut write: impl FnMut(&[u8])) {
     let mut buf = [0_u8; 64];
     let mut buf_len = 0_usize;
 
-    let mut push_bytes = |bytes: &[u8]| {
-        if bytes.len() > buf.len() - buf_len {
-            if buf_len > 0 {
-                write(&buf[..buf_len]);
-                buf_len = 0;
-            }
-            if bytes.len() >= buf.len() {
-                write(bytes);
-                return;
-            }
+    let mut push_byte = |b: u8| {
+        if buf_len == buf.len() {
+            write(&buf);
+            buf_len = 0;
         }
-        buf[buf_len..buf_len + bytes.len()].copy_from_slice(bytes);
-        buf_len += bytes.len();
+        buf[buf_len] = b;
+        buf_len += 1;
     };
 
     for (idx, subtag) in trimmed.split(['-', '_']).enumerate() {
         if idx > 0 {
-            push_bytes(b"-");
+            push_byte(b'-');
         }
-        if idx == 0 {
+        if idx > 0 && subtag.len() == 2 && subtag.is_ascii() {
             for &b in subtag.as_bytes() {
-                let mapped = b.to_ascii_lowercase();
-                push_bytes(std::slice::from_ref(&mapped));
+                push_byte(b.to_ascii_uppercase());
             }
-        } else if subtag.len() == 2 && subtag.is_ascii() {
-            for &b in subtag.as_bytes() {
-                let mapped = b.to_ascii_uppercase();
-                push_bytes(std::slice::from_ref(&mapped));
-            }
-        } else if subtag.len() == 4 && subtag.is_ascii() {
+        } else if idx > 0 && subtag.len() == 4 && subtag.is_ascii() {
             for (pos, &b) in subtag.as_bytes().iter().enumerate() {
                 let mapped = if pos == 0 {
                     b.to_ascii_uppercase()
                 } else {
                     b.to_ascii_lowercase()
                 };
-                push_bytes(std::slice::from_ref(&mapped));
+                push_byte(mapped);
             }
         } else {
             for &b in subtag.as_bytes() {
-                let mapped = b.to_ascii_lowercase();
-                push_bytes(std::slice::from_ref(&mapped));
+                push_byte(b.to_ascii_lowercase());
             }
         }
     }
@@ -236,7 +225,7 @@ fn write_normalized_lang(lang: &str, mut write: impl FnMut(&[u8])) {
 
 /// Trim outer whitespace and canonicalize BCP-47-style ASCII casing and `-` separators.
 #[cfg(test)]
-pub(crate) fn normalize_lang(lang: &str) -> String {
+fn normalize_lang(lang: &str) -> String {
     let trimmed = lang.trim();
     let mut out = Vec::with_capacity(trimmed.len());
     write_normalized_lang(trimmed, |bytes| {

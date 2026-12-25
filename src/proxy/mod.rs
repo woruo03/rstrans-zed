@@ -55,7 +55,8 @@ pub async fn run_proxy(target: Vec<OsString>) -> Result<()> {
     let (cfg, runtime_cfg, source) = load_validated_config_or_default();
     tracing::info!(?source, program = ?program, "starting rstrans-lsp proxy");
 
-    let cache = open_shared_cache(&default_cache_db_path(), runtime_cfg.cache.clone());
+    let opened = open_shared_cache(&default_cache_db_path(), runtime_cfg.cache.clone());
+    let cache = opened.cache;
     let engine =
         TranslationEngine::new(runtime_cfg, Arc::new(CacheStoreAdapter::new(cache.clone())))
             .map_err(|err| anyhow::anyhow!("failed to initialize translation engine: {err}"))?;
@@ -70,20 +71,25 @@ pub async fn run_proxy(target: Vec<OsString>) -> Result<()> {
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
 
+    let parent_pid = std::process::id();
     #[expect(
         unsafe_code,
         reason = "Linux PR_SET_PDEATHSIG in pre_exec prevents orphan child LSP"
     )]
     #[expect(
         clippy::multiple_unsafe_ops_per_block,
-        reason = "pre_exec closure inherits unsafe context for the single prctl call"
+        reason = "pre_exec closure inherits unsafe context for async-signal-safe orphan guards"
     )]
-    // SAFETY: `pre_exec` runs between `fork` and `exec` in the child process; `prctl` is
-    // async-signal-safe on Linux and ensures no orphan child LSP survives abrupt exit.
+    // SAFETY: `pre_exec` runs between `fork` and `exec` in the child process; `prctl`,
+    // `getppid`, and `_exit` are async-signal-safe on Linux and close the parent-exit race
+    // window between `fork` and `prctl`.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                 return Err(std::io::Error::last_os_error());
+            }
+            if u32::try_from(libc::getppid()).ok() != Some(parent_pid) {
+                libc::_exit(1);
             }
             Ok(())
         });
@@ -122,7 +128,7 @@ pub async fn run_proxy(target: Vec<OsString>) -> Result<()> {
 /// Core bidirectional LSP proxy loop decoupled from OS stdio/process handles for E2E testing.
 ///
 /// # Errors
-/// Returns an error if reading or writing LSP frames fails on either stream or a reader task panics.
+/// Returns an error if a proxy frame reader task panics (frame read/write errors stop the loop cleanly).
 pub async fn run_proxy_io<CI, CO, SI, SO>(
     client_in: CI,
     client_out: CO,
@@ -139,28 +145,11 @@ where
     let shutdown = CancellationToken::new();
     interceptor.set_shutdown_token(shutdown.clone());
 
-    let (to_server_tx, mut to_server_rx) = mpsc::channel::<Vec<u8>>(CHANNEL_CAPACITY);
-    let (to_client_tx, mut to_client_rx) = mpsc::channel::<Vec<u8>>(CHANNEL_CAPACITY);
+    let (to_server_tx, to_server_rx) = mpsc::channel::<Vec<u8>>(CHANNEL_CAPACITY);
+    let (to_client_tx, to_client_rx) = mpsc::channel::<Vec<u8>>(CHANNEL_CAPACITY);
 
-    let mut writer_to_server = tokio::spawn(async move {
-        let mut out = server_in;
-        while let Some(payload) = to_server_rx.recv().await {
-            if write_lsp_frame(&mut out, &payload).await.is_err() {
-                break;
-            }
-        }
-        let _ = out.shutdown().await;
-    });
-
-    let mut writer_to_client = tokio::spawn(async move {
-        let mut out = client_out;
-        while let Some(payload) = to_client_rx.recv().await {
-            if write_lsp_frame(&mut out, &payload).await.is_err() {
-                break;
-            }
-        }
-        let _ = out.shutdown().await;
-    });
+    let mut writer_to_server = spawn_frame_writer(server_in, to_server_rx);
+    let mut writer_to_client = spawn_frame_writer(client_out, to_client_rx);
 
     let up_interceptor = Arc::clone(&interceptor);
     let mut uplink = tokio::spawn(async move {
@@ -216,22 +205,34 @@ where
     let _ = losing.await;
 
     // Allow writers a brief grace window to flush already-queued frames (e.g. `exit` or final response).
-    if tokio::time::timeout(WRITER_DRAIN_TIMEOUT, &mut writer_to_server)
-        .await
-        .is_err()
-    {
-        writer_to_server.abort();
-        let _ = writer_to_server.await;
-    }
-    if tokio::time::timeout(WRITER_DRAIN_TIMEOUT, &mut writer_to_client)
-        .await
-        .is_err()
-    {
-        writer_to_client.abort();
-        let _ = writer_to_client.await;
-    }
+    drain_or_abort(&mut writer_to_server).await;
+    drain_or_abort(&mut writer_to_client).await;
     winner_res.context("proxy frame reader task panicked")?;
     Ok(())
+}
+
+fn spawn_frame_writer<W: AsyncWrite + Unpin + Send + 'static>(
+    mut out: W,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(payload) = rx.recv().await {
+            if write_lsp_frame(&mut out, &payload).await.is_err() {
+                break;
+            }
+        }
+        let _ = out.shutdown().await;
+    })
+}
+
+async fn drain_or_abort(task: &mut tokio::task::JoinHandle<()>) {
+    if tokio::time::timeout(WRITER_DRAIN_TIMEOUT, &mut *task)
+        .await
+        .is_err()
+    {
+        task.abort();
+        let _ = task.await;
+    }
 }
 
 /// Inspect an uplink (Zed -> backend LSP) frame with short-circuit zero-parse passthrough.
@@ -303,8 +304,7 @@ async fn handle_uplink_frame(interceptor: &ProxyInterceptor, raw: Vec<u8>) -> Ve
                 .and_then(|td| td.get("uri"))
                 .and_then(Value::as_str)
             {
-                let _commit_guard = interceptor.diag_commit_lock.lock().await;
-                interceptor.clear_diagnostics_for_uri(uri);
+                interceptor.handle_did_close(uri).await;
             }
             raw
         }
@@ -416,18 +416,6 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     }
 }
 
-fn trim_ascii_bytes(bytes: &[u8]) -> &[u8] {
-    let start = bytes
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        .unwrap_or(bytes.len());
-    let end = bytes
-        .iter()
-        .rposition(|b| !b.is_ascii_whitespace())
-        .map_or(start, |i| i + 1);
-    &bytes[start..end]
-}
-
 /// Read a single LSP frame reusing a caller-owned byte header buffer (zero header alloc per frame).
 async fn read_lsp_frame_with_buf<R: AsyncBufRead + Unpin>(
     reader: &mut R,
@@ -472,7 +460,7 @@ async fn read_lsp_frame_with_buf<R: AsyncBufRead + Unpin>(
                 if content_length.is_some() {
                     bail!("duplicate Content-Length header");
                 }
-                let raw_val = trim_ascii_bytes(&without_eol[colon + 1..]);
+                let raw_val = without_eol[colon + 1..].trim_ascii();
                 if raw_val.is_empty() || !raw_val.iter().all(u8::is_ascii_digit) {
                     bail!("invalid Content-Length header");
                 }
@@ -504,7 +492,7 @@ pub async fn write_lsp_frame<W: AsyncWrite + Unpin>(writer: &mut W, payload: &[u
     let header_len = {
         let mut cursor = std::io::Cursor::new(&mut header_buf[..]);
         write!(cursor, "Content-Length: {}\r\n\r\n", payload.len())?;
-        usize::try_from(cursor.position()).unwrap_or(0)
+        usize::try_from(cursor.position()).context("LSP frame header length overflow")?
     };
     writer.write_all(&header_buf[..header_len]).await?;
     writer.write_all(payload).await?;
@@ -1182,5 +1170,49 @@ mod tests {
                 .unwrap_or_default();
             assert_eq!(msg, "stale diag\n已关闭文件诊断");
         }
+    }
+
+    #[tokio::test]
+    async fn run_proxy_rejects_empty_target_and_drain_flushes_queued_frames() {
+        let err = run_proxy(Vec::new())
+            .await
+            .expect_err("empty proxy target must fail");
+        assert!(
+            err.to_string().contains("proxy requires a target"),
+            "unexpected error: {err}"
+        );
+
+        let interceptor = Arc::new(make_default_interceptor(ZedConfig::default()));
+        let (mut client_in_w, client_in_r) = tokio::io::duplex(4096);
+        let (client_out_w, _client_out_r) = tokio::io::duplex(4096);
+        let (server_in_w, server_in_r) = tokio::io::duplex(4096);
+        let (_server_out_w, server_out_r) = tokio::io::duplex(4096);
+
+        let task = tokio::spawn(run_proxy_io(
+            client_in_r,
+            client_out_w,
+            server_in_w,
+            server_out_r,
+            interceptor,
+        ));
+
+        let exit_notif = br#"{"jsonrpc":"2.0","method":"exit","params":null}"#;
+        write_lsp_frame(&mut client_in_w, exit_notif)
+            .await
+            .expect("write exit");
+        drop(client_in_w);
+
+        let mut srv_reader = BufReader::new(server_in_r);
+        let flushed = read_lsp_frame(&mut srv_reader)
+            .await
+            .expect("read flushed frame")
+            .expect("exit frame must be flushed before writer abort");
+        assert_eq!(flushed, exit_notif);
+
+        tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("proxy exits cleanly")
+            .expect("join ok")
+            .expect("run_proxy_io ok");
     }
 }

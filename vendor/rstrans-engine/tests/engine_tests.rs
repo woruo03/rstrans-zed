@@ -70,7 +70,7 @@ impl InMemoryTestStore {
 impl TranslationStore for InMemoryTestStore {
     fn get_batch<'a>(
         &'a self,
-        keys: &'a [StoreKey],
+        keys: &'a [rstrans_engine::StoreKeyRef<'a>],
     ) -> BoxFuture<'a, Result<Vec<Option<String>>, EngineError>> {
         let hits: Vec<Option<String>> = {
             let map = self.map.lock().expect("store mutex");
@@ -1832,7 +1832,7 @@ async fn test_store_get_batch_error_degrades_gracefully() {
     impl TranslationStore for FailingReadStore {
         fn get_batch<'a>(
             &'a self,
-            _keys: &'a [StoreKey],
+            _keys: &'a [rstrans_engine::StoreKeyRef<'a>],
         ) -> BoxFuture<'a, Result<Vec<Option<String>>, EngineError>> {
             Box::pin(async { Err(EngineError::Store("disk busy".to_owned())) })
         }
@@ -3497,7 +3497,7 @@ struct CountingStore {
 impl TranslationStore for CountingStore {
     fn get_batch<'a>(
         &'a self,
-        keys: &'a [StoreKey],
+        keys: &'a [rstrans_engine::StoreKeyRef<'a>],
     ) -> BoxFuture<'a, Result<Vec<Option<String>>, EngineError>> {
         self.get_key_count.fetch_add(keys.len(), Ordering::SeqCst);
         let len = keys.len();
@@ -3985,5 +3985,411 @@ fn test_protect_avoids_collision_with_spaced_token_stem_in_source() {
     assert_eq!(
         r.text, src,
         "spaced literal __ RST0 __ must not collide with generated placeholders"
+    );
+}
+
+#[tokio::test]
+async fn test_translate_batch_partial_preserves_in_call_chunks_before_429() {
+    let srv = MockServer::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_bg = Arc::clone(&calls);
+    Mock::given(method("POST"))
+        .and(path("/v1/translateHtml"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let n = calls_bg.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                ResponseTemplate::new(200).set_body_json(json!([["第一条"]]))
+            } else {
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "5")
+                    .set_body_string("rate limited")
+            }
+        })
+        .mount(&srv)
+        .await;
+
+    let mut prov = google2_cfg("g2", &srv.uri());
+    prov.batch = Some(rstrans_protocol::config::BatchConfig {
+        max_items: 1,
+        max_chars: 1000,
+    });
+    let engine = TranslationEngine::new(
+        base_config(vec![prov]),
+        Arc::new(InMemoryTestStore::default()),
+    )
+    .expect("engine");
+    let outcome = engine
+        .translate_batch_partial(
+            BatchTranslateRequest {
+                items: vec!["First item".to_owned(), "Second item".to_owned()],
+                source_lang: Some("en".to_owned()),
+                target_lang: Some("zh-CN".to_owned()),
+                skip_target_lang: SkipTargetLang::Disabled,
+                mode: rstrans_engine::TranslateMode::Standard,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("partial batch must succeed on 429");
+    match outcome {
+        rstrans_engine::PartialBatchOutcome::RateLimited { items, .. } => {
+            assert_eq!(items.len(), 2);
+            assert_eq!(
+                items[0].as_ref().map(|i| i.text.as_str()),
+                Some("第一条"),
+                "chunk translated before later 429 must be preserved in first-call partial outcome"
+            );
+            assert!(items[1].is_none(), "rate-limited chunk stays None");
+        }
+        other @ rstrans_engine::PartialBatchOutcome::Complete(_) => {
+            panic!("expected RateLimited partial outcome, got {other:?}")
+        }
+    }
+}
+
+#[test]
+fn test_wave3_lang_protect_circuit_and_bing_regressions() {
+    assert_eq!(
+        rstrans_engine::detect_language("Привет мир あ"),
+        "ru",
+        "single kana must not override dominant Cyrillic text"
+    );
+    assert!(
+        rstrans_engine::is_target_language(
+            "说明\r```rust\rlet very_long_ascii = 1;\r```\r完成",
+            "zh-CN"
+        ),
+        "CR-only fenced code blocks must be stripped before script detection"
+    );
+
+    let glossary = Glossary::from_config(&GlossaryConfig::default());
+    let quoted_url = rstrans_engine::protect(
+        "See 'https://example.com/docs' for details",
+        rstrans_engine::ProtectionStyle::OpaqueToken,
+        &glossary,
+    );
+    assert_eq!(
+        quoted_url.placeholders[0].original, "https://example.com/docs",
+        "unmatched closing single quote must not be swallowed into URL placeholder"
+    );
+    let indented_fence = rstrans_engine::protect(
+        "Intro\n```md\n    ```\ninner\n```\nOutro",
+        rstrans_engine::ProtectionStyle::OpaqueToken,
+        &glossary,
+    );
+    assert_eq!(
+        indented_fence.placeholders[0].original, "```md\n    ```\ninner\n```",
+        "4-space indented fence inside block must not prematurely close outer fence"
+    );
+
+    let clock = Arc::new(MockClock::new());
+    let clock_for_cb = Arc::clone(&clock);
+    let cb = CircuitBreaker::with_clock(
+        CircuitBreakerConfig {
+            failure_threshold: 1,
+            base_cooldown_secs: 10,
+            captcha_base_cooldown_secs: 10,
+            max_cooldown_secs: 60,
+            jitter_ratio: 0.0,
+        },
+        clock_for_cb,
+    );
+    cb.record_failure(
+        TripReason::ConsecutiveFailures,
+        Some(Duration::from_secs(1)),
+    );
+    assert_eq!(cb.retry_after_secs(), Some(10), "open breaker reports wait");
+    clock.advance(Duration::from_secs(11));
+    let probe = cb.acquire().expect("half-open probe");
+    assert_eq!(
+        cb.retry_after_secs(),
+        Some(1),
+        "in-flight HalfOpen probe reports 1s wait"
+    );
+    drop(probe);
+    assert_eq!(
+        cb.retry_after_secs(),
+        None,
+        "dropped HalfOpen probe releases wait"
+    );
+}
+
+#[tokio::test]
+async fn test_google_rejects_whitespace_only_and_skips_clients5_on_oversized() {
+    let gtx = MockServer::start().await;
+    let c5 = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/translate_a/single"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([[["   ", "hello"]]])))
+        .mount(&gtx)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/translate_a/single"))
+        .respond_with(ResponseTemplate::new(414).set_body_string("uri too long"))
+        .mount(&gtx)
+        .await;
+    let c5_hits = Arc::new(AtomicUsize::new(0));
+    let c5_hits_bg = Arc::clone(&c5_hits);
+    Mock::given(method("GET"))
+        .and(path("/translate_a/t"))
+        .respond_with(move |_req: &wiremock::Request| {
+            c5_hits_bg.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!(["不应调用"]))
+        })
+        .mount(&c5)
+        .await;
+
+    let provider = rstrans_engine::providers::google::GoogleProvider::with_fallback(
+        "google".to_owned(),
+        &gtx.uri(),
+        Some(&c5.uri()),
+        None,
+        5_000,
+    )
+    .expect("google provider");
+
+    let ws_err = provider
+        .translate_batch(
+            &["hello"],
+            "en",
+            "zh-CN",
+            None,
+            rstrans_engine::TranslateMode::Standard,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("whitespace-only translation must be rejected");
+    assert!(
+        matches!(ws_err, EngineError::InvalidResponse(_)),
+        "expected InvalidResponse, got {ws_err:?}"
+    );
+
+    let big = "word ".repeat(500);
+    let _ = provider
+        .translate_batch(
+            &[big.as_str()],
+            "en",
+            "zh-CN",
+            None,
+            rstrans_engine::TranslateMode::Standard,
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(
+        c5_hits.load(Ordering::SeqCst),
+        0,
+        "oversized payload must not fall back to GET clients5"
+    );
+}
+
+#[tokio::test]
+async fn test_openai_reasoning_model_sends_minimal_first_request_and_rejects_blank_translation() {
+    let srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: serde_json::Value = req.body_json().expect("json body");
+            assert!(
+                body.get("temperature").is_none(),
+                "reasoning model must omit temperature on first request: {body}"
+            );
+            assert!(
+                body.get("response_format").is_none(),
+                "reasoning model must omit response_format on first request: {body}"
+            );
+            ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": r#"{"translations":["最小请求成功"]}"# } }]
+            }))
+        })
+        .expect(1)
+        .mount(&srv)
+        .await;
+
+    let cfg = ProviderConfig {
+        id: "openai-r".to_owned(),
+        r#type: ProviderType::OpenaiCompatible,
+        enabled: true,
+        mirror: None,
+        base_url: Some(format!("{}/v1", srv.uri())),
+        model: Some("o3-mini".to_owned()),
+        api_key_env: None,
+        api_key: Some("test-key".to_owned()),
+        rate_limit: Some(fast_rl()),
+        batch: None,
+        timeout_ms: Some(5_000),
+    };
+    let engine = TranslationEngine::new(base_config(vec![cfg]), Arc::new(NoopStore)).unwrap();
+    let ok = engine
+        .translate_single(
+            "Hello reasoning model",
+            Some("en"),
+            Some("zh-CN"),
+            SkipTargetLang::Disabled,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("o3-mini minimal request succeeds");
+    assert_eq!(ok.text, "最小请求成功");
+
+    srv.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{ "message": { "content": r#"{"translations":["   "]}"# } }]
+        })))
+        .mount(&srv)
+        .await;
+
+    let err = engine
+        .translate_single(
+            "Non-empty input",
+            Some("en"),
+            Some("zh-CN"),
+            SkipTargetLang::Disabled,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("whitespace-only translation must fail");
+    assert!(
+        matches!(err, EngineError::InvalidResponse(_)),
+        "expected InvalidResponse, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_bing_concurrent_401_coalesces_refresh_and_google2_rejects_blank_translation() {
+    let bing_srv = MockServer::start().await;
+    let auth_hits = Arc::new(AtomicUsize::new(0));
+    let auth_hits_bg = Arc::clone(&auth_hits);
+    Mock::given(method("GET"))
+        .and(path("/translate/auth"))
+        .respond_with(move |_: &wiremock::Request| {
+            let n = auth_hits_bg.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_string(if n == 0 { "jwt-0" } else { "jwt-1" })
+        })
+        .mount(&bing_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/translate"))
+        .and(header("authorization", "Bearer jwt-0"))
+        .respond_with(|req: &wiremock::Request| {
+            if String::from_utf8_lossy(&req.body).contains("warmup") {
+                ResponseTemplate::new(200)
+                    .set_body_json(json!([{ "translations": [{ "text": "预热" }] }]))
+            } else {
+                ResponseTemplate::new(401).set_delay(Duration::from_millis(30))
+            }
+        })
+        .mount(&bing_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/translate"))
+        .and(header("authorization", "Bearer jwt-1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{ "translations": [{ "text": "并发刷新成功" }] }])),
+        )
+        .mount(&bing_srv)
+        .await;
+
+    let bing = rstrans_engine::providers::bing::BingProvider::with_urls(
+        "bing".to_owned(),
+        format!("{}/translate/auth", bing_srv.uri()),
+        format!("{}/translate", bing_srv.uri()),
+        None,
+        5_000,
+    )
+    .expect("bing provider");
+    let mode = rstrans_engine::TranslateMode::Standard;
+    let warmed = bing
+        .translate_batch(
+            &["warmup"],
+            "en",
+            "zh-CN",
+            None,
+            mode,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("warmup");
+    assert_eq!(warmed, vec!["预热"]);
+    assert_eq!(auth_hits.load(Ordering::SeqCst), 1);
+
+    let (r1, r2) = tokio::join!(
+        bing.translate_batch(
+            &["req-a"],
+            "en",
+            "zh-CN",
+            None,
+            mode,
+            CancellationToken::new()
+        ),
+        bing.translate_batch(
+            &["req-b"],
+            "en",
+            "zh-CN",
+            None,
+            mode,
+            CancellationToken::new()
+        ),
+    );
+    assert_eq!(r1.expect("r1"), vec!["并发刷新成功"]);
+    assert_eq!(r2.expect("r2"), vec!["并发刷新成功"]);
+    assert_eq!(
+        auth_hits.load(Ordering::SeqCst),
+        2,
+        "401 refresh must coalesce"
+    );
+
+    assert_google2_empty_and_blank_rejection().await;
+}
+
+async fn assert_google2_empty_and_blank_rejection() {
+    let g2_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/translateHtml"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: serde_json::Value = req.body_json().expect("json");
+            assert_eq!(
+                body,
+                json!([[["hello"], "auto", "zh-CN"], "wt_lib"]),
+                "empty source_lang must normalize to auto"
+            );
+            ResponseTemplate::new(200).set_body_json(json!([["   "]]))
+        })
+        .expect(1)
+        .mount(&g2_srv)
+        .await;
+
+    let g2 = rstrans_engine::providers::google2::Google2Provider::new(
+        "g2".to_owned(),
+        &g2_srv.uri(),
+        Some("test-google2-key".to_owned()),
+        None,
+        5_000,
+    )
+    .expect("google2 provider");
+    let mode = rstrans_engine::TranslateMode::Standard;
+    assert_eq!(
+        g2.translate_batch(&[], "", "zh-CN", None, mode, CancellationToken::new())
+            .await
+            .expect("empty batch"),
+        Vec::<String>::new(),
+        "empty google2 batch must return empty Vec without hitting upstream"
+    );
+    let blank_err = g2
+        .translate_batch(
+            &["hello"],
+            "",
+            "zh-CN",
+            None,
+            mode,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("whitespace-only google2 translation must fail");
+    assert!(
+        matches!(blank_err, EngineError::InvalidResponse(_)),
+        "expected InvalidResponse, got {blank_err:?}"
     );
 }

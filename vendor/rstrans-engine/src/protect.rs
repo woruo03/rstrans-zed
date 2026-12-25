@@ -93,7 +93,10 @@ pub fn protect(text: &str, style: ProtectionStyle, glossary: &Glossary) -> Prote
     let mut segments = vec![Segment::Plain(text)];
     let mut scratch: Vec<Segment<'_>> = Vec::with_capacity(8);
     let mut placeholders: Vec<Placeholder> = Vec::new();
-    let token_prefix = unique_token_prefix(text, glossary);
+    let token_prefix = match style {
+        ProtectionStyle::OpaqueToken => unique_token_prefix(text, glossary),
+        ProtectionStyle::HtmlSpan => Cow::Borrowed(""),
+    };
 
     // 1. Fenced code blocks (3+ backticks or tildes matching closing fence length)
     apply_fenced_code_rule(
@@ -503,19 +506,29 @@ pub(crate) fn find_fenced_code_block_end(bytes: &[u8], fence_start: usize) -> Op
         return Some(bytes.len());
     }
 
+    let open_line_start = bytes[..fence_start]
+        .iter()
+        .rposition(|&b| matches!(b, b'\n' | b'\r'))
+        .map_or(0, |idx| idx + 1);
+    let open_prefix = &bytes[open_line_start..fence_start];
     let mut scan = advance_eol(bytes, line_end);
     while scan < bytes.len() {
         let mut lp = scan;
         while lp < bytes.len() && matches!(bytes[lp], b' ' | b'\t') {
             lp += 1;
         }
+        let close_prefix = &bytes[scan..lp];
+        let valid_indent = close_prefix
+            .strip_prefix(open_prefix)
+            .is_some_and(|extra| extra.len() <= 3 && extra.iter().all(|&b| b == b' '));
         let close_len = bytes[lp..].iter().take_while(|&&b| b == ch).count();
         let close_after = lp + close_len;
         let close_line_end = bytes[close_after..]
             .iter()
             .position(|&b| matches!(b, b'\n' | b'\r'))
             .map_or(bytes.len(), |rel| close_after + rel);
-        if close_len >= fence_len
+        if valid_indent
+            && close_len >= fence_len
             && bytes[close_after..close_line_end]
                 .iter()
                 .all(|&b| matches!(b, b' ' | b'\t'))
@@ -626,8 +639,13 @@ fn apply_rule_to_segments<'a, F>(
                     }
                     let original = text[start..end].to_owned();
                     let idx = placeholders.len();
+                    let token = if token_prefix.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{token_prefix}{idx}__")
+                    };
                     placeholders.push(Placeholder {
-                        token: format!("{token_prefix}{idx}__"),
+                        token,
                         original,
                         replacement,
                     });
@@ -746,8 +764,15 @@ fn trim_url_trailing_punct(raw: &str) -> usize {
         let Some(last) = slice.chars().next_back() else {
             break;
         };
-        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | '}') {
+        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?') {
             end -= last.len_utf8();
+        } else if last == '\'' {
+            let quotes = slice.bytes().filter(|&b| b == b'\'').count();
+            if quotes % 2 == 1 {
+                end -= 1;
+            } else {
+                break;
+            }
         } else if last == ')' {
             let opens = slice.bytes().filter(|&b| b == b'(').count();
             let closes = slice.bytes().filter(|&b| b == b')').count();
@@ -1014,5 +1039,53 @@ mod tests {
         let restored = restore(&protected, &protected.masked);
         assert_eq!(restored.text, input);
         assert_eq!(restored.missing_tokens, Vec::<String>::new());
+    }
+
+    #[test]
+    fn protect_html_span_commonmark_fence_indent_and_url_punct() {
+        let glossary = Glossary::from_config(&rstrans_protocol::config::GlossaryConfig {
+            enabled: false,
+            ..rstrans_protocol::config::GlossaryConfig::default()
+        });
+
+        let html_input = "Literal __RST0__ with <T> & `foo<bar>` and https://example.com/a?x=1&y=2";
+        let html_protected = protect(html_input, ProtectionStyle::HtmlSpan, &glossary);
+        let html_restored = restore(&html_protected, &html_protected.masked);
+        assert_eq!(
+            html_restored.text, html_input,
+            "HtmlSpan must round-trip __RST0__, angle brackets, ampersands, code, and URLs"
+        );
+        assert_eq!(html_restored.missing_tokens, Vec::<String>::new());
+
+        let fence_input =
+            "  ```rust\n  let a = 1;\n      ```\n  let b = 2;\n     ```\nTrailing prose.";
+        let fence_protected = protect(fence_input, ProtectionStyle::OpaqueToken, &glossary);
+        assert_eq!(
+            fence_protected.placeholders.len(),
+            1,
+            "6-space fence must not close 2-space opener; 5-space fence must close it"
+        );
+        assert!(
+            fence_protected.placeholders[0]
+                .original
+                .contains("let b = 2;")
+                && fence_protected.masked.contains("Trailing prose."),
+            "got placeholder={:?}, masked={:?}",
+            fence_protected.placeholders[0].original,
+            fence_protected.masked
+        );
+
+        let url1 = "https://example.com/a'";
+        assert_eq!(
+            &url1[..trim_url_trailing_punct(url1)],
+            "https://example.com/a"
+        );
+        let url2 = "https://example.com/'a'";
+        assert_eq!(&url2[..trim_url_trailing_punct(url2)], url2);
+        let url3 = "https://en.wikipedia.org/wiki/Rust_(programming_language)).";
+        assert_eq!(
+            &url3[..trim_url_trailing_punct(url3)],
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+        );
     }
 }

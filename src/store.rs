@@ -1,23 +1,31 @@
 //! Adapter implementing `rstrans_engine::TranslationStore` on top of `rstrans_cache::TranslationCache`.
 
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rstrans_cache::{CacheBackend, CacheKeyRef, CachePutOwned, TranslationCache};
 use rstrans_engine::error::EngineError;
-use rstrans_engine::store::{BoxFuture, StoreEntry, StoreKey, TranslationStore};
+use rstrans_engine::store::{BoxFuture, StoreEntry, StoreKeyRef, TranslationStore};
 use rstrans_protocol::config::CacheConfig;
 
-fn as_cache_key_ref(key: &StoreKey) -> CacheKeyRef<'_> {
+fn as_cache_key_ref<'a>(key: &'a StoreKeyRef<'a>) -> CacheKeyRef<'a> {
     CacheKeyRef::new(
-        &key.provider_id,
-        &key.source_lang,
-        &key.target_lang,
+        key.provider_id,
+        key.source_lang,
+        key.target_lang,
         key.mode.as_str(),
-        &key.text,
+        key.text,
     )
-    .with_provider_fingerprint(&key.provider_fingerprint)
-    .with_glossary_hash(&key.glossary_hash)
+    .with_provider_fingerprint(key.provider_fingerprint)
+    .with_glossary_hash(key.glossary_hash)
+}
+
+/// Result of [`open_shared_cache`], preserving whether persistent SQLite opened successfully.
+#[derive(Debug)]
+pub(crate) struct OpenedCache {
+    pub(crate) cache: TranslationCache,
+    /// `Some(path)` when persistent SQLite opened (or recovered); `None` on in-memory fallback.
+    pub(crate) db_path: Option<PathBuf>,
 }
 
 /// Open the shared persistent SQLite translation cache with automatic recovery.
@@ -29,9 +37,12 @@ fn as_cache_key_ref(key: &StoreKey) -> CacheKeyRef<'_> {
 ///
 /// # Panics
 /// Panics only if opening the in-memory SQLite fallback cache fails.
-pub fn open_shared_cache(db_path: &Path, cfg: CacheConfig) -> TranslationCache {
+pub(crate) fn open_shared_cache(db_path: &Path, cfg: CacheConfig) -> OpenedCache {
     match TranslationCache::open(CacheBackend::Persistent(db_path.to_path_buf()), cfg.clone()) {
-        Ok(cache) => cache,
+        Ok(cache) => OpenedCache {
+            cache,
+            db_path: Some(db_path.to_path_buf()),
+        },
         Err(err) => {
             if err.is_corrupt_database() {
                 tracing::warn!(
@@ -50,7 +61,12 @@ pub fn open_shared_cache(db_path: &Path, cfg: CacheConfig) -> TranslationCache {
                     CacheBackend::Persistent(db_path.to_path_buf()),
                     cfg.clone(),
                 ) {
-                    Ok(cache) => return cache,
+                    Ok(cache) => {
+                        return OpenedCache {
+                            cache,
+                            db_path: Some(db_path.to_path_buf()),
+                        };
+                    }
                     Err(retry_err) => {
                         tracing::warn!(
                             path = %db_path.display(),
@@ -66,8 +82,12 @@ pub fn open_shared_cache(db_path: &Path, cfg: CacheConfig) -> TranslationCache {
                     "failed to open persistent translation cache; falling back to in-memory cache"
                 );
             }
-            TranslationCache::open(CacheBackend::InMemory, cfg)
-                .expect("in-memory SQLite translation cache must open")
+            let cache = TranslationCache::open(CacheBackend::InMemory, cfg)
+                .expect("in-memory SQLite translation cache must open");
+            OpenedCache {
+                cache,
+                db_path: None,
+            }
         }
     }
 }
@@ -131,7 +151,7 @@ impl CacheStoreAdapter {
 impl TranslationStore for CacheStoreAdapter {
     fn get_batch<'a>(
         &'a self,
-        keys: &'a [StoreKey],
+        keys: &'a [StoreKeyRef<'a>],
     ) -> BoxFuture<'a, Result<Vec<Option<String>>, EngineError>> {
         Box::pin(async move {
             let key_refs: Vec<CacheKeyRef<'_>> = keys.iter().map(as_cache_key_ref).collect();
@@ -147,7 +167,7 @@ impl TranslationStore for CacheStoreAdapter {
             let prehashed: Vec<CachePutOwned> = entries
                 .into_iter()
                 .map(|entry| {
-                    let key_hash = as_cache_key_ref(&entry.key).digest_hash();
+                    let key_hash = as_cache_key_ref(&entry.key.as_ref()).digest_hash();
                     let mode = entry.key.mode.as_str().to_owned();
                     CachePutOwned {
                         key_hash,
@@ -173,6 +193,7 @@ impl TranslationStore for CacheStoreAdapter {
 mod tests {
     use super::*;
     use rstrans_engine::providers::TranslateMode;
+    use rstrans_engine::store::StoreKey;
 
     #[tokio::test]
     async fn put_and_get_batch_round_trips_entries() {
@@ -189,9 +210,10 @@ mod tests {
             glossary_hash: String::new(),
             text: "Hello world".to_owned(),
         };
+        let key_ref = key.as_ref();
 
         let miss = store
-            .get_batch(std::slice::from_ref(&key))
+            .get_batch(std::slice::from_ref(&key_ref))
             .await
             .expect("get");
         assert_eq!(miss, vec![None], "cache should miss before put");
@@ -204,7 +226,7 @@ mod tests {
             .await
             .expect("put");
 
-        let hit = store.get_batch(&[key]).await.expect("get after put");
+        let hit = store.get_batch(&[key_ref]).await.expect("get after put");
         assert_eq!(
             hit,
             vec![Some("你好世界".to_owned())],
@@ -276,32 +298,75 @@ mod tests {
         std::fs::write(&db, b"definitely not a valid sqlite database header!!!").expect("corrupt");
         std::fs::write(&journal, b"stale journal").expect("journal");
 
-        let cache = open_shared_cache(&db, CacheConfig::default());
-        let key = rstrans_cache::CacheKey::new("g", "auto", "zh-CN", "standard", "hello");
-        cache.put(&key, "你好").await.expect("put after recovery");
+        let opened = open_shared_cache(&db, CacheConfig::default());
         assert_eq!(
-            cache.get(&key).await.expect("get after recovery"),
-            Some("你好".to_owned()),
+            opened.db_path.as_deref(),
+            Some(db.as_path()),
+            "recovered persistent cache must report db path"
+        );
+        let key_ref = CacheKeyRef::new("g", "auto", "zh-CN", "standard", "hello");
+        opened
+            .cache
+            .put_batch_prehashed(vec![CachePutOwned {
+                key_hash: key_ref.digest_hash(),
+                provider_id: "g".to_owned(),
+                provider_fingerprint: String::new(),
+                source_lang: "auto".to_owned(),
+                target_lang: "zh-CN".to_owned(),
+                mode: "standard".to_owned(),
+                glossary_hash: String::new(),
+                translated: "你好".to_owned(),
+            }])
+            .await
+            .expect("put after recovery");
+        assert_eq!(
+            opened
+                .cache
+                .get_batch_refs(&[key_ref])
+                .await
+                .expect("get after recovery"),
+            vec![Some("你好".to_owned())],
             "recovered cache must round-trip entries"
         );
         assert!(
             !journal.exists(),
             "stale journal should have been cleared during recovery"
         );
-        cache.shutdown().await.expect("shutdown");
+        opened.cache.shutdown().await.expect("shutdown");
     }
 
     #[tokio::test]
     async fn open_shared_cache_falls_back_to_in_memory_when_db_path_is_directory() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cache = open_shared_cache(dir.path(), CacheConfig::default());
-        let key = rstrans_cache::CacheKey::new("g", "auto", "zh-CN", "standard", "fallback");
-        cache.put(&key, "回退").await.expect("put in-memory");
+        let opened = open_shared_cache(dir.path(), CacheConfig::default());
+        assert!(
+            opened.db_path.is_none(),
+            "in-memory fallback must report db_path as None"
+        );
+        let key_ref = CacheKeyRef::new("g", "auto", "zh-CN", "standard", "fallback");
+        opened
+            .cache
+            .put_batch_prehashed(vec![CachePutOwned {
+                key_hash: key_ref.digest_hash(),
+                provider_id: "g".to_owned(),
+                provider_fingerprint: String::new(),
+                source_lang: "auto".to_owned(),
+                target_lang: "zh-CN".to_owned(),
+                mode: "standard".to_owned(),
+                glossary_hash: String::new(),
+                translated: "回退".to_owned(),
+            }])
+            .await
+            .expect("put in-memory");
         assert_eq!(
-            cache.get(&key).await.expect("get in-memory"),
-            Some("回退".to_owned()),
+            opened
+                .cache
+                .get_batch_refs(&[key_ref])
+                .await
+                .expect("get in-memory"),
+            vec![Some("回退".to_owned())],
             "in-memory fallback cache must remain usable"
         );
-        cache.shutdown().await.expect("shutdown");
+        opened.cache.shutdown().await.expect("shutdown");
     }
 }

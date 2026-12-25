@@ -15,9 +15,9 @@ use crate::error::CacheError;
 const SECS_PER_DAY: u64 = 86_400;
 const SCHEMA_VERSION: i64 = 2;
 /// Maximum forward timestamp skew tolerated before treating a row as corrupted/expired.
-pub(crate) const MAX_FUTURE_CLOCK_SKEW_SECS: i64 = 300;
+const MAX_FUTURE_CLOCK_SKEW_SECS: i64 = 300;
 /// Bounded worker command queue capacity for backpressure under burst writes.
-pub(crate) const COMMAND_QUEUE_CAPACITY: usize = 256;
+const COMMAND_QUEUE_CAPACITY: usize = 256;
 /// Maximum number of bind parameters per chunked `IN (...)` lookup query.
 const GET_BATCH_CHUNK_SIZE: usize = 500;
 /// Minimum age (seconds) of an L2 hit's `last_accessed` before rewriting it in a
@@ -33,13 +33,13 @@ pub enum CacheBackend {
     InMemory,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct LookupRequest {
     pub(crate) index: usize,
     pub(crate) digest: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct LookupHit {
     pub(crate) index: usize,
     pub(crate) digest: String,
@@ -49,7 +49,7 @@ pub(crate) struct LookupHit {
     pub(crate) promote: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct PutRecord {
     pub(crate) digest: String,
     pub(crate) provider_id: String,
@@ -61,7 +61,7 @@ pub(crate) struct PutRecord {
     pub(crate) translated: Arc<str>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct DiskStats {
     pub(crate) disk_entries: usize,
     pub(crate) db_size_bytes: u64,
@@ -109,7 +109,6 @@ pub(crate) fn spawn_worker(
                     DbWorker {
                         conn,
                         backend,
-                        disk_known_empty: false,
                         max_disk_entries,
                         commit_seq: 0,
                     }
@@ -266,7 +265,6 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, Cach
 struct DbWorker {
     conn: Connection,
     backend: CacheBackend,
-    disk_known_empty: bool,
     max_disk_entries: Arc<AtomicUsize>,
     commit_seq: u64,
 }
@@ -312,6 +310,8 @@ impl DbWorker {
                     let result = self.checkpoint_wal();
                     if let Some(tx) = reply {
                         let _ = tx.send(result);
+                    } else if let Err(err) = result {
+                        tracing::warn!(error = %err, "WAL checkpoint failed during cache worker shutdown");
                     }
                     return;
                 }
@@ -381,14 +381,14 @@ impl DbWorker {
                         Box::new(err),
                     )
                 })?;
-                let translated: String = row.get(1)?;
                 let created_at: i64 = row.get(2)?;
-                let last_accessed: i64 = row.get(3)?;
                 if is_expired(created_at, now_secs, ttl_days) {
                     expired_rows.push((cache_key.to_owned(), created_at));
                 } else if let Some((&borrowed_key, indices)) =
                     indices_by_key.get_key_value(cache_key)
                 {
+                    let translated: String = row.get(1)?;
+                    let last_accessed: i64 = row.get(3)?;
                     if now_secs.saturating_sub(last_accessed) >= LAST_ACCESSED_TOUCH_INTERVAL_SECS {
                         to_touch.push(borrowed_key);
                     }
@@ -503,28 +503,23 @@ impl DbWorker {
             }
         }
 
-        let count = evict_excess_translations(&tx, max_disk_entries)?;
+        evict_excess_translations(&tx, max_disk_entries)?;
         tx.commit()?;
-        self.disk_known_empty = count == 0;
         self.commit_seq = self.commit_seq.wrapping_add(1);
         Ok(self.commit_seq)
     }
 
     fn enforce_max_disk_entries(&mut self) -> Result<(), CacheError> {
         let max_disk_entries = self.max_disk_entries.load(Ordering::Acquire);
-        if max_disk_entries == 0
-            && self.disk_known_empty
-            && matches!(self.backend, CacheBackend::InMemory)
-        {
+        if max_disk_entries == 0 && matches!(self.backend, CacheBackend::Persistent(_)) {
             return Ok(());
         }
 
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let count = evict_excess_translations(&tx, max_disk_entries)?;
+        evict_excess_translations(&tx, max_disk_entries)?;
         tx.commit()?;
-        self.disk_known_empty = count == 0;
         Ok(())
     }
 
@@ -547,7 +542,6 @@ impl DbWorker {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM translations", [])?;
         tx.commit()?;
-        self.disk_known_empty = true;
         Ok(())
     }
 
@@ -575,33 +569,36 @@ fn build_placeholders(count: usize) -> String {
     out
 }
 
-fn evict_excess_translations(
-    conn: &Connection,
-    max_disk_entries: usize,
-) -> Result<usize, CacheError> {
+fn evict_excess_translations(conn: &Connection, max_disk_entries: usize) -> Result<(), CacheError> {
+    let count = query_count_cached(conn, "SELECT COUNT(*) FROM translations")?;
     if max_disk_entries == 0 {
-        let count = query_count(conn, "SELECT COUNT(*) FROM translations")?;
         if count > 0 {
-            conn.execute("DELETE FROM translations", [])?;
+            let mut stmt = conn.prepare_cached("DELETE FROM translations")?;
+            stmt.execute([])?;
         }
-        return Ok(0);
+        return Ok(());
     }
 
-    let count = query_count(conn, "SELECT COUNT(*) FROM translations")?;
     if count > max_disk_entries {
         let excess = i64::try_from(count - max_disk_entries).unwrap_or(i64::MAX);
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             "DELETE FROM translations
              WHERE cache_key IN (
                  SELECT cache_key FROM translations
                  ORDER BY last_accessed ASC, created_at ASC, cache_key ASC
                  LIMIT ?1
              )",
-            params![excess],
         )?;
-        return Ok(max_disk_entries);
+        stmt.execute(params![excess])?;
     }
-    Ok(count)
+    Ok(())
+}
+
+fn query_count_cached(conn: &Connection, sql: &str) -> Result<usize, CacheError> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let count: i64 = stmt.query_row([], |row| row.get(0))?;
+    usize::try_from(count)
+        .map_err(|_| CacheError::InvalidData(format!("negative row count: {count}")))
 }
 
 fn query_count(conn: &Connection, sql: &str) -> Result<usize, CacheError> {

@@ -12,8 +12,8 @@ use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
     ProviderFuture, TranslateMode, TranslationProvider, append_path_segment,
-    build_http_client_for_url, contains_ascii_ci, find_ascii_ci, is_localhost_url,
-    resolve_endpoint, resolve_optional_api_key, send_checked_text,
+    build_http_client_for_url, contains_ascii_ci, ensure_non_empty_translations, find_ascii_ci,
+    is_localhost_url, resolve_endpoint, resolve_optional_api_key, send_checked_text,
 };
 
 /// Default base URL for OpenAI-compatible API calls (`DeepSeek`).
@@ -99,15 +99,24 @@ impl OpenAiProvider {
             )));
         }
 
+        if let Some(key) = &api_key {
+            reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| {
+                EngineError::Config(format!(
+                    "provider '{}' (openaiCompatible) API key contains invalid HTTP header characters",
+                    cfg.id
+                ))
+            })?;
+        }
         let endpoint = append_path_segment(&base_url, "/chat/completions");
         let client = build_http_client_for_url(&endpoint, proxy, timeout_ms)?;
+        let force_minimal = AtomicBool::new(is_reasoning_model(&model));
         Ok(Self {
             id: cfg.id.clone(),
             endpoint,
             model,
             api_key,
             client,
-            force_minimal: AtomicBool::new(false),
+            force_minimal,
         })
     }
 
@@ -126,12 +135,11 @@ impl OpenAiProvider {
             EngineError::InvalidResponse(format!("failed to serialize prompt items: {err}"))
         })?;
 
-        let params =
-            if is_reasoning_model(&self.model) || self.force_minimal.load(Ordering::Relaxed) {
-                OpenAiRequestParams::Minimal
-            } else {
-                OpenAiRequestParams::Standard
-            };
+        let params = if self.force_minimal.load(Ordering::Relaxed) {
+            OpenAiRequestParams::Minimal
+        } else {
+            OpenAiRequestParams::Standard
+        };
 
         let resp_body = match self
             .send_chat_request(&system_prompt, &user_payload, params, cancel)
@@ -289,19 +297,7 @@ impl TranslationProvider for OpenAiProvider {
                 .await?;
 
             match parse_translations_json(&content, items.len()) {
-                Ok(parsed) => {
-                    if items
-                        .iter()
-                        .zip(&parsed)
-                        .any(|(src, dst)| !src.trim().is_empty() && dst.trim().is_empty())
-                    {
-                        Err(EngineError::InvalidResponse(
-                            "openai returned empty translation for non-empty input".to_owned(),
-                        ))
-                    } else {
-                        Ok(parsed)
-                    }
-                }
+                Ok(parsed) => ensure_non_empty_translations("openai", items, parsed),
                 Err(parse_err) if items.len() == 1 => {
                     let without_think = strip_leading_think_blocks(&content);
                     let plain = strip_code_fence(without_think).trim();
@@ -453,20 +449,27 @@ fn parse_translations_json(content: &str, expected_len: usize) -> Result<Vec<Str
         }
     }
 
-    // Try extracting an embedded JSON object `{...}` (e.g. prose before/after envelope).
-    if let (Some(start), Some(end)) = (without_think.find('{'), without_think.rfind('}'))
-        && end > start
-        && let Ok(items) = try_parse_json_items(&without_think[start..=end], expected_len)
-    {
-        return Ok(items);
-    }
-
-    // Try extracting an embedded bare JSON array `[...]` (e.g. prose before/after array).
-    if let (Some(start), Some(end)) = (without_think.find('['), without_think.rfind(']'))
-        && end > start
-        && let Ok(items) = try_parse_json_items(&without_think[start..=end], expected_len)
-    {
-        return Ok(items);
+    // Scan candidate `{` and `[` positions with streaming deserialization so prose containing
+    // `{count}` or `[idx]` before/after the JSON payload never breaks extraction.
+    for (pos, ch) in without_think.char_indices() {
+        let slice = &without_think[pos..];
+        let parsed = match ch {
+            '{' => serde_json::Deserializer::from_str(slice)
+                .into_iter::<TranslationsEnvelope>()
+                .next()
+                .and_then(Result::ok)
+                .map(|env| env.translations),
+            '[' => serde_json::Deserializer::from_str(slice)
+                .into_iter::<Vec<String>>()
+                .next()
+                .and_then(Result::ok),
+            _ => continue,
+        };
+        if let Some(items) = parsed
+            && items.len() == expected_len
+        {
+            return Ok(items);
+        }
     }
 
     // Return the direct parse error for clear diagnostics.
@@ -658,5 +661,81 @@ mod tests {
         let prose_array = "Sure, here you go:\n[\"第一条\", \"第二条\"]\nHope that helps!";
         let parsed_array = parse_translations_json(prose_array, 2).expect("prose-wrapped array");
         assert_eq!(parsed_array, vec!["第一条", "第二条"]);
+
+        let prose_braces =
+            "Translated {count} and [idx]:\n{\"translations\":[\"已翻译 {count} 和 [idx]\"]}";
+        let parsed_braces =
+            parse_translations_json(prose_braces, 1).expect("prose with braces and brackets");
+        assert_eq!(parsed_braces, vec!["已翻译 {count} 和 [idx]"]);
+    }
+
+    #[test]
+    fn from_config_rejects_invalid_header_chars_in_api_key() {
+        let cfg = ProviderConfig {
+            id: "openai-bad".to_owned(),
+            r#type: ProviderType::OpenaiCompatible,
+            enabled: true,
+            mirror: None,
+            base_url: Some("https://api.example.com/v1".to_owned()),
+            model: Some("test".to_owned()),
+            api_key_env: None,
+            api_key: Some("sk-bad\u{200b}key".to_owned()),
+            rate_limit: None,
+            batch: None,
+            timeout_ms: Some(5_000),
+        };
+        let err = OpenAiProvider::from_config(&cfg, None, 5_000)
+            .expect_err("non-ASCII header bytes in API key must fail");
+        assert!(
+            matches!(err, EngineError::Config(_)),
+            "expected EngineError::Config, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn parse_translations_json_skips_noise_braces_and_reasoning_model_starts_minimal() {
+        let noisy_obj = concat!(
+            "Note: use {count} items, ignore {\"unrelated\": 1} and [0].\n",
+            "{\"translations\":[\"第一句\",\"第二句\"]}\n",
+            "Trailing {meta} and [1]."
+        );
+        assert_eq!(
+            parse_translations_json(noisy_obj, 2).expect("noisy envelope"),
+            vec!["第一句", "第二句"]
+        );
+
+        let noisy_arr = "Prefix [0] and {x}:\n[\"第一句\",\"第二句\"]\nSuffix [9].";
+        assert_eq!(
+            parse_translations_json(noisy_arr, 2).expect("noisy bare array"),
+            vec!["第一句", "第二句"]
+        );
+
+        for (model, expect_minimal) in [
+            ("o3-mini", true),
+            ("deepseek-reasoner", true),
+            ("ollama/deepseek-r1:14b", true),
+            ("gpt-4o-mini", false),
+            ("deepseek-chat", false),
+        ] {
+            let cfg = ProviderConfig {
+                id: "openai-model".to_owned(),
+                r#type: ProviderType::OpenaiCompatible,
+                enabled: true,
+                mirror: None,
+                base_url: Some("https://api.example.com/v1".to_owned()),
+                model: Some(model.to_owned()),
+                api_key_env: None,
+                api_key: Some("test-key".to_owned()),
+                rate_limit: None,
+                batch: None,
+                timeout_ms: Some(5_000),
+            };
+            let provider = OpenAiProvider::from_config(&cfg, None, 5_000).expect("build provider");
+            assert_eq!(
+                provider.force_minimal.load(Ordering::Relaxed),
+                expect_minimal,
+                "model {model} initial force_minimal mismatch"
+            );
+        }
     }
 }

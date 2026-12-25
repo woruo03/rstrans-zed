@@ -4,7 +4,6 @@ use std::borrow::Cow;
 
 use lsp_types::{CodeLens, CodeLensParams, Command, Position, Range};
 use rstrans_engine::TranslationEngine;
-use rstrans_engine::pipeline::PartialBatchOutcome;
 use rstrans_extract::{CommentBlock, CommentLineMeta, CommentLineRole, DocumentSnapshot};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -12,8 +11,9 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{CodeLensLayout, CodeLensPosition, ZedConfig};
 use crate::doc::{DocumentManager, to_lsp_range};
 use crate::features::{
-    LineSpec, LineSplitMode, build_line_specs, collect_block_translation, standard_batch_request,
-    truncate_single_line, unwrap_comment_soft_newlines, wrap_to_lines_full,
+    LineSpec, LineSplitMode, build_line_specs, collect_block_translation,
+    translate_batch_partial_items, truncate_single_line, unwrap_comment_soft_newlines,
+    wrap_to_lines_full,
 };
 
 /// LSP `workspace/executeCommand` name triggered when clicking a translated `CodeLens` in Zed.
@@ -72,29 +72,11 @@ pub async fn handle_code_lens(
         return Vec::new();
     }
 
-    let req = standard_batch_request(texts, config);
-    let partial_items: Vec<Option<rstrans_engine::pipeline::BatchTranslateItem>> =
-        match engine.translate_batch_partial(req, cancel).await {
-            Ok(PartialBatchOutcome::Complete(batch)) => batch.items.into_iter().map(Some).collect(),
-            Ok(PartialBatchOutcome::RateLimited {
-                next_retry_after_secs,
-                items,
-                cache_hits,
-                skipped_count,
-            }) => {
-                tracing::debug!(
-                    next_retry_after_secs,
-                    cache_hits,
-                    skipped_count,
-                    "code lens batch rate-limited; emitting cached entries only"
-                );
-                items
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "code lens translation skipped/failed");
-                return Vec::new();
-            }
-        };
+    let Some(partial_items) =
+        translate_batch_partial_items(engine, texts, config, cancel, "code_lens").await
+    else {
+        return Vec::new();
+    };
 
     let mut lenses = Vec::with_capacity(entries.len());
     let mut item_iter = partial_items.into_iter();
@@ -103,17 +85,7 @@ pub async fn handle_code_lens(
         else {
             continue;
         };
-        let content_lines =
-            non_blank_content_lines_from_snapshot(&snapshot, &entry.block.original_lines);
-        push_block_lenses(
-            &mut lenses,
-            entry.block_range,
-            content_lines,
-            entry.orig.into_owned(),
-            cleaned,
-            total_lines,
-            config,
-        );
+        push_block_lenses(&mut lenses, &snapshot, entry, cleaned, total_lines, config);
     }
 
     lenses
@@ -161,59 +133,64 @@ struct PendingLensEntry<'a> {
 
 fn push_block_lenses(
     lenses: &mut Vec<CodeLens>,
-    block_range: Range,
-    content_lines: Vec<u32>,
-    orig: String,
+    snapshot: &DocumentSnapshot,
+    entry: PendingLensEntry<'_>,
     cleaned: String,
     total_lines: u32,
     config: &ZedConfig,
 ) {
+    let block_range = entry.block_range;
+    let orig = entry.orig.into_owned();
     let max_width = config.browse.max_line_width;
-    let target_lines: Vec<u32> = if content_lines.is_empty() {
-        (block_range.start.line..=block_range.end.line).collect()
-    } else {
-        content_lines
-    };
-    let span_lines = target_lines.len();
 
-    if config.browse.code_lens_layout == CodeLensLayout::PerLine && span_lines > 1 {
-        let wrapped = wrap_to_lines_full(&cleaned, max_width, span_lines);
-        if wrapped.len() > 1 {
-            let wrapped_len = wrapped.len();
-            let last_target = target_lines
-                .get(wrapped_len.saturating_sub(1))
-                .copied()
-                .unwrap_or(block_range.end.line);
-            let can_shift_below = config.browse.code_lens_position == CodeLensPosition::Below
-                && last_target.saturating_add(1) < total_lines;
-            let emit_len = wrapped_len.min(target_lines.len());
-            let mut args = Some(vec![Value::String(orig), Value::String(cleaned)]);
-            for (offset, (title, raw_line)) in wrapped
-                .into_iter()
-                .zip(target_lines.iter().copied())
-                .enumerate()
-            {
-                let line = if can_shift_below {
-                    raw_line.saturating_add(1)
-                } else {
-                    raw_line.min(total_lines.saturating_sub(1))
-                };
-                let arguments = if offset + 1 == emit_len {
-                    args.take()
-                } else {
-                    args.clone()
-                };
-                lenses.push(CodeLens {
-                    range: Range::new(Position::new(line, 0), Position::new(line, 0)),
-                    command: Some(Command {
-                        title,
-                        command: SHOW_TRANSLATION_COMMAND.to_owned(),
-                        arguments,
-                    }),
-                    data: None,
-                });
+    if config.browse.code_lens_layout == CodeLensLayout::PerLine {
+        let content_lines =
+            non_blank_content_lines_from_snapshot(snapshot, &entry.block.original_lines);
+        let target_lines: Vec<u32> = if content_lines.is_empty() {
+            (block_range.start.line..=block_range.end.line).collect()
+        } else {
+            content_lines
+        };
+        let span_lines = target_lines.len();
+        if span_lines > 1 {
+            let wrapped = wrap_to_lines_full(&cleaned, max_width, span_lines);
+            if wrapped.len() > 1 {
+                let wrapped_len = wrapped.len();
+                let last_target = target_lines
+                    .get(wrapped_len.saturating_sub(1))
+                    .copied()
+                    .unwrap_or(block_range.end.line);
+                let can_shift_below = config.browse.code_lens_position == CodeLensPosition::Below
+                    && last_target.saturating_add(1) < total_lines;
+                let emit_len = wrapped_len.min(target_lines.len());
+                let mut args = Some(vec![Value::String(orig), Value::String(cleaned)]);
+                for (offset, (title, raw_line)) in wrapped
+                    .into_iter()
+                    .zip(target_lines.iter().copied())
+                    .enumerate()
+                {
+                    let line = if can_shift_below {
+                        raw_line.saturating_add(1)
+                    } else {
+                        raw_line.min(total_lines.saturating_sub(1))
+                    };
+                    let arguments = if offset + 1 == emit_len {
+                        args.take()
+                    } else {
+                        args.clone()
+                    };
+                    lenses.push(CodeLens {
+                        range: Range::new(Position::new(line, 0), Position::new(line, 0)),
+                        command: Some(Command {
+                            title,
+                            command: SHOW_TRANSLATION_COMMAND.to_owned(),
+                            arguments,
+                        }),
+                        data: None,
+                    });
+                }
+                return;
             }
-            return;
         }
     }
 
@@ -1319,6 +1296,79 @@ int x = 0;
         assert_eq!(
             partial[0].command.as_ref().map(|c| c.title.as_str()),
             Some("已缓存注释")
+        );
+    }
+
+    #[tokio::test]
+    async fn code_lens_respects_off_inlay_modes_and_block_position_below() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "块级译文" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.code_lens_layout = CodeLensLayout::Block;
+        cfg.browse.code_lens_position = CodeLensPosition::Below;
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/block_below.rs";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "// Top comment\nfn a() {}\n// Last line comment".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        for mode in [BrowseMode::Off, BrowseMode::InlayHint] {
+            cfg.browse.mode = mode;
+            assert_eq!(
+                handle_code_lens(
+                    &make_params(uri),
+                    &docs,
+                    &engine,
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await,
+                Vec::new(),
+                "code lens must stay empty in {mode:?} mode"
+            );
+        }
+
+        cfg.browse.mode = BrowseMode::CodeLens;
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert_eq!(
+            handle_code_lens(&make_params(uri), &docs, &engine, &cfg, cancelled).await,
+            Vec::new(),
+            "pre-cancelled token must emit no lenses"
+        );
+        assert!(
+            mock.received_requests().await.expect("requests").is_empty(),
+            "suppressed modes and pre-cancelled calls must not hit upstream"
+        );
+
+        let lenses = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(lenses.len(), 2);
+        assert_eq!(
+            lenses[0].range.start.line, 1,
+            "line-0 comment in Below mode anchors to line 1"
+        );
+        assert_eq!(
+            lenses[1].range.start.line, 2,
+            "EOF comment in Below mode clamps to last line"
         );
     }
 }

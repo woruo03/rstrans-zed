@@ -27,7 +27,10 @@ impl zed::Extension for RsTransExtension {
             .map_or((None, None, None), |b| (b.path, b.arguments, b.env));
 
         let command = path
-            .filter(|p| !p.trim().is_empty())
+            .and_then(|p| {
+                let trimmed = p.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            })
             .or_else(|| worktree.which(BINARY_NAME))
             .ok_or_else(|| {
                 format!(
@@ -57,7 +60,7 @@ impl zed::Extension for RsTransExtension {
         }
         let settings = LspSettings::for_worktree(SERVER_ID, worktree)
             .ok()
-            .and_then(|s| s.initialization_options.or(s.settings));
+            .and_then(|s| s.settings.or(s.initialization_options));
         Ok(settings)
     }
 

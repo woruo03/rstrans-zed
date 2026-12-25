@@ -1,12 +1,12 @@
 //! Tree-sitter extraction of comments and string literals.
 
-pub mod doc_store;
-pub mod error;
-pub mod filter;
-pub mod lexer_fallback;
-pub mod line_index;
-pub mod merge;
-pub mod ts_parser;
+mod doc_store;
+mod error;
+mod filter;
+mod lexer_fallback;
+mod line_index;
+mod merge;
+mod ts_parser;
 
 pub use doc_store::{DocStore, DocumentSnapshot, SyncOutcome};
 pub use error::ExtractError;
@@ -16,7 +16,7 @@ pub use line_index::LineIndex;
 pub use merge::{
     CommentBlock, CommentKind, CommentLineMeta, CommentLineRole, MergeLineComments, RawComment,
     StringSpan, block_comment_delimiters, line_comment_prefix, merge_comments,
-    merge_comments_with_options,
+    merge_comments_with_options, split_lines_all_eols,
 };
 pub use ts_parser::{ExtractedSpans, TsLanguage, extract_with_tree_sitter};
 

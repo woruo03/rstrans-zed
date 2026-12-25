@@ -87,11 +87,6 @@ pub trait TranslationProvider: Send + Sync + fmt::Debug {
     ) -> ProviderFuture<'a, Result<Vec<String>, EngineError>>;
 }
 
-/// Build a `reqwest::Client` using `rustls`, optional HTTP/HTTPS/SOCKS5 proxy, and timeout.
-pub fn build_http_client(proxy: Option<&str>, timeout_ms: u64) -> Result<Client, EngineError> {
-    build_http_client_inner(proxy, timeout_ms, ProxyPolicy::SystemDefault)
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum ProxyPolicy {
     SystemDefault,
@@ -432,18 +427,25 @@ enum HtmlCaptchaCheck {
     OnErrorOnly,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureUrl {
+    Yes,
+    No,
+}
+
 async fn send_checked_response(
     req: reqwest::RequestBuilder,
     cancel: &CancellationToken,
     captcha_check: HtmlCaptchaCheck,
-) -> Result<(reqwest::Url, String), EngineError> {
+    capture_url: CaptureUrl,
+) -> Result<(Option<reqwest::Url>, String), EngineError> {
     let response = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(EngineError::Cancelled),
         res = req.send() => res.map_err(map_reqwest_error)?,
     };
     let meta = extract_response_meta(&response);
-    let final_url = response.url().clone();
+    let final_url = (capture_url == CaptureUrl::Yes).then(|| response.url().clone());
     let body = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(EngineError::Cancelled),
@@ -459,7 +461,13 @@ pub(crate) async fn send_checked_text(
     req: reqwest::RequestBuilder,
     cancel: &CancellationToken,
 ) -> Result<String, EngineError> {
-    let (_, body) = send_checked_response(req, cancel, HtmlCaptchaCheck::OnSuccessAndError).await?;
+    let (_, body) = send_checked_response(
+        req,
+        cancel,
+        HtmlCaptchaCheck::OnSuccessAndError,
+        CaptureUrl::No,
+    )
+    .await?;
     Ok(body)
 }
 
@@ -470,7 +478,36 @@ pub(crate) async fn send_checked_text_with_url(
     req: reqwest::RequestBuilder,
     cancel: &CancellationToken,
 ) -> Result<(reqwest::Url, String), EngineError> {
-    send_checked_response(req, cancel, HtmlCaptchaCheck::OnErrorOnly).await
+    let (url, body) =
+        send_checked_response(req, cancel, HtmlCaptchaCheck::OnErrorOnly, CaptureUrl::Yes).await?;
+    let url = url.ok_or_else(|| {
+        EngineError::InvalidResponse("missing post-redirect URL on HTTP response".to_owned())
+    })?;
+    Ok((url, body))
+}
+
+/// Normalize `source_lang`, defaulting blank strings to `"auto"`.
+pub(crate) fn normalize_source_lang(source_lang: &str) -> &str {
+    let trimmed = source_lang.trim();
+    if trimmed.is_empty() { "auto" } else { trimmed }
+}
+
+/// Reject empty or whitespace-only translations returned for non-blank inputs.
+pub(crate) fn ensure_non_empty_translations(
+    provider: &str,
+    items: &[&str],
+    results: Vec<String>,
+) -> Result<Vec<String>, EngineError> {
+    if items
+        .iter()
+        .zip(&results)
+        .any(|(src, dst)| !src.trim().is_empty() && dst.trim().is_empty())
+    {
+        return Err(EngineError::InvalidResponse(format!(
+            "{provider} returned empty translation for non-empty input"
+        )));
+    }
+    Ok(results)
 }
 
 fn check_response(

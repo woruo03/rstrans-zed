@@ -282,3 +282,83 @@ async fn proxy_e2e_hot_reloads_hover_mode_and_cleans_up_on_did_close() {
 
     harness.finish().await;
 }
+
+#[tokio::test]
+async fn proxy_e2e_replace_mode_and_disabled_passthrough() {
+    use rstrans_protocol::config::HoverDisplayMode;
+
+    let replace_mock = MockServer::start().await;
+    mount_openai_translation(&replace_mock, "替换后的文档说明", 0).await;
+
+    let mut replace_cfg = mock_openai_config(format!("{}/v1", replace_mock.uri()));
+    replace_cfg.proxy.hover_content_mode = HoverDisplayMode::Replace;
+    let mut replace_harness = TestProxyHarness::spawn(replace_cfg);
+
+    let hover_req = json!({
+        "jsonrpc": "2.0", "id": 21, "method": "textDocument/hover",
+        "params": { "textDocument": { "uri": "file:///tmp/replace.rs" }, "position": { "line": 0, "character": 0 } }
+    });
+    replace_harness.send_from_zed(&hover_req).await;
+    assert_eq!(replace_harness.recv_at_server().await, hover_req);
+
+    let hover_resp = json!({
+        "jsonrpc": "2.0", "id": 21,
+        "result": {
+            "contents": {
+                "kind": "markdown",
+                "value": "```rust\nfn demo()\n```\n\n---\n\nOriginal prose sentence."
+            }
+        }
+    });
+    replace_harness.send_from_server(&hover_resp).await;
+    let patched = replace_harness.recv_at_zed().await;
+    let md = patched["result"]["contents"]["value"].as_str().expect("md");
+    assert!(
+        md.contains("fn demo()") && md.contains("替换后的文档说明"),
+        "Replace mode must keep code block and translation: {md}"
+    );
+    assert!(
+        !md.contains("Original prose sentence."),
+        "Replace mode must omit original English prose: {md}"
+    );
+    replace_harness.finish().await;
+
+    let disabled_mock = MockServer::start().await;
+    let mut disabled_cfg = mock_openai_config(format!("{}/v1", disabled_mock.uri()));
+    disabled_cfg.proxy.translate_hover = false;
+    disabled_cfg.proxy.translate_diagnostics = false;
+    let mut disabled_harness = TestProxyHarness::spawn(disabled_cfg);
+
+    let req2 = json!({
+        "jsonrpc": "2.0", "id": 22, "method": "textDocument/hover",
+        "params": { "textDocument": { "uri": "file:///tmp/off.rs" }, "position": { "line": 0, "character": 0 } }
+    });
+    disabled_harness.send_from_zed(&req2).await;
+    assert_eq!(disabled_harness.recv_at_server().await, req2);
+
+    let resp2 = json!({
+        "jsonrpc": "2.0", "id": 22,
+        "result": { "contents": { "kind": "markdown", "value": "Untouched hover." } }
+    });
+    disabled_harness.send_from_server(&resp2).await;
+    assert_eq!(disabled_harness.recv_at_zed().await, resp2);
+
+    let diag = json!({
+        "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+        "params": {
+            "uri": "file:///tmp/off.rs",
+            "diagnostics": [{ "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } }, "message": "raw diag" }]
+        }
+    });
+    disabled_harness.send_from_server(&diag).await;
+    assert_eq!(disabled_harness.recv_at_zed().await, diag);
+    assert!(
+        disabled_mock
+            .received_requests()
+            .await
+            .expect("reqs")
+            .is_empty(),
+        "disabled proxy must never contact upstream provider"
+    );
+    disabled_harness.finish().await;
+}

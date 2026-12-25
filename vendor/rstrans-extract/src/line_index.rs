@@ -84,7 +84,7 @@ impl LineIndex {
                 let mut utf16_rel = 0_u32;
                 for ch in line_slice.chars() {
                     let utf8_len = ch.len_utf8();
-                    let utf16_unit_len = u32::try_from(ch.len_utf16()).unwrap_or(1);
+                    let utf16_unit_len = if ch.len_utf16() == 2 { 2_u32 } else { 1_u32 };
                     if utf8_len > 1
                         && let (Ok(byte_start), Ok(byte_end)) =
                             (u32::try_from(byte_rel), u32::try_from(byte_rel + utf8_len))
@@ -273,14 +273,8 @@ impl LineIndex {
         }
         let prev = wide[idx - 1];
         let byte_end = usize::try_from(prev.byte_end).ok()?;
-        let ascii_after = match policy {
-            SurrogatePolicy::Clamp => {
-                usize::try_from(utf16_rel.saturating_sub(prev.utf16_end)).unwrap_or(0)
-            }
-            SurrogatePolicy::Strict => {
-                usize::try_from(utf16_rel.saturating_sub(prev.utf16_end)).ok()?
-            }
-        };
+        let ascii_after = usize::try_from(utf16_rel.saturating_sub(prev.utf16_end)).ok()?;
+        let _ = policy;
         Some(byte_end + ascii_after)
     }
 }

@@ -4,20 +4,16 @@ pub mod config;
 pub mod error;
 pub mod types;
 
-pub use config::{
-    BatchConfig, CacheConfig, CircuitBreakerConfig, ExtractConfig, GlossaryConfig,
-    HoverDisplayMode, LanguagesConfig, NetworkConfig, ProviderConfig, ProviderType,
-    RateLimitConfig, RuntimeConfig,
-};
-pub use error::ProtocolError;
-pub use types::{
-    CacheStatsResponse, CircuitBreakerStateKind, DocSyncParams, Position, ProviderStatus, Range,
-    StatusNotification,
-};
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::config::{
+        HoverDisplayMode, NetworkConfig, ProviderConfig, ProviderType, RuntimeConfig,
+    };
+    use crate::error::ProtocolError;
+    use crate::types::{
+        CacheStatsResponse, CircuitBreakerStateKind, DocSyncParams, Position, ProviderStatus,
+        Range, StatusNotification,
+    };
     use serde_json::json;
 
     const fn assert_send_sync<T: Send + Sync>() {}
@@ -113,6 +109,29 @@ mod tests {
             !format!("{bare_creds:?}").contains("pass"),
             "schemeless proxy with @ must redact credentials"
         );
+
+        for raw in [
+            "http://alice:p/ss@127.0.0.1:8080",
+            "http://alice:p?ss@127.0.0.1:8080",
+            "http://alice:p#ss@127.0.0.1:8080",
+        ] {
+            let cfg = NetworkConfig {
+                proxy: Some(raw.to_owned()),
+                timeout_ms: 5_000,
+            };
+            let formatted = format!("{cfg:?}");
+            assert!(
+                !formatted.contains("alice")
+                    && !formatted.contains("p/ss")
+                    && !formatted.contains("p?ss")
+                    && !formatted.contains("p#ss"),
+                "Debug must redact unencoded /, ?, # passwords: {formatted}"
+            );
+            assert!(
+                formatted.contains("http://[REDACTED]@127.0.0.1:8080"),
+                "Debug must preserve host after @: {formatted}"
+            );
+        }
     }
 
     #[test]
@@ -250,6 +269,34 @@ mod tests {
         assert!(
             serde_json::from_str::<HoverDisplayMode>(r#""originalOnly""#).is_err(),
             "removed originalOnly mode must be rejected"
+        );
+    }
+
+    #[test]
+    fn position_ordering_and_protocol_error_traits() {
+        let p1 = Position {
+            line: 0,
+            character: 5,
+        };
+        let p2 = Position {
+            line: 1,
+            character: 0,
+        };
+        let p3 = Position {
+            line: 1,
+            character: 3,
+        };
+        assert!(p1 < p2 && p2 < p3, "Position must order lexicographically");
+        let mut sorted = vec![p3, p1, p2];
+        sorted.sort();
+        assert_eq!(sorted, vec![p1, p2, p3]);
+
+        let err = ProtocolError::InvalidConfig("bad".to_owned());
+        let cloned = err.clone();
+        assert_eq!(err, cloned, "ProtocolError must implement Clone + Eq");
+        assert!(
+            err.to_string().contains("bad"),
+            "Display should preserve message: {err}"
         );
     }
 }

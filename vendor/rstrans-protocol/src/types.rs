@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use crate::config::ProviderType;
 
 /// Zero-based UTF-16 document position matching LSP conventions.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct Position {
     /// Zero-based line index.

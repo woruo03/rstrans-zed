@@ -1,6 +1,5 @@
 //! Quote-aware state-machine fallback lexer for languages without tree-sitter grammars.
 
-use crate::filter::strip_string_quotes_for_language;
 use crate::line_index::LineIndex;
 use crate::merge::{CommentKind, RawComment, StringSpan};
 use crate::ts_parser::ExtractedSpans;
@@ -40,8 +39,7 @@ enum NewlineBehavior {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EscapeStyle {
-    Backslash,
-    Backtick,
+    Prefix(u8),
     Doubled,
     None,
 }
@@ -120,6 +118,11 @@ impl LexerProfile {
         single_quote: SingleQuoteMode::Backslash,
         backtick_strings: BacktickMode::Enabled,
         ..Self::BASE
+    };
+
+    const C_STYLE_NO_BACKTICK: Self = Self {
+        backtick_strings: BacktickMode::Disabled,
+        ..Self::C_STYLE
     };
 
     fn for_language(language_id: &str) -> Self {
@@ -314,51 +317,35 @@ impl LexerProfile {
                 ..Self::BASE
             },
             "csharp" | "cs" => Self {
-                line_markers: &["///", "//!", "//"],
-                block_markers: &[("/**", "*/"), ("/*!", "*/"), ("/*", "*/")],
-                double_quote: DoubleQuoteMode::Backslash,
-                single_quote: SingleQuoteMode::Backslash,
                 triple_quotes: TripleQuoteConfig {
                     double: Some(TripleEscape::None),
                     single: None,
                 },
                 extra: ExtraSyntax::CSharpVerbatim,
-                ..Self::BASE
+                ..Self::C_STYLE_NO_BACKTICK
             },
             "kotlin" | "kt" | "scala" => Self {
-                line_markers: &["///", "//!", "//"],
-                block_markers: &[("/**", "*/"), ("/*!", "*/"), ("/*", "*/")],
                 nested_block: NestedBlockMode::Enabled,
-                double_quote: DoubleQuoteMode::Backslash,
-                single_quote: SingleQuoteMode::Backslash,
                 triple_quotes: TripleQuoteConfig {
                     double: Some(TripleEscape::None),
                     single: None,
                 },
-                ..Self::BASE
+                ..Self::C_STYLE_NO_BACKTICK
             },
             "swift" => Self {
-                line_markers: &["///", "//!", "//"],
-                block_markers: &[("/**", "*/"), ("/*!", "*/"), ("/*", "*/")],
                 nested_block: NestedBlockMode::Enabled,
-                double_quote: DoubleQuoteMode::Backslash,
-                single_quote: SingleQuoteMode::Backslash,
                 triple_quotes: TripleQuoteConfig {
                     double: Some(TripleEscape::Backslash),
                     single: None,
                 },
-                ..Self::BASE
+                ..Self::C_STYLE_NO_BACKTICK
             },
             "dart" | "groovy" => Self {
-                line_markers: &["///", "//!", "//"],
-                block_markers: &[("/**", "*/"), ("/*!", "*/"), ("/*", "*/")],
-                double_quote: DoubleQuoteMode::Backslash,
-                single_quote: SingleQuoteMode::Backslash,
                 triple_quotes: TripleQuoteConfig {
                     double: Some(TripleEscape::Backslash),
                     single: Some(TripleEscape::Backslash),
                 },
-                ..Self::BASE
+                ..Self::C_STYLE_NO_BACKTICK
             },
             // C-style default (scss, less, jsonc, etc.)
             _ => Self::C_STYLE,
@@ -435,7 +422,7 @@ pub fn extract_with_fallback(
             continue;
         }
 
-        // 7. Block comments (checked before line comments so Lua `--[[` beats `--`).
+        // 5. Block comments (checked before line comments).
         if let Some((open, close)) = match_block_open(text, pos, profile.block_markers) {
             let end = scan_block_comment_end(text, pos, open, close, profile.nested_block);
             push_block_comment(&mut comments, pos, end, open, close, text, line_index);
@@ -443,7 +430,7 @@ pub fn extract_with_fallback(
             continue;
         }
 
-        // 8. Line comments.
+        // 6. Line comments.
         if let Some(marker) = match_line_marker(text, pos, &profile) {
             let mut end = pos + marker.len();
             while end < len && !matches!(bytes[end], b'\n' | b'\r') {
@@ -595,15 +582,7 @@ fn scan_long_bracket_end(text: &str, content_start: usize, eq_count: usize) -> O
     None
 }
 
-fn format_long_bracket_close(eq_count: usize) -> String {
-    let mut close = String::with_capacity(eq_count + 2);
-    close.push(']');
-    for _ in 0..eq_count {
-        close.push('=');
-    }
-    close.push(']');
-    close
-}
+use crate::merge::format_long_bracket_close;
 
 fn scan_block_comment_end(
     text: &str,
@@ -682,8 +661,8 @@ fn try_scan_string(bytes: &[u8], pos: usize, profile: &LexerProfile) -> Option<u
     let ch = bytes[pos];
     if ch == b'"' {
         let escape = match profile.double_quote {
-            DoubleQuoteMode::BacktickEscape => EscapeStyle::Backtick,
-            DoubleQuoteMode::Backslash => EscapeStyle::Backslash,
+            DoubleQuoteMode::BacktickEscape => EscapeStyle::Prefix(b'`'),
+            DoubleQuoteMode::Backslash => EscapeStyle::Prefix(b'\\'),
             DoubleQuoteMode::Disabled => return None,
         };
         return scan_delimited_string(
@@ -697,14 +676,14 @@ fn try_scan_string(bytes: &[u8], pos: usize, profile: &LexerProfile) -> Option<u
     if ch == b'\'' {
         if profile.single_quote_boundary == SingleQuoteBoundary::NotAfterWordChar
             && pos > 0
-            && (bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_')
+            && (bytes[pos - 1].is_ascii_alphanumeric() || matches!(bytes[pos - 1], b'_' | b'\''))
         {
             return None;
         }
         let escape = match profile.single_quote {
             SingleQuoteMode::Doubled => EscapeStyle::Doubled,
             SingleQuoteMode::Literal => EscapeStyle::None,
-            SingleQuoteMode::Backslash => EscapeStyle::Backslash,
+            SingleQuoteMode::Backslash => EscapeStyle::Prefix(b'\\'),
             SingleQuoteMode::Disabled => return None,
         };
         return scan_delimited_string(
@@ -720,7 +699,7 @@ fn try_scan_string(bytes: &[u8], pos: usize, profile: &LexerProfile) -> Option<u
             bytes,
             pos,
             b'`',
-            EscapeStyle::Backslash,
+            EscapeStyle::Prefix(b'\\'),
             NewlineBehavior::AllowMultiline,
         );
     }
@@ -741,15 +720,7 @@ fn scan_delimited_string(
             return None;
         }
         match escape {
-            EscapeStyle::Backslash if b == b'\\' => {
-                if bytes.get(pos + 1..pos + 3) == Some(b"\r\n") {
-                    pos += 3;
-                } else {
-                    pos = (pos + 2).min(bytes.len());
-                }
-                continue;
-            }
-            EscapeStyle::Backtick if b == b'`' => {
+            EscapeStyle::Prefix(esc) if b == esc => {
                 if bytes.get(pos + 1..pos + 3) == Some(b"\r\n") {
                     pos += 3;
                 } else {
@@ -781,8 +752,8 @@ fn match_block_open<'a>(
     let rest = &text[pos..];
     for &(open, close) in markers {
         if rest.starts_with(open) {
-            // Avoid matching empty `/**/` as `open = "/**"`, which would miss `*/` and eat to EOF.
-            if open == "/**" && rest.starts_with("/**/") {
+            // Avoid matching empty `/**/` or banner `/***` as `open = "/**"`.
+            if open == "/**" && (rest.starts_with("/**/") || rest.starts_with("/***")) {
                 continue;
             }
             return Some((open, close));
@@ -799,8 +770,9 @@ fn match_line_marker(text: &str, pos: usize, profile: &LexerProfile) -> Option<&
                 continue;
             }
             if marker == "#" && profile.hash_boundary == HashBoundary::LineStartOrSpace {
-                let valid =
-                    pos == 0 || matches!(text.as_bytes()[pos - 1], b' ' | b'\t' | b'\n' | b'\r');
+                let valid = pos == 0
+                    || (pos == '\u{FEFF}'.len_utf8() && text.starts_with('\u{FEFF}'))
+                    || matches!(text.as_bytes()[pos - 1], b' ' | b'\t' | b'\n' | b'\r');
                 if !valid {
                     continue;
                 }
@@ -818,13 +790,8 @@ fn push_string(
     language_id: &str,
     line_index: &LineIndex,
 ) {
-    if let Some(raw) = text.get(byte_range.start..byte_range.end) {
-        strings.push(StringSpan {
-            range: line_index.byte_range_to_range(byte_range.start..byte_range.end),
-            content: strip_string_quotes_for_language(raw, language_id).to_owned(),
-            raw_text: raw.to_owned(),
-            byte_range,
-        });
+    if let Some(span) = StringSpan::from_byte_range(byte_range, text, language_id, line_index) {
+        strings.push(span);
     }
 }
 
@@ -1129,6 +1096,14 @@ mod tests {
         let l_ext = extract_with_fallback("lua", lua, &l_idx);
         assert_eq!(l_ext.strings.len(), 2, "both lua long-bracket strings");
         assert_eq!(
+            l_ext.strings[0].content, " -- not comment ",
+            "lua leveled long brackets stripped"
+        );
+        assert_eq!(
+            l_ext.strings[1].content, " also ] not end ",
+            "lua double brackets stripped"
+        );
+        assert_eq!(
             l_ext.comments.len(),
             2,
             "leveled block + trailing line comment: {:?}",
@@ -1240,5 +1215,33 @@ mod tests {
             "YAML apostrophes must not swallow comment"
         );
         assert_eq!(yaml_ext.comments[0].text, "# comment isn't lost");
+    }
+
+    #[test]
+    fn handles_bom_line0_hash_comment_and_haskell_multi_prime() {
+        let bom_yaml = "\u{FEFF}# header comment\nkey: value\n";
+        let y_ext = extract_with_fallback("yaml", bom_yaml, &LineIndex::new(bom_yaml));
+        assert_eq!(y_ext.comments.len(), 1, "BOM line-0 hash comment extracted");
+        assert_eq!(y_ext.comments[0].text, "# header comment");
+
+        let hs = "let x'' = ' ' -- comment 'z'\n";
+        let h_ext = extract_with_fallback("haskell", hs, &LineIndex::new(hs));
+        assert_eq!(
+            h_ext.comments.len(),
+            1,
+            "multi-prime identifier must not swallow comment"
+        );
+        assert_eq!(h_ext.comments[0].text, "-- comment 'z'");
+
+        let banner = "/*** banner\n * body\n */\n";
+        let b_ext = extract_with_fallback("kotlin", banner, &LineIndex::new(banner));
+        assert_eq!(
+            b_ext.comments[0].kind,
+            CommentKind::Block {
+                open: "/*".to_owned(),
+                close: "*/".to_owned(),
+            },
+            "/*** banner classified as plain /* matching merge.rs"
+        );
     }
 }

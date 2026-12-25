@@ -322,28 +322,7 @@ fn build_string_span(
     text: &str,
     line_index: &LineIndex,
 ) -> Option<StringSpan> {
-    let raw = text.get(byte_range.start..byte_range.end)?;
-    if raw.is_empty() {
-        return None;
-    }
-    let content =
-        crate::filter::strip_string_quotes_for_language(raw, language_id_hint(language)).to_owned();
-    let range = line_index.byte_range_to_range(byte_range.start..byte_range.end);
-    Some(StringSpan {
-        byte_range,
-        range,
-        raw_text: raw.to_owned(),
-        content,
-    })
-}
-
-const fn language_id_hint(language: TsLanguage) -> &'static str {
-    match language {
-        TsLanguage::Python => "python",
-        TsLanguage::Cpp => "cpp",
-        TsLanguage::Rust => "rust",
-        _ => "",
-    }
+    StringSpan::from_byte_range(byte_range, text, language.name(), line_index)
 }
 
 #[cfg(test)]
@@ -604,5 +583,42 @@ mod tests {
             "comment inside Bash translated_string command substitution collected: {:?}",
             sh_tr_ext.comments
         );
+    }
+
+    #[test]
+    fn extracts_raw_strings_across_rust_cpp_go_and_python() {
+        let cases = [
+            (
+                TsLanguage::Rust,
+                "let s = r#\"Failed to parse config\"#;",
+                "Failed to parse config",
+            ),
+            (
+                TsLanguage::Cpp,
+                "auto s = R\"delim(Connection reset by peer)delim\";",
+                "Connection reset by peer",
+            ),
+            (
+                TsLanguage::Go,
+                "package p\nvar s = `Failed to read response`",
+                "Failed to read response",
+            ),
+            (
+                TsLanguage::Python,
+                "s = R\"(Preserve outer parens)\"",
+                "(Preserve outer parens)",
+            ),
+        ];
+
+        for (lang, src, expected) in cases {
+            let idx = LineIndex::new(src);
+            let extracted = extract_with_tree_sitter(lang, src, &idx)
+                .unwrap_or_else(|e| panic!("parse failed for {lang:?}: {e}"));
+            assert!(
+                extracted.strings.iter().any(|s| s.content == expected),
+                "{lang:?}: expected string content {expected:?}, got {:?}",
+                extracted.strings
+            );
+        }
     }
 }

@@ -21,9 +21,8 @@ static PATH_RE: LazyLock<Regex> =
 static IDENT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_.:/\-]*$").expect("valid"));
 
-static TEMPLATE_INTERP_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*(?:\$\{[^}]+\}|\{\{[^}]+\}\}|[%#]\{[^}]+\})\s*$").expect("valid")
-});
+static TEMPLATE_INTERP_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:\$\{[^}]+\}|\{\{[^}]+\}\}|[%#]\{[^}]+\})$").expect("valid"));
 
 /// Strip outer string literal delimiters (quotes, backticks, triple quotes, and
 /// language prefixes such as Rust `r#"..."#`, C++ `R"(...)"`, or Python `f"""..."""`).
@@ -39,14 +38,20 @@ pub fn strip_string_quotes_for_language<'a>(raw: &'a str, language_id: &str) -> 
         return "";
     }
 
+    if language_id.trim().eq_ignore_ascii_case("lua")
+        && let Some(content) = strip_lua_long_brackets(trimmed)
+    {
+        return content;
+    }
+
     if !is_python_language(language_id) {
         // C++ raw strings: R"delim(...)delim", u8R"(...)", LR"(...)", uR"(...)", UR"(...)"
-        if let Some((_, _, content)) = parse_cpp_raw_string(trimmed) {
+        if let Some(content) = parse_cpp_raw_string(trimmed) {
             return content;
         }
 
         // Rust raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#
-        if let Some((_, _, content)) = parse_rust_raw_string(trimmed) {
+        if let Some(content) = parse_rust_raw_string(trimmed) {
             return content;
         }
     }
@@ -66,12 +71,23 @@ pub fn strip_string_quotes_for_language<'a>(raw: &'a str, language_id: &str) -> 
     trimmed
 }
 
+fn strip_lua_long_brackets(trimmed: &str) -> Option<&str> {
+    let after_open_bracket = trimmed.strip_prefix('[')?;
+    let eq_count = after_open_bracket
+        .bytes()
+        .take_while(|&b| b == b'=')
+        .count();
+    let after_open = after_open_bracket.get(eq_count..)?.strip_prefix('[')?;
+    let close = crate::merge::format_long_bracket_close(eq_count);
+    after_open.strip_suffix(close.as_str())
+}
+
 fn is_python_language(language_id: &str) -> bool {
     let trimmed = language_id.trim();
     trimmed.eq_ignore_ascii_case("python") || trimmed.eq_ignore_ascii_case("py")
 }
 
-fn parse_cpp_raw_string(trimmed: &str) -> Option<(&str, &str, &str)> {
+fn parse_cpp_raw_string(trimmed: &str) -> Option<&str> {
     let prefix_len = if trimmed.starts_with("u8R\"") {
         2
     } else if trimmed.starts_with("LR\"")
@@ -84,7 +100,6 @@ fn parse_cpp_raw_string(trimmed: &str) -> Option<(&str, &str, &str)> {
     } else {
         return None;
     };
-    let prefix_tag = &trimmed[..prefix_len];
     let after_open = &trimmed[prefix_len + 2..];
     let paren_idx = after_open.find('(')?;
     let delim = &after_open[..paren_idx];
@@ -96,11 +111,10 @@ fn parse_cpp_raw_string(trimmed: &str) -> Option<(&str, &str, &str)> {
         return None;
     }
     let body_and_close = &after_open[paren_idx + 1..];
-    let content = body_and_close
+    body_and_close
         .strip_suffix('"')?
         .strip_suffix(delim)?
-        .strip_suffix(')')?;
-    Some((prefix_tag, delim, content))
+        .strip_suffix(')')
 }
 
 fn is_python_raw_triple_quote(after_hashes: &str) -> bool {
@@ -109,15 +123,11 @@ fn is_python_raw_triple_quote(after_hashes: &str) -> bool {
             || (after_hashes.starts_with("'''") && after_hashes.ends_with("'''")))
 }
 
-fn parse_rust_raw_string(trimmed: &str) -> Option<(&str, usize, &str)> {
-    let (prefix_tag, rest) = if let Some(after) = trimmed.strip_prefix("br") {
-        ("br", after)
-    } else if let Some(after) = trimmed.strip_prefix("cr") {
-        ("cr", after)
-    } else {
-        let after = trimmed.strip_prefix('r')?;
-        ("r", after)
-    };
+fn parse_rust_raw_string(trimmed: &str) -> Option<&str> {
+    let rest = trimmed
+        .strip_prefix("br")
+        .or_else(|| trimmed.strip_prefix("cr"))
+        .or_else(|| trimmed.strip_prefix('r'))?;
     let hashes = rest.bytes().take_while(|&b| b == b'#').count();
     let after_hashes = &rest[hashes..];
     // Leave Python raw triple-quoted strings (r"""...""" / br"""...""" / r'''...''') to triple-quote handling.
@@ -126,9 +136,7 @@ fn parse_rust_raw_string(trimmed: &str) -> Option<(&str, usize, &str)> {
     }
     let inner = after_hashes.strip_prefix('"')?;
     let suffix = &rest[..hashes];
-    let without_suffix = inner.strip_suffix(suffix)?;
-    let content = without_suffix.strip_suffix('"')?;
-    Some((prefix_tag, hashes, content))
+    inner.strip_suffix(suffix)?.strip_suffix('"')
 }
 
 fn literal_prefix_len(s: &str) -> usize {
@@ -214,12 +222,15 @@ pub fn is_meaningful_content(content: &str) -> bool {
         ScriptKind::NonCjk
     };
 
+    if TEMPLATE_INTERP_RE.is_match(content) {
+        return false;
+    }
+
     if !has_whitespace {
         if URL_RE.is_match(content)
             || UUID_RE.is_match(content)
             || HEX_RE.is_match(content)
             || PATH_RE.is_match(content)
-            || TEMPLATE_INTERP_RE.is_match(content)
         {
             return false;
         }
@@ -255,13 +266,6 @@ fn looks_like_multi_slash_path(content: &str, script: ScriptKind) -> bool {
     if script == ScriptKind::NonCjk || content.contains('\\') {
         return true;
     }
-    if content.starts_with('/')
-        || content.starts_with("./")
-        || content.starts_with("../")
-        || content.starts_with("~/")
-    {
-        return true;
-    }
     // Treat trailing ASCII file extension (e.g. "docs/中文/readme.md") as a path.
     content
         .rsplit('/')
@@ -281,7 +285,7 @@ fn is_ellipsis_prose(content: &str) -> bool {
         .is_some_and(|stem| stem.chars().count() >= 2 && stem.chars().all(char::is_alphabetic))
 }
 
-pub(crate) fn is_cjk(ch: char) -> bool {
+fn is_cjk(ch: char) -> bool {
     matches!(
         ch,
         '\u{3040}'..='\u{30FF}' // Hiragana & Katakana
@@ -440,6 +444,23 @@ mod tests {
             "pure template interpolation rejected"
         );
         assert!(
+            !is_meaningful_content("{{ user.name }}"),
+            "spaced template interpolation rejected"
+        );
+        assert!(
+            !is_meaningful_content("${ a + b }"),
+            "spaced dollar-brace interpolation rejected"
+        );
+        assert!(
+            !is_meaningful_content(strip_string_quotes_for_language("[[plain_ident]]", "lua")),
+            "lua long-bracket identifier rejected after delimiter stripping"
+        );
+        assert_eq!(
+            strip_string_quotes_for_language("[=[hello world]=]", "lua"),
+            "hello world",
+            "lua leveled long-bracket stripped"
+        );
+        assert!(
             !is_meaningful_content(strip_string_quotes("\"https://example.com/文档\"")),
             "CJK URL rejected"
         );
@@ -454,6 +475,53 @@ mod tests {
         assert!(
             !is_meaningful_content(strip_string_quotes("\"a\"")),
             "single-char ASCII still rejected"
+        );
+    }
+
+    #[test]
+    fn strips_cpp_and_rust_raw_delimiters_and_rejects_malformed_brackets() {
+        for (raw, expected) in [
+            (r#"R"TAG(hello (world))TAG""#, "hello (world)"),
+            (r#"u8R"(utf8 text)""#, "utf8 text"),
+            (r#"LR"(wide text)""#, "wide text"),
+            (r#"uR"(u16 text)""#, "u16 text"),
+            (r#"UR"(u32 text)""#, "u32 text"),
+        ] {
+            assert_eq!(
+                strip_string_quotes_for_language(raw, "cpp"),
+                expected,
+                "C++ raw string should strip cleanly: {raw}"
+            );
+        }
+
+        for invalid in [
+            r#"R"12345678901234567(hi)12345678901234567""#,
+            r#"R"a b(hi)a b""#,
+            r#"R"a\b(hi)a\b""#,
+        ] {
+            assert_eq!(
+                parse_cpp_raw_string(invalid),
+                None,
+                "invalid C++ raw delimiter must be rejected by parse_cpp_raw_string: {invalid}"
+            );
+        }
+
+        assert_eq!(strip_string_quotes("cr#\"c raw\"#"), "c raw");
+        assert_eq!(strip_string_quotes("br#\"byte raw\"#"), "byte raw");
+        assert_eq!(strip_string_quotes("r\"plain raw\""), "plain raw");
+
+        assert_eq!(
+            strip_string_quotes_for_language("[[unclosed", "lua"),
+            "[[unclosed"
+        );
+        assert_eq!(
+            strip_string_quotes_for_language("[=[mismatch]]", "lua"),
+            "[=[mismatch]]"
+        );
+
+        assert!(
+            !is_meaningful_content("文档\\说明\\readme"),
+            "backslash-separated CJK path must be rejected"
         );
     }
 }

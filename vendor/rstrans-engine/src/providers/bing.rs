@@ -121,6 +121,50 @@ pub struct BingProvider {
     backend: BingBackend,
 }
 
+async fn get_cached_auth<T: Clone>(
+    cache: &Mutex<Option<T>>,
+    cancel: &CancellationToken,
+    is_fresh: impl Fn(&T) -> bool,
+    fetch: impl std::future::Future<Output = Result<T, EngineError>>,
+) -> Result<T, EngineError> {
+    let mut guard = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(EngineError::Cancelled),
+        g = cache.lock() => g,
+    };
+    if let Some(cached) = guard.as_ref()
+        && is_fresh(cached)
+    {
+        return Ok(cached.clone());
+    }
+    let fresh = fetch.await?;
+    *guard = Some(fresh.clone());
+    Ok(fresh)
+}
+
+async fn refresh_cached_auth_after_401<T: Clone>(
+    cache: &Mutex<Option<T>>,
+    cancel: &CancellationToken,
+    is_fresh_replacement: impl Fn(&T) -> bool,
+    fetch: impl std::future::Future<Output = Result<T, EngineError>>,
+) -> Result<T, EngineError> {
+    let mut guard = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(EngineError::Cancelled),
+        g = cache.lock() => g,
+    };
+    if let Some(cached) = guard.as_ref()
+        && is_fresh_replacement(cached)
+    {
+        return Ok(cached.clone());
+    }
+    // Clear dead token BEFORE fetching so a failed refresh never leaves it cached.
+    *guard = None;
+    let fresh = fetch.await?;
+    *guard = Some(fresh.clone());
+    Ok(fresh)
+}
+
 impl BingProvider {
     /// Construct a [`BingProvider`] using the live Bing Web Translator (`ttranslatev3`) endpoint.
     pub fn new(id: String, proxy: Option<&str>, timeout_ms: u64) -> Result<Self, EngineError> {
@@ -174,19 +218,17 @@ impl BingProvider {
         auth_cache: &Mutex<Option<Arc<CachedWebAuth>>>,
         cancel: &CancellationToken,
     ) -> Result<Arc<CachedWebAuth>, EngineError> {
-        let mut guard = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Cancelled),
-            g = auth_cache.lock() => g,
-        };
-        if let Some(cached) = guard.as_ref()
-            && Instant::now() < cached.expires_at
-        {
-            return Ok(Arc::clone(cached));
-        }
-        let fresh = Arc::new(self.fetch_web_auth_locked(translator_url, cancel).await?);
-        *guard = Some(Arc::clone(&fresh));
-        Ok(fresh)
+        get_cached_auth(
+            auth_cache,
+            cancel,
+            |cached| Instant::now() < cached.expires_at,
+            async {
+                Ok(Arc::new(
+                    self.fetch_web_auth_locked(translator_url, cancel).await?,
+                ))
+            },
+        )
+        .await
     }
 
     async fn refresh_web_auth_after_401(
@@ -196,22 +238,17 @@ impl BingProvider {
         stale_token: &str,
         cancel: &CancellationToken,
     ) -> Result<Arc<CachedWebAuth>, EngineError> {
-        let mut guard = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Cancelled),
-            g = auth_cache.lock() => g,
-        };
-        if let Some(cached) = guard.as_ref()
-            && cached.token != stale_token
-            && Instant::now() < cached.expires_at
-        {
-            return Ok(Arc::clone(cached));
-        }
-        // Clear dead token BEFORE fetching so a failed refresh never leaves it cached.
-        *guard = None;
-        let fresh = Arc::new(self.fetch_web_auth_locked(translator_url, cancel).await?);
-        *guard = Some(Arc::clone(&fresh));
-        Ok(fresh)
+        refresh_cached_auth_after_401(
+            auth_cache,
+            cancel,
+            |cached| cached.token != stale_token && Instant::now() < cached.expires_at,
+            async {
+                Ok(Arc::new(
+                    self.fetch_web_auth_locked(translator_url, cancel).await?,
+                ))
+            },
+        )
+        .await
     }
 
     async fn fetch_web_auth_locked(
@@ -306,20 +343,14 @@ impl BingProvider {
         jwt_cache: &Mutex<Option<CachedJwt>>,
         cancel: &CancellationToken,
     ) -> Result<Arc<str>, EngineError> {
-        let mut guard = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Cancelled),
-            g = jwt_cache.lock() => g,
-        };
-        if let Some(cached) = guard.as_ref()
-            && Instant::now() < cached.expires_at
-        {
-            return Ok(Arc::clone(&cached.token));
-        }
-        let fresh = self.fetch_jwt_locked(auth_url, cancel).await?;
-        let tok = Arc::clone(&fresh.token);
-        *guard = Some(fresh);
-        Ok(tok)
+        let cached = get_cached_auth(
+            jwt_cache,
+            cancel,
+            |c| Instant::now() < c.expires_at,
+            self.fetch_jwt_locked(auth_url, cancel),
+        )
+        .await?;
+        Ok(cached.token)
     }
 
     /// Refresh JWT strictly once if the cached token still equals `stale_token`.
@@ -330,24 +361,14 @@ impl BingProvider {
         stale_token: &str,
         cancel: &CancellationToken,
     ) -> Result<Arc<str>, EngineError> {
-        let mut guard = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(EngineError::Cancelled),
-            g = jwt_cache.lock() => g,
-        };
-        if let Some(cached) = guard.as_ref()
-            && cached.token.as_ref() != stale_token
-            && Instant::now() < cached.expires_at
-        {
-            // Another concurrent caller already refreshed the token.
-            return Ok(Arc::clone(&cached.token));
-        }
-        // Clear dead JWT BEFORE fetching so a failed refresh never leaves it cached.
-        *guard = None;
-        let fresh = self.fetch_jwt_locked(auth_url, cancel).await?;
-        let tok = Arc::clone(&fresh.token);
-        *guard = Some(fresh);
-        Ok(tok)
+        let cached = refresh_cached_auth_after_401(
+            jwt_cache,
+            cancel,
+            |c| c.token.as_ref() != stale_token && Instant::now() < c.expires_at,
+            self.fetch_jwt_locked(auth_url, cancel),
+        )
+        .await?;
+        Ok(cached.token)
     }
 
     async fn fetch_jwt_locked(
@@ -635,14 +656,14 @@ fn parse_bing_web_response(body: &str) -> Result<String, EngineError> {
             return match code {
                 205 | 401 => Err(EngineError::Unauthorized401),
                 403 => Err(EngineError::QuotaForbidden403),
-                400 | 408 | 500 | 503 => {
+                429 => Err(EngineError::RateLimited429 { retry_after: None }),
+                400..=599 => {
                     let status = u16::try_from(code).unwrap_or(500);
                     Err(EngineError::HttpStatus {
                         status,
                         body: truncate_body(body),
                     })
                 }
-                429 => Err(EngineError::RateLimited429 { retry_after: None }),
                 other => Err(EngineError::InvalidResponse(format!(
                     "bing ttranslatev3 error statusCode {other}"
                 ))),
@@ -1022,6 +1043,26 @@ mod tests {
             url_origin(&u2).as_deref(),
             Some("http://127.0.0.1:8080"),
             "custom-port URL origin should include port"
+        );
+    }
+
+    #[test]
+    fn parse_bing_web_response_maps_4xx_and_5xx_to_http_status() {
+        let err_413 = parse_bing_web_response(r#"{"statusCode":413,"errorMessage":"too large"}"#)
+            .expect_err("413 must return Err");
+        assert!(
+            matches!(err_413, EngineError::HttpStatus { status: 413, .. }),
+            "expected HttpStatus 413, got {err_413:?}"
+        );
+        assert!(
+            err_413.trips_circuit().is_none(),
+            "client-side 413 must not trip circuit breaker"
+        );
+
+        let err_502 = parse_bing_web_response(r#"{"statusCode":502}"#).expect_err("502 must error");
+        assert!(
+            matches!(err_502, EngineError::HttpStatus { status: 502, .. }),
+            "expected HttpStatus 502, got {err_502:?}"
         );
     }
 }

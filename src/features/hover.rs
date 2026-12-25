@@ -21,7 +21,7 @@ enum HoverTarget {
 
 /// Translate the comment block or meaningful string literal at the hover position.
 ///
-/// Returns `Ok(None)` on ordinary code symbols so native language servers (`rust-analyzer`,
+/// Returns `None` on ordinary code symbols so native language servers (`rust-analyzer`,
 /// `clangd`, `gopls`) remain completely unobstructed.
 pub async fn handle_hover(
     params: &HoverParams,
@@ -440,6 +440,111 @@ mod tests {
         assert_eq!(
             mc.value, "第一行。  \n@throw away 第二行",
             "string literal hover must preserve line breaks and keep @throw away verbatim"
+        );
+    }
+
+    #[tokio::test]
+    async fn hover_modes_prepend_replace_disabled_strings_and_provider_error() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "前置译文" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (engine, mut cfg) = make_engine(format!("{}/v1", mock.uri()));
+        cfg.hover.enabled = true;
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/hover_modes.rs";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "// Original comment\nlet msg = \"Meaningful error text\";\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        cfg.hover.content_mode = HoverDisplayMode::PrependAbove;
+        let p = handle_hover(
+            &hover_params(uri, 0, 5),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("prepend hover");
+        let HoverContents::Markup(mc) = p.contents else {
+            panic!("expected markup")
+        };
+        assert!(mc.value.starts_with("前置译文") && mc.value.ends_with("Original comment"));
+
+        cfg.hover.content_mode = HoverDisplayMode::Replace;
+        let r = handle_hover(
+            &hover_params(uri, 0, 5),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("replace hover");
+        let HoverContents::Markup(rc) = r.contents else {
+            panic!("expected markup")
+        };
+        assert_eq!(rc.value, "前置译文");
+
+        cfg.hover.translate_strings = false;
+        assert!(
+            handle_hover(
+                &hover_params(uri, 1, 14),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new()
+            )
+            .await
+            .is_none()
+        );
+        assert!(
+            handle_hover(
+                &hover_params("file:///tmp/unopened.rs", 0, 0),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .is_none()
+        );
+
+        mock.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&mock)
+            .await;
+        docs.open(
+            uri.to_owned(),
+            2,
+            "rust".to_owned(),
+            "// Brand new uncached failure comment\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        assert!(
+            handle_hover(
+                &hover_params(uri, 0, 5),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new()
+            )
+            .await
+            .is_none()
         );
     }
 }

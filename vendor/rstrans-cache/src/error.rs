@@ -34,6 +34,7 @@ pub enum CacheError {
 
 impl CacheError {
     /// Return `true` when this error indicates a corrupt or non-SQLite database file.
+    #[must_use]
     pub fn is_corrupt_database(&self) -> bool {
         let Self::Sqlite(err) = self else {
             return false;
@@ -49,5 +50,44 @@ impl CacheError {
             || msg.contains("malformed")
             || msg.contains("corrupt")
             || msg.contains("file is encrypted")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_corrupt_database_classifies_sqlite_codes_and_non_corrupt_errors() {
+        let corrupt = CacheError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            None,
+        ));
+        assert!(
+            corrupt.is_corrupt_database(),
+            "SQLITE_CORRUPT must be detected"
+        );
+
+        let notadb = CacheError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_NOTADB),
+            None,
+        ));
+        assert!(
+            notadb.is_corrupt_database(),
+            "SQLITE_NOTADB must be detected"
+        );
+
+        let busy = CacheError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        ));
+        assert!(
+            !busy.is_corrupt_database(),
+            "SQLITE_BUSY must not be treated as corrupt"
+        );
+        assert!(
+            !CacheError::WorkerClosed.is_corrupt_database(),
+            "non-SQLite error must not be treated as corrupt"
+        );
     }
 }

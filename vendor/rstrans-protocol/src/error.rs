@@ -4,7 +4,7 @@ use thiserror::Error;
 
 /// Errors produced when validating `rstrans` configuration.
 #[non_exhaustive]
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ProtocolError {
     /// Configuration payload failed validation.
     #[error("invalid config: {0}")]

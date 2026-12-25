@@ -64,7 +64,7 @@ pub enum Transition {
 
 /// Typed 3-state circuit breaker machine.
 #[derive(Debug, Clone)]
-pub enum CircuitState {
+enum CircuitState {
     /// Normal operation; requests pass through.
     Closed {
         /// Consecutive transient failures observed so far.
@@ -94,7 +94,7 @@ pub enum CircuitState {
 
 impl CircuitState {
     /// Return the protocol-facing state kind enum.
-    pub fn kind(&self) -> CircuitBreakerStateKind {
+    fn kind(&self) -> CircuitBreakerStateKind {
         match self {
             Self::Closed { .. } => CircuitBreakerStateKind::Closed,
             Self::Open { .. } => CircuitBreakerStateKind::Open,
@@ -388,11 +388,6 @@ pub struct CircuitBreaker {
 }
 
 impl CircuitBreaker {
-    /// Create a new breaker using [`SystemClock`].
-    pub fn new(config: CircuitBreakerConfig) -> Self {
-        Self::with_clock(config, Arc::new(SystemClock))
-    }
-
     /// Create a new breaker using an injectable [`Clock`].
     pub fn with_clock(config: CircuitBreakerConfig, clock: Arc<dyn Clock>) -> Self {
         Self {
@@ -469,12 +464,6 @@ impl CircuitBreaker {
         }
     }
 
-    /// Record a successful call, resetting the breaker to `Closed`.
-    pub fn record_success(&self) -> Transition {
-        let mut inner = lock_circuit(&self.inner);
-        inner.apply_success()
-    }
-
     fn record_success_with_epoch(&self, epoch: u64) -> Transition {
         let mut inner = lock_circuit(&self.inner);
         if inner.epoch != epoch {
@@ -486,16 +475,6 @@ impl CircuitBreaker {
     /// Record a failed call with the classified [`TripReason`] and optional `Retry-After`.
     pub fn record_failure(&self, reason: TripReason, retry_after: Option<Duration>) -> Transition {
         self.record_failure_inner(reason, retry_after, None, None)
-    }
-
-    /// Record a failed call and store a human-readable diagnostic message for status output.
-    pub fn record_failure_with_message(
-        &self,
-        reason: TripReason,
-        retry_after: Option<Duration>,
-        message: String,
-    ) -> Transition {
-        self.record_failure_inner(reason, retry_after, Some(message), None)
     }
 
     fn record_failure_inner(
@@ -547,9 +526,19 @@ impl CircuitBreaker {
         inner.state.kind()
     }
 
-    /// Return seconds remaining until the next probe attempt if currently cooling down.
+    /// Return seconds remaining until the next probe attempt if currently cooling down
+    /// or while a `HalfOpen` probe is in flight.
     pub fn retry_after_secs(&self) -> Option<u64> {
         let inner = lock_circuit(&self.inner);
+        if matches!(
+            inner.state,
+            CircuitState::HalfOpen {
+                probe_in_flight: true,
+                ..
+            }
+        ) {
+            return Some(1);
+        }
         inner.remaining_open_secs()
     }
 

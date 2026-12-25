@@ -108,10 +108,31 @@ pub struct StringSpan {
     pub content: String,
 }
 
+impl StringSpan {
+    pub(crate) fn from_byte_range(
+        byte_range: ByteRange<usize>,
+        text: &str,
+        language_id: &str,
+        line_index: &LineIndex,
+    ) -> Option<Self> {
+        let raw = text.get(byte_range.start..byte_range.end)?;
+        if raw.is_empty() {
+            return None;
+        }
+        let content = crate::filter::strip_string_quotes_for_language(raw, language_id).to_owned();
+        let range = line_index.byte_range_to_range(byte_range.start..byte_range.end);
+        Some(Self {
+            byte_range,
+            range,
+            raw_text: raw.to_owned(),
+            content,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PendingLine<'a> {
-    start_line: u32,
-    end_line: u32,
+    line: u32,
     byte_end: usize,
     indent: String,
     prefix: String,
@@ -153,42 +174,34 @@ pub fn merge_comments_with_options(
     let mut group: Vec<PendingLine<'_>> = Vec::new();
 
     for raw in raw_comments {
-        match &raw.kind {
-            CommentKind::Line { prefix } if raw.start_line == raw.end_line => {
-                let pending = build_pending_line(
-                    raw.byte_range,
-                    raw.start_line,
-                    raw.end_line,
-                    prefix.clone(),
-                    text,
-                    line_index,
-                );
-                let can_merge = match (merge_adjacent, group.last()) {
-                    (MergeLineComments::Enabled, Some(prev)) => {
-                        prev.placement == LinePlacement::FullLine
-                            && pending.placement == LinePlacement::FullLine
-                            && prev.end_line.checked_add(1) == Some(pending.start_line)
-                            && pending.indent == prev.indent
-                            && pending.prefix == prev.prefix
-                    }
-                    _ => false,
-                };
-                if !can_merge {
-                    flush_line_group(&mut group, &mut blocks);
+        if raw.start_line == raw.end_line && matches!(raw.kind, CommentKind::Line { .. }) {
+            let CommentKind::Line { prefix } = raw.kind else {
+                unreachable!("checked Line variant");
+            };
+            let pending =
+                build_pending_line(raw.byte_range, raw.start_line, prefix, text, line_index);
+            let can_merge = match (merge_adjacent, group.last()) {
+                (MergeLineComments::Enabled, Some(prev)) => {
+                    prev.placement == LinePlacement::FullLine
+                        && pending.placement == LinePlacement::FullLine
+                        && prev.line.checked_add(1) == Some(pending.line)
+                        && pending.indent == prev.indent
+                        && pending.prefix == prev.prefix
                 }
-                group.push(pending);
-            }
-            CommentKind::Line { .. } => {
+                _ => false,
+            };
+            if !can_merge {
                 flush_line_group(&mut group, &mut blocks);
-                if let Some(block) = build_block_from_raw(&raw, text, line_index) {
-                    blocks.push(block);
-                }
             }
-            CommentKind::Block { .. } => {
-                flush_line_group(&mut group, &mut blocks);
-                if let Some(block) = build_block_comment(&raw, text, line_index) {
-                    blocks.push(block);
-                }
+            group.push(pending);
+        } else {
+            flush_line_group(&mut group, &mut blocks);
+            let maybe_block = match raw.kind {
+                CommentKind::Line { .. } => build_block_from_raw(raw, text, line_index),
+                CommentKind::Block { .. } => build_block_comment(raw, text, line_index),
+            };
+            if let Some(block) = maybe_block {
+                blocks.push(block);
             }
         }
     }
@@ -240,19 +253,13 @@ fn compute_line_placement(
 
 fn build_pending_line<'a>(
     byte_range: ByteRange<usize>,
-    start_line: u32,
-    end_line: u32,
+    line: u32,
     prefix: String,
     text: &'a str,
     line_index: &LineIndex,
 ) -> PendingLine<'a> {
-    let (placement, indent, block_byte_start) = compute_line_placement(
-        text,
-        line_index,
-        start_line,
-        byte_range.start,
-        byte_range.end,
-    );
+    let (placement, indent, block_byte_start) =
+        compute_line_placement(text, line_index, line, byte_range.start, byte_range.end);
     let block_start_pos = match placement {
         LinePlacement::FullLine => line_index.offset_to_position(block_byte_start),
         LinePlacement::TrailingInline => line_index.offset_to_position(byte_range.start),
@@ -269,8 +276,7 @@ fn build_pending_line<'a>(
         .trim();
 
     PendingLine {
-        start_line,
-        end_line,
+        line,
         byte_end: byte_range.end,
         indent,
         prefix,
@@ -285,27 +291,47 @@ fn build_pending_line<'a>(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FenceStatus {
+    Outside,
+    Opened,
+    Inside,
+    Closed,
+}
+
 #[derive(Default)]
 struct FenceTracker {
     active: Option<(char, usize)>,
 }
 
 impl FenceTracker {
-    /// Update fence state for `trimmed` and return `true` if the line is part of a fenced block
-    /// (opening delimiter, interior line, or closing delimiter).
-    fn observe(&mut self, trimmed: &str) -> bool {
+    /// Update fence state for `trimmed` and return its [`FenceStatus`].
+    fn observe_status(&mut self, trimmed: &str) -> FenceStatus {
         if let Some((fc, min_len)) = self.active {
             if is_closing_fence_delim(trimmed, fc, min_len) {
                 self.active = None;
+                FenceStatus::Closed
+            } else {
+                FenceStatus::Inside
             }
-            return true;
-        }
-        if let Some(fence) = opening_fence_delim(trimmed) {
+        } else if let Some(fence) = opening_fence_delim(trimmed) {
             self.active = Some(fence);
-            return true;
+            FenceStatus::Opened
+        } else {
+            FenceStatus::Outside
         }
-        false
     }
+
+    /// Return `true` if the line is part of a fenced block (opening, interior, or closing).
+    fn observe(&mut self, trimmed: &str) -> bool {
+        self.observe_status(trimmed) != FenceStatus::Outside
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilteredKind {
+    Normal,
+    Decorative,
 }
 
 fn finalize_line_group(group: &mut Vec<PendingLine<'_>>) -> Option<CommentBlock> {
@@ -313,28 +339,24 @@ fn finalize_line_group(group: &mut Vec<PendingLine<'_>>) -> Option<CommentBlock>
         return None;
     }
     let mut fence = FenceTracker::default();
-    let mut filtered_bodies: Vec<&str> = Vec::with_capacity(group.len());
-    let mut decorative_outside_fence: Vec<bool> = Vec::with_capacity(group.len());
+    let mut classified: Vec<(&str, FilteredKind)> = Vec::with_capacity(group.len());
     for line in group.iter() {
         if fence.observe(line.body.trim()) {
-            filtered_bodies.push(line.body);
-            decorative_outside_fence.push(false);
+            classified.push((line.body, FilteredKind::Normal));
         } else if is_decorative_comment_line(line.body) {
-            filtered_bodies.push("");
-            decorative_outside_fence.push(true);
+            classified.push(("", FilteredKind::Decorative));
         } else {
-            filtered_bodies.push(line.body);
-            decorative_outside_fence.push(false);
+            classified.push((line.body, FilteredKind::Normal));
         }
     }
-    let clean_text = join_paragraphs(filtered_bodies.iter().copied());
+    let clean_text = join_paragraphs(classified.iter().map(|&(body, _)| body));
     if clean_text.trim().is_empty() {
         group.clear();
         return None;
     }
 
-    let first_content = filtered_bodies.iter().position(|b| !b.is_empty());
-    let last_content = filtered_bodies.iter().rposition(|b| !b.is_empty());
+    let first_content = classified.iter().position(|&(b, _)| !b.is_empty());
+    let last_content = classified.iter().rposition(|&(b, _)| !b.is_empty());
     let first = &group[0];
     let last = &group[group.len() - 1];
     let byte_range = first.block_byte_start..last.byte_end;
@@ -342,22 +364,22 @@ fn finalize_line_group(group: &mut Vec<PendingLine<'_>>) -> Option<CommentBlock>
         start: first.block_start_pos,
         end: last.line_range.end,
     };
-    let start_line = first.start_line;
-    let end_line = last.end_line;
+    let start_line = first.line;
+    let end_line = last.line;
 
     let original_lines: Vec<CommentLineMeta> = group
         .drain(..)
+        .zip(classified)
         .enumerate()
-        .map(|(idx, line)| {
-            let is_decorative = decorative_outside_fence.get(idx).copied().unwrap_or(false);
+        .map(|(idx, (line, (_, kind)))| {
             let role = match (first_content, last_content) {
-                (Some(lo), Some(hi)) if idx >= lo && idx <= hi && !is_decorative => {
+                (Some(lo), Some(hi)) if idx >= lo && idx <= hi && kind == FilteredKind::Normal => {
                     CommentLineRole::Content
                 }
                 _ => CommentLineRole::DelimiterOnly,
             };
             CommentLineMeta {
-                line: line.start_line,
+                line: line.line,
                 indent: line.indent,
                 prefix: line.prefix,
                 range: line.line_range,
@@ -386,7 +408,7 @@ fn finalize_line_group(group: &mut Vec<PendingLine<'_>>) -> Option<CommentBlock>
 }
 
 /// Iterate over lines split on `\r\n`, `\n`, or standalone `\r` without allocating.
-pub(crate) fn split_lines_all_eols(text: &str) -> impl Iterator<Item = &str> {
+pub fn split_lines_all_eols(text: &str) -> impl Iterator<Item = &str> {
     let bytes = text.as_bytes();
     let mut pos = 0_usize;
     let mut finished = false;
@@ -418,12 +440,32 @@ pub(crate) fn split_lines_all_eols(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-fn build_block_from_raw(
+fn comment_line_range(
     raw: &RawComment,
+    line_no: u32,
+    text: &str,
+    line_index: &LineIndex,
+) -> Option<Range> {
+    let lb = line_index.line_byte_range(line_no)?;
+    let end_off = if line_no == raw.end_line {
+        raw.byte_range.end.min(lb.end)
+    } else {
+        lb.end
+    };
+    let start_off = if line_no == raw.start_line {
+        raw.byte_range.start.min(end_off)
+    } else {
+        leading_ws_offset(text, lb.start, end_off)
+    };
+    Some(line_index.byte_range_to_range(start_off..end_off))
+}
+
+fn build_block_from_raw(
+    raw: RawComment,
     text: &str,
     line_index: &LineIndex,
 ) -> Option<CommentBlock> {
-    let CommentKind::Line { prefix } = &raw.kind else {
+    let CommentKind::Line { ref prefix } = raw.kind else {
         return None;
     };
     let trimmed_raw = raw
@@ -456,17 +498,7 @@ fn build_block_from_raw(
     let original_lines = (raw.start_line..=raw.end_line)
         .enumerate()
         .filter_map(|(offset, line_no)| {
-            let lb = line_index.line_byte_range(line_no)?;
-            let end_off = if line_no == raw.end_line {
-                raw.byte_range.end.min(lb.end)
-            } else {
-                lb.end
-            };
-            let start_off = if line_no == raw.start_line {
-                raw.byte_range.start.min(end_off)
-            } else {
-                leading_ws_offset(text, lb.start, end_off)
-            };
+            let line_range = comment_line_range(&raw, line_no, text, line_index)?;
             let body = stripped_bodies.get(offset).copied().unwrap_or("");
             let role = if fence.observe(body) {
                 CommentLineRole::Content
@@ -479,7 +511,7 @@ fn build_block_from_raw(
                 line: line_no,
                 indent: indent.clone(),
                 prefix: prefix.clone(),
-                range: line_index.byte_range_to_range(start_off..end_off),
+                range: line_range,
                 role,
             })
         })
@@ -490,9 +522,7 @@ fn build_block_from_raw(
         range,
         start_line: raw.start_line,
         end_line: raw.end_line,
-        kind: CommentKind::Line {
-            prefix: prefix.clone(),
-        },
+        kind: raw.kind,
         indent,
         clean_text,
         original_lines,
@@ -506,11 +536,15 @@ enum BlockHasClose {
 }
 
 fn build_block_comment(
-    raw: &RawComment,
+    raw: RawComment,
     text: &str,
     line_index: &LineIndex,
 ) -> Option<CommentBlock> {
-    let CommentKind::Block { open, close } = &raw.kind else {
+    let CommentKind::Block {
+        ref open,
+        ref close,
+    } = raw.kind
+    else {
         return None;
     };
 
@@ -537,17 +571,14 @@ fn build_block_comment(
     }
 
     let original_lines =
-        build_block_line_metas(raw, text, line_index, &indent, line_prefixes, &line_roles);
+        build_block_line_metas(&raw, text, line_index, &indent, line_prefixes, &line_roles);
 
     Some(CommentBlock {
         byte_range: block_byte_start..raw.byte_range.end,
         range: line_index.byte_range_to_range(block_byte_start..raw.byte_range.end),
         start_line: raw.start_line,
         end_line: raw.end_line,
-        kind: CommentKind::Block {
-            open: open.clone(),
-            close: close.clone(),
-        },
+        kind: raw.kind,
         indent,
         clean_text,
         original_lines,
@@ -578,6 +609,13 @@ fn split_block_comment_lines<'a>(
             line_prefixes.push(open.to_owned());
             let head = if total == 1 && allow_stars && has_close == BlockHasClose::Closed {
                 piece.trim_start_matches('*').trim_end_matches('*').trim()
+            } else if total > 1 && allow_stars && piece.starts_with('*') {
+                let after_stars = piece.trim_start_matches('*');
+                if after_stars.is_empty() || after_stars.starts_with([' ', '\t']) {
+                    after_stars.trim()
+                } else {
+                    trimmed
+                }
             } else {
                 trimmed
             };
@@ -587,7 +625,8 @@ fn split_block_comment_lines<'a>(
             } else {
                 line_roles.push(CommentLineRole::DelimiterOnly);
             }
-        } else if idx + 1 == total
+        } else if has_close == BlockHasClose::Closed
+            && idx + 1 == total
             && (trimmed.is_empty() || (allow_stars && trimmed.trim_start_matches('*').is_empty()))
         {
             line_prefixes.push(close.to_owned());
@@ -633,19 +672,8 @@ fn build_block_line_metas(
     let mut prefixes_iter = line_prefixes.into_iter();
     for line_no in raw.start_line..=raw.end_line {
         let idx = usize::try_from(line_no.saturating_sub(raw.start_line)).unwrap_or(0);
-        let lb = line_index
-            .line_byte_range(line_no)
-            .unwrap_or(raw.byte_range.start..raw.byte_range.end);
-        let end_off = if line_no == raw.end_line {
-            raw.byte_range.end.min(lb.end)
-        } else {
-            lb.end
-        };
-        let start_off = if line_no == raw.start_line {
-            raw.byte_range.start.min(end_off)
-        } else {
-            leading_ws_offset(text, lb.start, end_off)
-        };
+        let range = comment_line_range(raw, line_no, text, line_index)
+            .unwrap_or_else(|| line_index.byte_range_to_range(raw.byte_range.clone()));
         let prefix = prefixes_iter.next().unwrap_or_default();
         let role = line_roles
             .get(idx)
@@ -655,7 +683,7 @@ fn build_block_line_metas(
             line: line_no,
             indent: indent.to_owned(),
             prefix,
-            range: line_index.byte_range_to_range(start_off..end_off),
+            range,
             role,
         });
     }
@@ -694,7 +722,7 @@ fn is_decorative_comment_line(trimmed: &str) -> bool {
 }
 
 /// Return whether `trimmed` starts a bullet (`- `, `* `, `+ `) or ordered (`1. `, `1) `) list item.
-pub(crate) fn is_markdown_list_item(trimmed: &str) -> bool {
+fn is_markdown_list_item(trimmed: &str) -> bool {
     if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
         return true;
     }
@@ -725,6 +753,15 @@ fn starts_structured_comment_line(trimmed: &str) -> bool {
     hashes > 0 && hashes <= 6 && trimmed.as_bytes().get(hashes) == Some(&b' ')
 }
 
+fn ends_with_abbrev(tail: &str, abbrev: &str) -> bool {
+    tail.strip_suffix(abbrev).is_some_and(|before| {
+        before
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_alphabetic())
+    })
+}
+
 /// Return `true` when `text` ends with sentence/clause-terminating punctuation
 /// (excluding common Latin abbreviations like `e.g.`, `i.e.`, `etc.`, `vs.`),
 /// indicating an intentional hard line break rather than an 80-column soft wrap.
@@ -732,12 +769,9 @@ fn ends_with_hard_line_break(text: &str) -> bool {
     let tail = text
         .trim_end()
         .trim_end_matches(['"', '\'', ')', ']', '”', '’', '）', '》', '」']);
-    if tail.ends_with("e.g.")
-        || tail.ends_with("i.e.")
-        || tail.ends_with("etc.")
-        || tail.ends_with("vs.")
-        || tail.ends_with("E.g.")
-        || tail.ends_with("I.e.")
+    if ["e.g.", "i.e.", "etc.", "vs.", "E.g.", "I.e."]
+        .iter()
+        .any(|abbrev| ends_with_abbrev(tail, abbrev))
     {
         return false;
     }
@@ -756,30 +790,36 @@ fn ends_with_hard_line_break(text: &str) -> bool {
 fn join_paragraphs<'a>(lines: impl IntoIterator<Item = &'a str>) -> String {
     let mut paragraphs: Vec<String> = Vec::new();
     let mut current = String::new();
-    let mut active_fence: Option<(char, usize)> = None;
+    let mut fence = FenceTracker::default();
     let mut just_closed_fence = false;
 
     for line in lines {
         let trimmed = line.trim();
-        if let Some((fc, min_len)) = active_fence {
-            if !current.is_empty() {
-                current.push('\n');
+        match fence.observe_status(trimmed) {
+            FenceStatus::Opened => {
+                just_closed_fence = false;
+                if !current.is_empty() {
+                    current.push('\n');
+                }
+                current.push_str(trimmed);
+                continue;
             }
-            current.push_str(trimmed);
-            if is_closing_fence_delim(trimmed, fc, min_len) {
-                active_fence = None;
+            FenceStatus::Inside => {
+                if !current.is_empty() {
+                    current.push('\n');
+                }
+                current.push_str(trimmed);
+                continue;
+            }
+            FenceStatus::Closed => {
+                if !current.is_empty() {
+                    current.push('\n');
+                }
+                current.push_str(trimmed);
                 just_closed_fence = true;
+                continue;
             }
-            continue;
-        }
-        if let Some(fence) = opening_fence_delim(trimmed) {
-            active_fence = Some(fence);
-            just_closed_fence = false;
-            if !current.is_empty() {
-                current.push('\n');
-            }
-            current.push_str(trimmed);
-            continue;
+            FenceStatus::Outside => {}
         }
         if trimmed.is_empty() || is_decorative_comment_line(trimmed) {
             if !current.is_empty() {
@@ -825,6 +865,16 @@ pub fn line_comment_prefix(raw: &str) -> String {
     "//".to_owned()
 }
 
+pub(crate) fn format_long_bracket_close(eq_count: usize) -> String {
+    let mut close = String::with_capacity(eq_count + 2);
+    close.push(']');
+    for _ in 0..eq_count {
+        close.push('=');
+    }
+    close.push(']');
+    close
+}
+
 /// Classify a raw block-comment opening and closing delimiter pair.
 pub fn block_comment_delimiters(raw: &str) -> (String, String) {
     if let Some(rest) = raw.strip_prefix("--[") {
@@ -832,13 +882,7 @@ pub fn block_comment_delimiters(raw: &str) -> (String, String) {
         if rest.as_bytes().get(eq_count) == Some(&b'[') {
             let open_len = 3 + eq_count + 1;
             let open = raw[..open_len].to_owned();
-            let mut close = String::with_capacity(eq_count + 2);
-            close.push(']');
-            for _ in 0..eq_count {
-                close.push('=');
-            }
-            close.push(']');
-            return (open, close);
+            return (open, format_long_bracket_close(eq_count));
         }
     }
     if raw.starts_with("/***") {
@@ -1377,7 +1421,7 @@ fn main() {}
             },
             text: raw_src.trim_end_matches('\n').to_owned(),
         };
-        let raw_block = build_block_from_raw(&raw, raw_src, &raw_idx).expect("raw block");
+        let raw_block = build_block_from_raw(raw, raw_src, &raw_idx).expect("raw block");
         assert_eq!(raw_block.clean_text, "```\n{\n}\n```");
         assert!(
             raw_block
@@ -1451,6 +1495,156 @@ fn main() {}
         assert_eq!(
             blocks[0].original_lines[3].role,
             CommentLineRole::DelimiterOnly
+        );
+    }
+
+    #[test]
+    fn unclosed_block_comment_multiline_banner_and_abbrev_boundary() {
+        let unclosed = "/**\n * hello\n *";
+        let u_idx = LineIndex::new(unclosed);
+        let u_raw = RawComment {
+            byte_range: 0..unclosed.len(),
+            start_line: 0,
+            end_line: 2,
+            kind: CommentKind::Block {
+                open: "/**".to_owned(),
+                close: "*/".to_owned(),
+            },
+            text: unclosed.to_owned(),
+        };
+        let u_blocks = merge_comments(vec![u_raw], unclosed, &u_idx);
+        assert_eq!(u_blocks.len(), 1);
+        assert_ne!(
+            u_blocks[0].original_lines[2].prefix, "*/",
+            "unclosed block comment must not stamp synthetic closing delimiter"
+        );
+
+        let banner = "/*** Title\n * Body\n */";
+        let b_idx = LineIndex::new(banner);
+        let b_raw = RawComment {
+            byte_range: 0..banner.len(),
+            start_line: 0,
+            end_line: 2,
+            kind: CommentKind::Block {
+                open: "/*".to_owned(),
+                close: "*/".to_owned(),
+            },
+            text: banner.to_owned(),
+        };
+        let b_blocks = merge_comments(vec![b_raw], banner, &b_idx);
+        assert_eq!(b_blocks[0].clean_text, "Title Body");
+
+        let bold = "/* **Bold**\n * Body\n */";
+        let bold_idx = LineIndex::new(bold);
+        let bold_raw = RawComment {
+            byte_range: 0..bold.len(),
+            start_line: 0,
+            end_line: 2,
+            kind: CommentKind::Block {
+                open: "/*".to_owned(),
+                close: "*/".to_owned(),
+            },
+            text: bold.to_owned(),
+        };
+        let bold_blocks = merge_comments(vec![bold_raw], bold, &bold_idx);
+        assert_eq!(bold_blocks[0].clean_text, "**Bold** Body");
+
+        let devs = "// Notify the devs.\n// Next line.\n";
+        let d_idx = LineIndex::new(devs);
+        let d_raws = vec![
+            RawComment {
+                byte_range: 0..19,
+                start_line: 0,
+                end_line: 0,
+                kind: CommentKind::Line {
+                    prefix: "//".to_owned(),
+                },
+                text: "// Notify the devs.".to_owned(),
+            },
+            RawComment {
+                byte_range: 20..33,
+                start_line: 1,
+                end_line: 1,
+                kind: CommentKind::Line {
+                    prefix: "//".to_owned(),
+                },
+                text: "// Next line.".to_owned(),
+            },
+        ];
+        let d_blocks = merge_comments(d_raws, devs, &d_idx);
+        assert_eq!(
+            d_blocks[0].clean_text, "Notify the devs.\nNext line.",
+            "words ending in vs. must not suppress hard line break"
+        );
+    }
+
+    #[test]
+    fn split_lines_all_eols_and_block_comment_fence_paragraphs() {
+        fn collect(s: &str) -> Vec<&str> {
+            crate::split_lines_all_eols(s).collect()
+        }
+        assert_eq!(collect(""), vec![""]);
+        assert_eq!(collect("a"), vec!["a"]);
+        assert_eq!(collect("a\n"), vec!["a", ""]);
+        assert_eq!(collect("a\r\nb\rc\n\n"), vec!["a", "b", "c", "", ""]);
+        assert_eq!(collect("\r\n"), vec!["", ""]);
+        assert_eq!(collect("\r"), vec!["", ""]);
+
+        let closed = concat!(
+            "/**\n",
+            " * Intro line\n",
+            " * wrapped here.\n",
+            " * ```rust\n",
+            " * let a = 1;\n",
+            " *\n",
+            " * let b = 2;\n",
+            " * ```\n",
+            " * Outro line.\n",
+            " */"
+        );
+        let c_idx = LineIndex::new(closed);
+        let c_raw = RawComment {
+            byte_range: 0..closed.len(),
+            start_line: 0,
+            end_line: c_idx.offset_to_position(closed.len()).line,
+            kind: CommentKind::Block {
+                open: "/**".to_owned(),
+                close: "*/".to_owned(),
+            },
+            text: closed.to_owned(),
+        };
+        let c_blocks = merge_comments(vec![c_raw], closed, &c_idx);
+        assert_eq!(
+            c_blocks[0].clean_text,
+            "Intro line wrapped here.\n```rust\nlet a = 1;\n\nlet b = 2;\n```\nOutro line.",
+            "soft-wrapped prose before fence joins while fence and inner blank stay intact"
+        );
+
+        let unclosed_fence = "/**\n * ```rust\n * let x = 1;\n *\n * let y = 2;\n */";
+        let u_idx = LineIndex::new(unclosed_fence);
+        let u_raw = RawComment {
+            byte_range: 0..unclosed_fence.len(),
+            start_line: 0,
+            end_line: u_idx.offset_to_position(unclosed_fence.len()).line,
+            kind: CommentKind::Block {
+                open: "/**".to_owned(),
+                close: "*/".to_owned(),
+            },
+            text: unclosed_fence.to_owned(),
+        };
+        let u_blocks = merge_comments(vec![u_raw], unclosed_fence, &u_idx);
+        assert_eq!(
+            u_blocks[0].clean_text, "```rust\nlet x = 1;\n\nlet y = 2;",
+            "unclosed fence inside block comment preserves lines up to closing delimiter"
+        );
+        assert_eq!(
+            u_blocks[0]
+                .original_lines
+                .last()
+                .expect("closing line")
+                .role,
+            CommentLineRole::DelimiterOnly,
+            "closing */ must stay DelimiterOnly even when fence is unclosed"
         );
     }
 }

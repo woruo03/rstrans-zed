@@ -9,7 +9,8 @@ use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
     ProviderFuture, TranslateMode, TranslationProvider, append_path_segment,
-    build_http_client_for_url, normalize_base_url, push_form_component, send_checked_text,
+    build_http_client_for_url, ensure_non_empty_translations, normalize_base_url,
+    normalize_source_lang, push_form_component, send_checked_text,
 };
 
 /// Default base URL for Google Translate.
@@ -205,11 +206,7 @@ impl GoogleProvider {
         if text.is_empty() {
             return Ok(String::new());
         }
-        let src = if source_lang.trim().is_empty() {
-            "auto"
-        } else {
-            source_lang.trim()
-        };
+        let src = normalize_source_lang(source_lang);
         let tgt = target_lang.trim();
 
         let route_straight_to_at =
@@ -253,7 +250,10 @@ impl GoogleProvider {
             }
         };
 
-        if let Some(fallback_url) = self.fallback_endpoint.as_deref() {
+        if !route_straight_to_at
+            && !matches!(best_err, EngineError::HttpStatus { status: 414, .. })
+            && let Some(fallback_url) = self.fallback_endpoint.as_deref()
+        {
             tracing::debug!(
                 provider = %self.id,
                 error = %best_err,
@@ -330,7 +330,7 @@ impl TranslationProvider for GoogleProvider {
                     .await?;
                 results.push(translated);
             }
-            Ok(results)
+            ensure_non_empty_translations("google", items, results)
         })
     }
 }

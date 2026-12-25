@@ -7,9 +7,14 @@ pub mod inlay_hint;
 use std::borrow::Cow;
 use std::ops::Range as ByteRange;
 
-use rstrans_engine::pipeline::{BatchTranslateItem, BatchTranslateRequest, SkipTargetLang};
+use rstrans_engine::TranslationEngine;
+use rstrans_engine::pipeline::{
+    BatchTranslateItem, BatchTranslateRequest, PartialBatchOutcome, SkipTargetLang,
+};
 use rstrans_engine::providers::TranslateMode;
+pub(crate) use rstrans_extract::split_lines_all_eols;
 use rstrans_protocol::config::HoverDisplayMode;
+use tokio_util::sync::CancellationToken;
 use unicode_width::UnicodeWidthChar;
 
 use crate::config::ZedConfig;
@@ -28,29 +33,45 @@ pub(crate) fn standard_batch_request(
     }
 }
 
-/// Split `text` into lines on `\r\n`, `\n`, and standalone `\r` without allocating.
-/// Preserves trailing empty segments consistently with `str::split('\n')`.
-pub(crate) fn split_lines_all_eols(text: &str) -> impl Iterator<Item = &str> {
-    let mut rest = text;
-    let mut done = false;
-    std::iter::from_fn(move || {
-        if done {
-            return None;
+/// Execute `translate_batch_partial`, returning `None` on fatal errors and preserving cached
+/// or in-call translated items on upstream rate limits (`429`).
+pub(crate) async fn translate_batch_partial_items(
+    engine: &TranslationEngine,
+    texts: Vec<String>,
+    config: &ZedConfig,
+    cancel: CancellationToken,
+    feature: &'static str,
+) -> Option<Vec<Option<BatchTranslateItem>>> {
+    let req = standard_batch_request(texts, config);
+    match engine.translate_batch_partial(req, cancel).await {
+        Ok(PartialBatchOutcome::Complete(batch)) => {
+            Some(batch.items.into_iter().map(Some).collect())
         }
-        if let Some(idx) = rest.find(['\r', '\n']) {
-            let line = &rest[..idx];
-            let after = &rest[idx..];
-            rest = if let Some(stripped) = after.strip_prefix("\r\n") {
-                stripped
-            } else {
-                &after[1..]
-            };
-            Some(line)
-        } else {
-            done = true;
-            Some(rest)
+        Ok(PartialBatchOutcome::RateLimited {
+            next_retry_after_secs,
+            items,
+            cache_hits,
+            skipped_count,
+        }) => {
+            tracing::debug!(
+                feature,
+                next_retry_after_secs,
+                cache_hits,
+                skipped_count,
+                "batch rate-limited; emitting available entries only"
+            );
+            Some(items)
         }
-    })
+        Err(err) => {
+            tracing::debug!(feature, error = %err, "translation skipped/failed");
+            None
+        }
+    }
+}
+
+/// Return `true` when `s` ends with an odd number of backslashes (`CommonMark` hard break).
+pub(crate) fn has_backslash_hard_break(s: &str) -> bool {
+    s.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
 }
 
 /// Format a translated hover body relative to the original text according to `mode`.
@@ -304,17 +325,23 @@ pub(crate) fn split_heading_prefix(trimmed: &str) -> Option<(&str, &str)> {
     None
 }
 
+fn ends_with_abbrev(tail: &str, abbrev: &str) -> bool {
+    tail.strip_suffix(abbrev).is_some_and(|before| {
+        before
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_alphabetic())
+    })
+}
+
 /// Returns `true` when `trimmed` ends with sentence/clause-terminating punctuation
 /// (excluding common Latin abbreviations like `e.g.`, `i.e.`, `etc.`, `vs.`), indicating
 /// an intentional hard line break rather than an 80-column soft wrap.
 fn ends_with_hard_line_break(trimmed: &str) -> bool {
     let lower_tail = trimmed.trim_end_matches(['"', '\'', ')', ']', '”', '’', '）', '》', '」']);
-    if lower_tail.ends_with("e.g.")
-        || lower_tail.ends_with("i.e.")
-        || lower_tail.ends_with("etc.")
-        || lower_tail.ends_with("vs.")
-        || lower_tail.ends_with("E.g.")
-        || lower_tail.ends_with("I.e.")
+    if ["e.g.", "i.e.", "etc.", "vs.", "E.g.", "I.e."]
+        .iter()
+        .any(|abbrev| ends_with_abbrev(lower_tail, abbrev))
     {
         return false;
     }
@@ -419,12 +446,7 @@ pub(crate) fn unwrap_comment_soft_newlines(text: &str) -> Cow<'_, str> {
         prev_hard_break = ends_with_hard_line_break(trimmed);
     }
 
-    let trimmed_end = out.trim_end().len();
-    out.truncate(trimmed_end);
-    let trimmed_start = out.len() - out.trim_start().len();
-    if trimmed_start > 0 {
-        out.drain(..trimmed_start);
-    }
+    out.truncate(out.trim_end_matches('\n').len());
     if out == text {
         Cow::Borrowed(text)
     } else {
@@ -609,8 +631,7 @@ pub(crate) fn format_markdown_hard_breaks(text: &str) -> Cow<'_, str> {
         };
         out.push_str(line);
         if let Some(next_line) = next {
-            let trailing_backslashes = line.bytes().rev().take_while(|&b| b == b'\\').count();
-            let has_backslash_break = trailing_backslashes % 2 == 1;
+            let has_backslash_break = has_backslash_hard_break(line);
             if !in_fence
                 && !has_backslash_break
                 && !line.trim().is_empty()
@@ -756,10 +777,11 @@ pub(crate) fn collect_block_translation(
                     let translated_body: Cow<'_, str> = if item.skipped || trimmed.is_empty() {
                         Cow::Borrowed(orig_body)
                     } else {
-                        if trimmed != orig_body.trim() {
+                        let fixed = fix_cjk_markdown_emphasis(trimmed);
+                        if fixed.trim() != orig_body.trim() {
                             any_translated = true;
                         }
-                        fix_cjk_markdown_emphasis(trimmed)
+                        fixed
                     };
                     if prefix.is_empty() && translated_body.is_empty() {
                         continue;
@@ -886,7 +908,7 @@ fn push_bold_edit(
     *copied_up_to = next_copied;
 }
 
-fn skip_backtick_run_or_span(bytes: &[u8], pos: usize) -> usize {
+pub(crate) fn skip_backtick_run_or_span(bytes: &[u8], pos: usize) -> usize {
     skip_inline_code_span(bytes, pos)
         .unwrap_or_else(|| pos + bytes[pos..].iter().take_while(|&&b| b == b'`').count())
 }
@@ -1158,7 +1180,7 @@ fn ends_with_markdown_line_prefix(out: &str) -> bool {
         }
     }
     let hashes = rest.bytes().take_while(|&b| b == b'#').count();
-    if (1..=6).contains(&hashes) && rest[hashes..].eq(" ") {
+    if (1..=6).contains(&hashes) && &rest[hashes..] == " " {
         return true;
     }
     matches!(rest, "- " | "* " | "+ ")
@@ -1289,9 +1311,7 @@ fn repair_unclosed_cjk_open_paren(text: &str) -> Option<String> {
 
     while i < bytes.len() {
         if bytes[i] == b'`' {
-            let end = skip_inline_code_span(bytes, i)
-                .unwrap_or_else(|| i + bytes[i..].iter().take_while(|&&b| b == b'`').count());
-            i = end;
+            i = skip_backtick_run_or_span(bytes, i);
             continue;
         }
         if let Some(end) = skip_markdown_link_dest(bytes, i) {
@@ -1964,6 +1984,39 @@ mod tests {
                 .as_deref(),
             Some("（如 [[u8; 4]](https://example.com)）进行初始化"),
             "nested brackets inside link label must stay intact"
+        );
+    }
+
+    #[test]
+    fn wave4_hard_break_indented_fence_and_post_norm_noop_regressions() {
+        assert_eq!(
+            unwrap_comment_soft_newlines("Notify the devs.\nNext line."),
+            "Notify the devs.\nNext line.",
+            "word ending in vs. must preserve hard line break"
+        );
+
+        let indented = "  ```rust\n  let x = 1;\n  ```";
+        assert_eq!(
+            unwrap_comment_soft_newlines(indented),
+            indented,
+            "line-0 indented opening fence must keep leading spaces"
+        );
+
+        let specs = [LineSpec::Translatable {
+            prefix: 0..0,
+            body: 0.."**示例：** 使用".len(),
+            has_batch_item: true,
+        }];
+        let mut iter = std::iter::once(Some(BatchTranslateItem {
+            text: "**示例：**使用".to_owned(),
+            provider_id: "mock".to_owned(),
+            from_cache: false,
+            skipped: false,
+        }));
+        assert_eq!(
+            collect_block_translation("**示例：** 使用", &specs, &mut iter),
+            None,
+            "translation that normalizes back to original must not emit duplicate"
         );
     }
 }

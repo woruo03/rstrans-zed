@@ -17,10 +17,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{ConfigPaths, ZedConfig, load_config_from_paths};
 use crate::features::{
-    fix_cjk_markdown_emphasis, format_hover_markdown, is_closing_fence,
+    fix_cjk_markdown_emphasis, format_hover_markdown, has_backslash_hard_break, is_closing_fence,
     normalize_cjk_translation_punctuation, opening_fence, ordered_list_prefix_len,
-    skip_inline_code_span, skip_markdown_link_dest, split_doxygen_tag_prefix, split_heading_prefix,
-    standard_batch_request,
+    skip_backtick_run_or_span, skip_inline_code_span, skip_markdown_link_dest,
+    split_doxygen_tag_prefix, split_heading_prefix, split_lines_all_eols, standard_batch_request,
 };
 
 /// Maximum number of document URIs tracked concurrently for diagnostic restoration/cancellation.
@@ -31,7 +31,7 @@ const MAX_PENDING_HOVERS: usize = 256;
 /// Compact typed key for JSON-RPC `id` (`number` or `string`), avoiding heap allocation
 /// for the common numeric ID case.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum RpcId {
+pub(crate) enum RpcId {
     /// Signed 64-bit JSON-RPC numeric ID.
     Num(i64),
     /// String JSON-RPC ID.
@@ -40,7 +40,7 @@ pub enum RpcId {
 
 impl RpcId {
     /// Parse a JSON-RPC `id` value into an [`RpcId`].
-    pub fn from_json(id: &Value) -> Option<Self> {
+    pub(crate) fn from_json(id: &Value) -> Option<Self> {
         match id {
             Value::Number(n) => n.as_i64().map(Self::Num),
             Value::String(s) => Some(Self::Str(s.clone())),
@@ -51,13 +51,13 @@ impl RpcId {
 
 /// Span + message mapping stored per document URI for zero-allocation Quick Fix restoration.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiagRestoreEntry {
+pub(crate) struct DiagRestoreEntry {
     /// Zero-based LSP range tuple `(start_line, start_char, end_line, end_char)`.
-    pub range: (u32, u32, u32, u32),
+    pub(crate) range: (u32, u32, u32, u32),
     /// Bilingual diagnostic message emitted to the editor in phase 2.
-    pub translated_message: String,
+    pub(crate) translated_message: String,
     /// Original backend diagnostic message restored on `textDocument/codeAction`.
-    pub original_message: String,
+    pub(crate) original_message: String,
 }
 
 /// Bounded per-URI diagnostic state combining generation counter, cancellation token, LRU sequence,
@@ -215,7 +215,7 @@ impl ProxyInterceptor {
     }
 
     /// Derive a child token linked to the active proxy-wide shutdown token.
-    pub(crate) fn child_shutdown_token(&self) -> CancellationToken {
+    fn child_shutdown_token(&self) -> CancellationToken {
         self.shutdown
             .read()
             .expect("shutdown token lock poisoned")
@@ -256,10 +256,16 @@ impl ProxyInterceptor {
     }
 
     /// Clear and cancel all diagnostic state for a single URI (e.g. on `textDocument/didClose`).
-    pub(crate) fn clear_diagnostics_for_uri(&self, uri: &str) {
+    fn clear_diagnostics_for_uri(&self, uri: &str) {
         if let Some((_, state)) = self.diag_states.remove(uri) {
             state.cancel.cancel();
         }
+    }
+
+    /// Serialize `textDocument/didClose` diagnostic cleanup under `diag_commit_lock`.
+    pub(crate) async fn handle_did_close(&self, uri: &str) {
+        let _commit_guard = self.diag_commit_lock.lock().await;
+        self.clear_diagnostics_for_uri(uri);
     }
 
     /// Cancel the proxy shutdown token plus every in-flight hover and diagnostic task token.
@@ -452,7 +458,8 @@ impl ProxyInterceptor {
 
     /// Spawn phase-2 asynchronous translation for a `textDocument/publishDiagnostics` notification
     /// after phase-1 has already forwarded the original bytes with zero latency.
-    pub fn spawn_diagnostics_translation(
+    #[cfg(test)]
+    fn spawn_diagnostics_translation(
         self: &Arc<Self>,
         notification: Value,
         to_client: mpsc::Sender<Vec<u8>>,
@@ -737,10 +744,7 @@ fn diag_range_tuple(diag: &Value) -> Option<(u32, u32, u32, u32)> {
 /// clangd signature headings, and reference link definitions stay verbatim while soft-wrapped
 /// Rustdoc/Doxygen paragraphs are unwrapped into full sentences and link URLs are shielded.
 fn split_hover_markdown(markdown: &str, heading_mode: ClangdHeadingMode) -> Vec<HoverSegment> {
-    let mut lines = markdown
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .peekable();
+    let mut lines = split_lines_all_eols(markdown).peekable();
     let mut splitter = HoverSplitter::new(collect_ref_link_defs(markdown), heading_mode);
     while let Some(line) = lines.next() {
         let next = lines.peek().copied();
@@ -918,7 +922,7 @@ impl<'a> HoverSplitter<'a> {
     }
 
     fn push_plain_prose_line(&mut self, line: &'a str, trimmed: &'a str) {
-        let trailing_bs = trimmed.ends_with('\\') && !trimmed.ends_with("\\\\");
+        let trailing_bs = has_backslash_hard_break(trimmed);
         let has_hard_break = line.ends_with("  ") || trailing_bs;
         let clean_trimmed = if trailing_bs {
             trimmed.strip_suffix('\\').unwrap_or(trimmed).trim_end()
@@ -937,16 +941,25 @@ impl<'a> HoverSplitter<'a> {
     fn try_push_prefixed_prose(&mut self, line: &'a str) -> bool {
         if let Some((list_prefix, body)) = split_list_prefix(line) {
             self.flush_prose();
+            let trailing_bs = has_backslash_hard_break(body);
+            let clean_body = if trailing_bs {
+                body.strip_suffix('\\').unwrap_or(body).trim_end()
+            } else {
+                body
+            };
             self.prose_prefix = list_prefix;
-            if !body.is_empty() {
-                self.prose_lines.push(body);
+            if !clean_body.is_empty() {
+                self.prose_lines.push(clean_body);
+            }
+            if line.ends_with("  ") || trailing_bs {
+                self.flush_prose();
             }
             self.prev_blank = false;
             return true;
         }
         if let Some((tag_prefix, body)) = split_doxygen_tag_prefix(line) {
             self.flush_prose();
-            let trailing_bs = body.ends_with('\\') && !body.ends_with("\\\\");
+            let trailing_bs = has_backslash_hard_break(body);
             let clean_body = if trailing_bs {
                 body.strip_suffix('\\').unwrap_or(body).trim_end()
             } else {
@@ -1048,9 +1061,7 @@ fn flush_prose(
 }
 
 fn eq_ignore_cr(a: &str, b: &str) -> bool {
-    a.bytes()
-        .filter(|&x| x != b'\r')
-        .eq(b.bytes().filter(|&x| x != b'\r'))
+    split_lines_all_eols(a).eq(split_lines_all_eols(b))
 }
 
 /// Reassemble translated prose blocks and verbatim code/signature/link blocks in exact order.
@@ -1062,6 +1073,7 @@ fn reassemble_hover_markdown(
 ) -> Option<String> {
     let mut item_iter = translated_items.iter();
     let mut any_changed = false;
+    let mut prev_was_prose = false;
     let est_len: usize = segments
         .iter()
         .map(|s| match s {
@@ -1077,9 +1089,14 @@ fn reassemble_hover_markdown(
         match seg {
             HoverSegment::Verbatim(raw) => {
                 if !out.is_empty() {
-                    out.push_str("\n\n");
+                    if prev_was_prose && is_setext_h1_underline(raw.trim()) {
+                        out.push('\n');
+                    } else {
+                        out.push_str("\n\n");
+                    }
                 }
                 out.push_str(raw);
+                prev_was_prose = false;
             }
             HoverSegment::Prose {
                 prefix,
@@ -1132,6 +1149,7 @@ fn reassemble_hover_markdown(
                 }
                 out.push_str(prefix);
                 out.push_str(&para);
+                prev_was_prose = true;
             }
         }
     }
@@ -1698,11 +1716,7 @@ fn parse_ref_link_def(trimmed: &str) -> Option<(&str, &str)> {
     let mut i = 1_usize;
     while i < bytes.len() {
         if bytes[i] == b'`' {
-            if let Some(end) = skip_inline_code_span(bytes, i) {
-                i = end;
-            } else {
-                i += 1;
-            }
+            i = skip_backtick_run_or_span(bytes, i);
             continue;
         }
         if bytes[i] == b'[' {
@@ -1718,17 +1732,34 @@ fn parse_ref_link_def(trimmed: &str) -> Option<(&str, &str)> {
             }
             let after = &trimmed[i + 2..];
             let dest_part = after.trim_start();
-            let (clean_dest, is_angle) = if let Some(after_lt) = dest_part.strip_prefix('<') {
-                let close = after_lt.find('>')?;
-                let inner = &after_lt[..close];
-                if inner.contains(['<', '\n', '\r']) {
-                    return None;
-                }
-                (inner, true)
-            } else {
-                (dest_part.split_whitespace().next()?, false)
-            };
-            let valid_dest = !clean_dest.is_empty()
+            let (clean_dest, rest_after_dest, is_angle) =
+                if let Some(after_lt) = dest_part.strip_prefix('<') {
+                    let close = after_lt.find('>')?;
+                    let inner = &after_lt[..close];
+                    if inner.contains(['<', '\n', '\r']) {
+                        return None;
+                    }
+                    (inner, &after_lt[close + 1..], true)
+                } else {
+                    let end = dest_part
+                        .find(char::is_whitespace)
+                        .unwrap_or(dest_part.len());
+                    (&dest_part[..end], &dest_part[end..], false)
+                };
+            let tail = rest_after_dest.trim();
+            let valid_tail = tail.is_empty()
+                || (tail.len() >= 2
+                    && ((tail.starts_with('"')
+                        && tail.ends_with('"')
+                        && !tail[1..tail.len() - 1].contains('"'))
+                        || (tail.starts_with('\'')
+                            && tail.ends_with('\'')
+                            && !tail[1..tail.len() - 1].contains('\''))
+                        || (tail.starts_with('(')
+                            && tail.ends_with(')')
+                            && !tail[1..tail.len() - 1].contains(['(', ')']))));
+            let valid_dest = valid_tail
+                && !clean_dest.is_empty()
                 && (is_resolvable_link_dest(clean_dest) || clean_dest.contains("::") || is_angle);
             return valid_dest.then_some((label, clean_dest));
         }
@@ -1746,8 +1777,7 @@ fn collect_ref_link_defs(markdown: &str) -> HashMap<String, String> {
     }
     let mut defs = HashMap::new();
     let mut active_fence: Option<(char, usize)> = None;
-    for raw_line in markdown.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    for line in split_lines_all_eols(markdown) {
         if let Some((fc, fl)) = active_fence {
             if is_closing_fence(line, fc, fl) {
                 active_fence = None;
@@ -1874,11 +1904,7 @@ fn find_unclosed_open_bracket(out: &str) -> Option<(usize, usize)> {
     let mut i = 0_usize;
     while i < bytes.len() {
         if bytes[i] == b'`' {
-            if let Some(end) = skip_inline_code_span(bytes, i) {
-                i = end;
-            } else {
-                i += 1;
-            }
+            i = skip_backtick_run_or_span(bytes, i);
             continue;
         }
         let ch = line[i..].chars().next().unwrap_or(' ');
@@ -1918,6 +1944,9 @@ fn has_unmatched_single_backtick(s: &str) -> bool {
 fn match_prefixed_placeholder(text: &str, pos: usize, prefix: &str) -> Option<(usize, usize)> {
     let rest = &text[pos..];
     let has_open_tick = rest.starts_with('`');
+    if has_open_tick && pos > 0 && text.as_bytes()[pos - 1] == b'`' {
+        return None;
+    }
     if !has_open_tick && pos > 0 && is_ident_byte(text.as_bytes()[pos - 1]) {
         return None;
     }
@@ -1942,7 +1971,10 @@ fn match_prefixed_placeholder(text: &str, pos: usize, prefix: &str) -> Option<(u
     }
 
     if has_open_tick {
-        if let Some(after) = cur.trim_start().strip_prefix('`') {
+        let trimmed_after = cur.trim_start();
+        if !trimmed_after.starts_with("``")
+            && let Some(after) = trimmed_after.strip_prefix('`')
+        {
             cur = after;
         } else {
             // If another backtick closes later on the same line (e.g. `` `SYM0 + 1` ``),
@@ -1953,9 +1985,16 @@ fn match_prefixed_placeholder(text: &str, pos: usize, prefix: &str) -> Option<(u
                 return None;
             }
         }
-    } else if let Some(after) = cur.strip_prefix('`') {
-        // Consume immediately adjacent orphaned closing backtick (e.g. `SYM0\``).
-        cur = after;
+    } else if cur.starts_with('`') && !cur.starts_with("``") {
+        let line_start = text[..pos].rfind('\n').map_or(0, |p| p + 1);
+        let line_tail = cur.split('\n').next().unwrap_or("");
+        let left_balanced = !has_unmatched_single_backtick(&text[line_start..pos]);
+        let right_orphaned = has_unmatched_single_backtick(line_tail)
+            || skip_inline_code_span(line_tail.as_bytes(), 0)
+                .is_none_or(|end| is_suspicious_backtick_span(&line_tail[1..end - 1]));
+        if left_balanced && right_orphaned {
+            cur = &cur[1..];
+        }
     }
     let consumed = rest.len() - cur.len();
     Some((idx, pos + consumed))
@@ -2250,12 +2289,11 @@ fn is_list_item(trimmed: &str) -> bool {
         || ordered_list_prefix_len(trimmed).is_some()
 }
 
-/// Strip one or more Markdown blockquote markers (including spaceless `>text` and nested `> > text`).
-fn strip_blockquote_prefix_with_depth(line: &str) -> Option<(&str, &str, usize)> {
+fn strip_blockquote_markers(line: &str, max_depth: usize) -> (&str, &str, usize) {
     let bytes = line.as_bytes();
     let mut i = 0_usize;
     let mut depth = 0_usize;
-    while i < bytes.len() {
+    while i < bytes.len() && depth < max_depth {
         let mut j = i;
         while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
             j += 1;
@@ -2270,30 +2308,19 @@ fn strip_blockquote_prefix_with_depth(line: &str) -> Option<(&str, &str, usize)>
             break;
         }
     }
-    (depth > 0).then_some((&line[..i], &line[i..], depth))
+    (&line[..i], &line[i..], depth)
+}
+
+/// Strip one or more Markdown blockquote markers (including spaceless `>text` and nested `> > text`).
+fn strip_blockquote_prefix_with_depth(line: &str) -> Option<(&str, &str, usize)> {
+    let (prefix, rest, depth) = strip_blockquote_markers(line, usize::MAX);
+    (depth > 0).then_some((prefix, rest, depth))
 }
 
 /// Strip exactly `required_depth` Markdown blockquote markers from `line`.
 fn strip_n_blockquote_markers(line: &str, required_depth: usize) -> Option<(&str, &str)> {
-    let bytes = line.as_bytes();
-    let mut i = 0_usize;
-    let mut depth = 0_usize;
-    while i < bytes.len() && depth < required_depth {
-        let mut j = i;
-        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-            j += 1;
-        }
-        if bytes.get(j) == Some(&b'>') {
-            depth += 1;
-            i = j + 1;
-            if bytes.get(i) == Some(&b' ') {
-                i += 1;
-            }
-        } else {
-            break;
-        }
-    }
-    (depth == required_depth).then_some((&line[..i], &line[i..]))
+    let (prefix, rest, depth) = strip_blockquote_markers(line, required_depth);
+    (depth == required_depth).then_some((prefix, rest))
 }
 
 fn split_list_prefix(line: &str) -> Option<(&str, &str)> {
@@ -2341,6 +2368,25 @@ fn is_clangd_signature_heading(trimmed: &str) -> bool {
     CLANGD_PREFIXES.iter().any(|p| rest.starts_with(p))
 }
 
+fn push_marked_string(out: &mut String, map: &serde_json::Map<String, Value>) -> bool {
+    let Some(val) = map.get("value").and_then(Value::as_str) else {
+        return false;
+    };
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    if let Some(lang) = map.get("language").and_then(Value::as_str) {
+        out.push_str("```");
+        out.push_str(lang);
+        out.push('\n');
+        out.push_str(val);
+        out.push_str("\n```");
+    } else {
+        out.push_str(val);
+    }
+    true
+}
+
 fn extract_hover_markdown(result: &Value) -> Option<Cow<'_, str>> {
     let contents = result.get("contents")?;
     match contents {
@@ -2366,20 +2412,7 @@ fn extract_hover_markdown(result: &Value) -> Option<Cow<'_, str>> {
                         out.push_str(s);
                     }
                     Value::Object(map) => {
-                        if let Some(val) = map.get("value").and_then(Value::as_str) {
-                            if !out.is_empty() {
-                                out.push_str("\n\n");
-                            }
-                            if let Some(lang) = map.get("language").and_then(Value::as_str) {
-                                out.push_str("```");
-                                out.push_str(lang);
-                                out.push('\n');
-                                out.push_str(val);
-                                out.push_str("\n```");
-                            } else {
-                                out.push_str(val);
-                            }
-                        }
+                        let _ = push_marked_string(&mut out, map);
                     }
                     _ => {}
                 }

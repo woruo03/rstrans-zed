@@ -190,6 +190,9 @@ fn redact_proxy_url(raw: &str) -> String {
         if let Some((_, host)) = authority.rsplit_once('@') {
             return format!("{scheme}://[REDACTED]@{host}{}", &rest[authority_end..]);
         }
+        if let Some((_, after_at)) = rest.rsplit_once('@') {
+            return format!("{scheme}://[REDACTED]@{after_at}");
+        }
         return raw.to_owned();
     }
     if raw.contains('@') {
@@ -531,7 +534,7 @@ fn validate_circuit_breaker(cb: &CircuitBreakerConfig) -> Result<(), ProtocolErr
             "circuitBreaker.failureThreshold must be >= 1".to_owned(),
         ));
     }
-    if !cb.jitter_ratio.is_finite() || !(0.0..=0.5).contains(&cb.jitter_ratio) {
+    if !(0.0..=0.5).contains(&cb.jitter_ratio) {
         return Err(ProtocolError::InvalidConfig(
             "circuitBreaker.jitterRatio must be finite and within 0.0..=0.5".to_owned(),
         ));

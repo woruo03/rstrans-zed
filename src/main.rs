@@ -53,7 +53,9 @@ fn main() -> Result<()> {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
-            rt.block_on(rstrans_lsp::proxy::run_proxy(target))
+            let res = rt.block_on(rstrans_lsp::proxy::run_proxy(target));
+            rt.shutdown_timeout(std::time::Duration::from_millis(200));
+            res
         }
         Some(Command::ClearCache) => {
             let db_path = rstrans_lsp::config::default_cache_db_path();
@@ -75,16 +77,12 @@ fn main() -> Result<()> {
         Some(Command::CheckConfig) => {
             let (cfg, source) = rstrans_lsp::config::load_config()?;
             let validated = cfg.to_runtime_config()?;
+            let mut enabled_providers = Vec::new();
             for provider in validated.providers.iter().filter(|p| p.enabled) {
                 rstrans_engine::providers::build_provider(provider, &validated.network)
                     .map_err(|err| anyhow::anyhow!("invalid provider '{}': {err}", provider.id))?;
+                enabled_providers.push(provider.id.as_str());
             }
-            let enabled_providers: Vec<&str> = validated
-                .providers
-                .iter()
-                .filter(|p| p.enabled)
-                .map(|p| p.id.as_str())
-                .collect();
             let provider_summary = if enabled_providers.is_empty() {
                 "none (warning: no translation providers enabled)".to_owned()
             } else {
@@ -92,7 +90,7 @@ fn main() -> Result<()> {
             };
             #[expect(clippy::print_stdout, reason = "CLI subcommand output")]
             {
-                println!("Config source : {source:?}");
+                println!("Config source : {source}");
                 println!("Providers     : {provider_summary}");
                 println!(
                     "Languages     : {} -> {} (skip_if_target={})",

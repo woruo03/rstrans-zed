@@ -13,8 +13,8 @@ pub mod rate_limit;
 pub mod store;
 
 pub use circuit::{
-    AcquirePermit, CircuitBreaker, CircuitState, Clock, ProbeGuard, ProviderEnabled, SystemClock,
-    Transition, TripReason, parse_retry_after,
+    AcquirePermit, CircuitBreaker, Clock, ProbeGuard, ProviderEnabled, SystemClock, Transition,
+    TripReason, parse_retry_after,
 };
 pub use dedup::SingleFlight;
 pub use error::EngineError;
@@ -27,8 +27,6 @@ pub use pipeline::{
     SkipTargetLang, TranslationEngine,
 };
 pub use protect::{Placeholder, ProtectedText, ProtectionStyle, RestoreResult, protect, restore};
-pub use providers::{
-    TranslateMode, TranslationProvider, build_http_client, build_provider, detect_captcha_html,
-};
+pub use providers::{TranslateMode, TranslationProvider, build_provider, detect_captcha_html};
 pub use rate_limit::{RateLimitPermit, RateLimiter};
-pub use store::{BoxFuture, NoopStore, StoreEntry, StoreKey, TranslationStore};
+pub use store::{BoxFuture, NoopStore, StoreEntry, StoreKey, StoreKeyRef, TranslationStore};

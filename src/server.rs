@@ -65,9 +65,9 @@ enum GlobalSettingsPolicy {
 
 /// Shared state for the standalone `rstrans-lsp` server.
 pub struct ServerState {
-    pub(crate) docs: DocumentManager,
-    pub(crate) engine: TranslationEngine,
-    pub(crate) cache: TranslationCache,
+    docs: DocumentManager,
+    engine: TranslationEngine,
+    cache: TranslationCache,
     cache_db_path: Option<PathBuf>,
     config: RwLock<Arc<ZedConfig>>,
     workspace_root: RwLock<Option<PathBuf>>,
@@ -110,16 +110,6 @@ fn read_lock<'a, T>(lock: &'a RwLock<T>, name: &str) -> std::sync::RwLockReadGua
 fn write_lock<'a, T>(lock: &'a RwLock<T>, name: &str) -> std::sync::RwLockWriteGuard<'a, T> {
     lock.write()
         .unwrap_or_else(|_| panic!("{name} lock poisoned"))
-}
-
-fn describe_config_source(source: &ConfigSource) -> String {
-    match source {
-        ConfigSource::ProjectStandaloneFile(path)
-        | ConfigSource::ProjectZedSettingsFile(path)
-        | ConfigSource::GlobalZedSettingsFile(path) => path.display().to_string(),
-        ConfigSource::LspPayload => "LSP client configuration".to_owned(),
-        ConfigSource::Default => "built-in defaults".to_owned(),
-    }
 }
 
 fn merge_line_comments_mode(config: &ZedConfig) -> MergeLineComments {
@@ -272,7 +262,6 @@ impl ServerState {
         if next_mode != prev_mode {
             self.docs.reextract_all(next_mode);
         }
-        tracing::info!("rstrans-lsp configuration reloaded");
         Ok(())
     }
 
@@ -283,7 +272,7 @@ impl ServerState {
 }
 
 /// Build the advertised LSP [`ServerCapabilities`] for Zed.
-pub fn server_capabilities() -> ServerCapabilities {
+fn server_capabilities() -> ServerCapabilities {
     ServerCapabilities {
         text_document_sync: Some(TextDocumentSyncCapability::Kind(
             TextDocumentSyncKind::INCREMENTAL,
@@ -317,10 +306,10 @@ pub fn run_stdio() -> Result<()> {
     tracing::info!(?source, "loaded initial rstrans-lsp config");
 
     let db_path = default_cache_db_path();
-    let cache = open_shared_cache(&db_path, runtime_cfg.cache.clone());
+    let opened = open_shared_cache(&db_path, runtime_cfg.cache.clone());
     let state = Arc::new(ServerState::from_shared_cache(
-        cache,
-        Some(db_path),
+        opened.cache,
+        opened.db_path,
         cfg,
         runtime_cfg,
         std::env::current_dir().ok(),
@@ -362,18 +351,24 @@ pub fn run_connection(
         .map_or(Value::Null, Value::take);
     let ws = state.workspace_root();
     let paths = state.config_paths(ws.as_deref());
+    let reset_on_switch = ws_changed && prev_ws.is_some();
     match resolve_for_lsp_update_with_paths(&paths, opts) {
-        Ok((resolved, source))
-            if source != ConfigSource::Default || (ws_changed && prev_ws.is_some()) =>
-        {
-            tracing::info!(?source, "resolved rstrans-lsp config on initialize");
+        Ok((resolved, source)) if source != ConfigSource::Default || reset_on_switch => {
             if let Err(err) = state.apply_config(resolved) {
                 tracing::warn!(error = %err, "ignoring invalid initialize config");
+                if reset_on_switch {
+                    let _ = state.apply_config(ZedConfig::default());
+                }
+            } else {
+                tracing::info!(%source, "resolved rstrans-lsp config on initialize");
             }
         }
         Ok(_) => {}
         Err(err) => {
             tracing::warn!(error = %err, "failed to resolve config on initialize");
+            if reset_on_switch {
+                let _ = state.apply_config(ZedConfig::default());
+            }
         }
     }
 
@@ -387,6 +382,9 @@ pub fn run_connection(
                     dispatch_request(req, state, connection, rt);
                 }
                 Message::Notification(notif) => {
+                    if notif.method == lsp_types::notification::Exit::METHOD {
+                        break;
+                    }
                     handle_notification(notif, state, connection);
                 }
                 Message::Response(_resp) => {
@@ -397,16 +395,10 @@ pub fn run_connection(
         Ok(())
     })();
 
-    let keys: Vec<RequestId> = state
-        .in_flight
-        .iter()
-        .map(|entry| entry.key().clone())
-        .collect();
-    for key in keys {
-        if let Some((_, (_, token))) = state.in_flight.remove(&key) {
-            token.cancel();
-        }
-    }
+    state.in_flight.retain(|_, (_, token)| {
+        token.cancel();
+        false
+    });
     loop_res
 }
 
@@ -478,19 +470,17 @@ fn handle_notification(notif: Notification, state: &Arc<ServerState>, connection
                     let ws = state.workspace_root();
                     let paths = state.config_paths(ws.as_deref());
                     match resolve_for_lsp_update_with_paths(&paths, params.settings) {
-                        Ok((resolved, source)) => {
-                            tracing::info!(?source, "reloaded rstrans-lsp config");
-                            match state.apply_config(resolved) {
-                                Ok(()) => {
-                                    for msg in workspace_refresh_messages(state) {
-                                        let _ = connection.sender.send(msg);
-                                    }
-                                }
-                                Err(err) => {
-                                    tracing::warn!(error = %err, "ignoring invalid didChangeConfiguration update");
+                        Ok((resolved, source)) => match state.apply_config(resolved) {
+                            Ok(()) => {
+                                tracing::info!(%source, "reloaded rstrans-lsp config");
+                                for msg in workspace_refresh_messages(state) {
+                                    let _ = connection.sender.send(msg);
                                 }
                             }
-                        }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "ignoring invalid didChangeConfiguration update");
+                            }
+                        },
                         Err(err) => {
                             tracing::warn!(error = %err, "ignoring malformed didChangeConfiguration update");
                         }
@@ -690,15 +680,6 @@ fn exec_show_translation(
     state: &Arc<ServerState>,
     connection: &Connection,
 ) {
-    if args.is_empty() {
-        tracing::warn!("rstrans.showTranslation called with empty arguments");
-        let _ = connection.sender.send(Message::Response(Response::new_err(
-            id,
-            error_code(lsp_server::ErrorCode::InvalidParams),
-            "rstrans.showTranslation requires at least one argument".to_owned(),
-        )));
-        return;
-    }
     let original = args.first().and_then(Value::as_str).unwrap_or_default();
     let translated = args.get(1).and_then(Value::as_str).unwrap_or_default();
     if original.is_empty() && translated.is_empty() {
@@ -838,10 +819,7 @@ fn exec_reload_config(id: RequestId, state: &Arc<ServerState>, connection: &Conn
             }
             if let Some(msg) = show_message_notification(
                 MessageType::INFO,
-                format!(
-                    "RsTrans: reloaded config from {}.",
-                    describe_config_source(&source)
-                ),
+                format!("RsTrans: reloaded config from {source}."),
             ) {
                 let _ = connection.sender.send(msg);
             }
@@ -869,7 +847,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn advertises_incremental_sync_hover_inlay_codelens_without_resolve_and_commands() {
+    fn advertises_incremental_sync_hover_inlay_codelens_resolve_and_commands() {
         let caps = server_capabilities();
         assert_eq!(
             caps.text_document_sync,
@@ -1097,6 +1075,68 @@ mod tests {
             state.current_config().browse.mode,
             crate::config::BrowseMode::CodeLens,
             "switching from dir_a (Off) to unconfigured dir_b must reset to default CodeLens"
+        );
+    }
+
+    #[test]
+    fn initialize_resets_stale_config_on_invalid_new_workspace_and_exits_on_direct_exit() {
+        let dir_a = tempfile::tempdir().expect("dir_a");
+        let dir_b = tempfile::tempdir().expect("dir_b");
+        let zed_b = dir_b.path().join(".zed");
+        std::fs::create_dir_all(&zed_b).expect("mkdir .zed");
+        std::fs::write(zed_b.join("rstrans.json"), "{ invalid json").expect("write invalid cfg");
+
+        let mut initial_cfg = ZedConfig::default();
+        initial_cfg.browse.mode = crate::config::BrowseMode::Off;
+        let state = Arc::new(
+            ServerState::new_with_workspace(
+                CacheBackend::InMemory,
+                initial_cfg,
+                Some(dir_a.path().to_path_buf()),
+            )
+            .expect("server state"),
+        );
+
+        let (server_conn, client_conn) = Connection::memory();
+        let state_for_srv = Arc::clone(&state);
+        let rt = Runtime::new().expect("tokio runtime");
+        let srv_thread = std::thread::spawn(move || {
+            run_connection(&server_conn, &state_for_srv, &rt).expect("run_connection");
+        });
+
+        client_conn
+            .sender
+            .send(Message::Request(Request {
+                id: RequestId::from(1),
+                method: "initialize".to_owned(),
+                params: json!({
+                    "capabilities": {},
+                    "workspaceFolders": [{ "uri": format!("file://{}", dir_b.path().display()), "name": "b" }]
+                }),
+            }))
+            .expect("send initialize");
+        let _ = client_conn.receiver.recv().expect("recv initialize resp");
+        client_conn
+            .sender
+            .send(Message::Notification(Notification {
+                method: "initialized".to_owned(),
+                params: json!({}),
+            }))
+            .expect("send initialized");
+        // Direct exit without preceding shutdown must still terminate run_connection cleanly.
+        client_conn
+            .sender
+            .send(Message::Notification(Notification {
+                method: "exit".to_owned(),
+                params: Value::Null,
+            }))
+            .expect("send direct exit");
+        srv_thread.join().expect("server thread join");
+
+        assert_eq!(
+            state.current_config().browse.mode,
+            crate::config::BrowseMode::CodeLens,
+            "invalid config in newly switched workspace must reset stale config to default"
         );
     }
 }

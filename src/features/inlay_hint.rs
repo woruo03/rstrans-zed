@@ -1,21 +1,20 @@
 //! `textDocument/inlayHint` for read-only end-of-line comment contrast.
 
+use std::borrow::Cow;
+
 use lsp_types::{
     InlayHint, InlayHintLabel, InlayHintParams, InlayHintTooltip, MarkupContent, MarkupKind,
     Position,
 };
 use rstrans_engine::TranslationEngine;
-use rstrans_engine::pipeline::PartialBatchOutcome;
 use rstrans_protocol::types::{Position as RsPosition, Range as RsRange};
 use tokio_util::sync::CancellationToken;
-
-use std::borrow::Cow;
 
 use crate::config::ZedConfig;
 use crate::doc::{DocumentManager, to_lsp_pos, to_rstrans_range};
 use crate::features::{
     LineSpec, LineSplitMode, build_line_specs, collect_block_translation,
-    format_markdown_hard_breaks, standard_batch_request, truncate_single_line,
+    format_markdown_hard_breaks, translate_batch_partial_items, truncate_single_line,
     unwrap_comment_soft_newlines,
 };
 
@@ -73,29 +72,11 @@ pub async fn handle_inlay_hint(
         return Vec::new();
     }
 
-    let req = standard_batch_request(texts, config);
-    let partial_items: Vec<Option<rstrans_engine::pipeline::BatchTranslateItem>> =
-        match engine.translate_batch_partial(req, cancel).await {
-            Ok(PartialBatchOutcome::Complete(batch)) => batch.items.into_iter().map(Some).collect(),
-            Ok(PartialBatchOutcome::RateLimited {
-                next_retry_after_secs,
-                items,
-                cache_hits,
-                skipped_count,
-            }) => {
-                tracing::debug!(
-                    next_retry_after_secs,
-                    cache_hits,
-                    skipped_count,
-                    "inlay hint batch rate-limited; emitting cached entries only"
-                );
-                items
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "inlay hint translation skipped/failed");
-                return Vec::new();
-            }
-        };
+    let Some(partial_items) =
+        translate_batch_partial_items(engine, texts, config, cancel, "inlay_hint").await
+    else {
+        return Vec::new();
+    };
 
     let mut hints = Vec::with_capacity(entries.len());
     let mut item_iter = partial_items.into_iter();
@@ -354,6 +335,69 @@ mod tests {
                 "@param depth 草图矩阵的深度。  \n@throws std::invalid_argument 如果宽度或深度为零。"
             ),
             InlayHintTooltip::String(_) => panic!("expected markdown tooltip"),
+        }
+    }
+
+    #[tokio::test]
+    async fn inlay_hint_emits_cached_entries_when_uncached_comment_is_rate_limited() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "已缓存提示" } }]
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::InlayHint;
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/partial_hint.rs";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "// Cached hint\nfn a() {}\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        let params = InlayHintParams {
+            text_document: TextDocumentIdentifier {
+                uri: Uri::from_str(uri).expect("uri"),
+            },
+            range: Range::new(Position::new(0, 0), Position::new(4, 0)),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        };
+        let initial =
+            handle_inlay_hint(&params, &docs, &engine, &cfg, CancellationToken::new()).await;
+        assert_eq!(initial.len(), 1);
+
+        mock.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "60"))
+            .mount(&mock)
+            .await;
+
+        docs.open(
+            uri.to_owned(),
+            2,
+            "rust".to_owned(),
+            "// Cached hint\nfn a() {}\n\n// Uncached hint\nfn b() {}\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        let partial =
+            handle_inlay_hint(&params, &docs, &engine, &cfg, CancellationToken::new()).await;
+        assert_eq!(
+            partial.len(),
+            1,
+            "cached inlay hint must survive when uncached comment hits 429"
+        );
+        match &partial[0].label {
+            InlayHintLabel::String(s) => assert_eq!(s, "已缓存提示"),
+            InlayHintLabel::LabelParts(_) => panic!("expected string inlay hint label"),
         }
     }
 }

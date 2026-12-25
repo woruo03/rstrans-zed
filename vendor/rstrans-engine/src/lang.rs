@@ -1,5 +1,7 @@
 //! Fast local script/language detection and bidirectional target selection.
 
+use crate::protect::{advance_eol, find_fenced_code_block_end, try_skip_inline_code_span};
+
 /// Script bucket counters used by [`detect_language`].
 #[derive(Default)]
 struct ScriptCounts {
@@ -143,8 +145,6 @@ fn try_skip_doc_tag(text: &str, start: usize) -> Option<usize> {
     Some(i)
 }
 
-use crate::protect::{advance_eol, find_fenced_code_block_end, try_skip_inline_code_span};
-
 fn try_skip_fenced_code_block(bytes: &[u8], start: usize) -> Option<usize> {
     find_fenced_code_block_end(bytes, start).map(|end| advance_eol(bytes, end))
 }
@@ -224,9 +224,9 @@ fn strip_non_prose_markup(text: &str) -> String {
         if let Some(ch) = rest.chars().next() {
             out.push(ch);
             i += ch.len_utf8();
-            if ch == '\n' {
+            if matches!(ch, '\n' | '\r') {
                 at_line_start = true;
-            } else if !matches!(ch, ' ' | '\t' | '\r') {
+            } else if !matches!(ch, ' ' | '\t') {
                 at_line_start = false;
             }
             at_token_boundary = ch.is_whitespace() || matches!(ch, '(' | '[' | '<' | '"' | '\'');
@@ -309,7 +309,7 @@ fn detect_language_from_counts(counts: &ScriptCounts) -> &'static str {
     // such as "a a a あ" (1 kana vs 3 latin).
     if counts.kana > 0
         && counts.kana + counts.cjk >= counts.hangul
-        && (counts.kana + counts.cjk) * 2 > counts.latin
+        && (counts.kana + counts.cjk) * 3 > total
     {
         return "ja";
     }

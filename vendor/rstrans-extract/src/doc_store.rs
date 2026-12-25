@@ -46,11 +46,6 @@ pub struct DocumentSnapshot {
 }
 
 impl DocumentSnapshot {
-    /// Document URI string.
-    pub fn uri(&self) -> &str {
-        &self.inner.uri
-    }
-
     /// Synchronized document version number.
     pub fn version(&self) -> i32 {
         self.inner.version
@@ -98,11 +93,6 @@ impl DocumentSnapshot {
     /// Extracted and merged comment blocks in document order.
     pub fn comments(&self) -> &[CommentBlock] {
         &self.inner.comments
-    }
-
-    /// Extracted string literals in document order.
-    pub fn strings(&self) -> &[StringSpan] {
-        &self.inner.strings
     }
 
     /// Find the comment block containing `pos` in O(log N) time.
@@ -207,11 +197,6 @@ enum SyncPolicy {
     ReplaceAnyVersion,
 }
 
-/// Concurrent in-memory store holding pre-extracted spans for open documents.
-///
-/// Pre-extracting `Vec<CommentBlock>` and `Vec<StringSpan>` avoids sharing or
-/// locking a `tree-sitter::Tree` across threads while keeping hover and viewport
-/// lookups lock-free and O(log N).
 const fn pack_merge_state(epoch: u64, mode: MergeLineComments) -> u64 {
     let mode_bit = match mode {
         MergeLineComments::Enabled => 1,
@@ -229,7 +214,17 @@ const fn unpack_merge_state(packed: u64) -> (u64, MergeLineComments) {
     (packed >> 1, mode)
 }
 
-/// Thread-safe cache of extracted document snapshots keyed by URI.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemergeMode {
+    CatchUpInserted,
+    ReplaceStaleSameVersion,
+}
+
+/// Concurrent in-memory store holding pre-extracted snapshots for open documents.
+///
+/// Pre-extracting `Arc<[CommentBlock]>` and `Arc<[StringSpan]>` avoids sharing or
+/// locking a `tree-sitter::Tree` across threads while keeping hover and viewport
+/// lookups lock-free and O(log N).
 #[derive(Debug)]
 pub struct DocStore {
     docs: DashMap<Arc<str>, Arc<DocumentEntry>>,
@@ -396,18 +391,26 @@ impl DocStore {
             unpack_merge_state(self.merge_state.load(AtomicOrdering::Acquire));
         let target = if let Some((fallback_epoch, fallback_mode)) = stale_epoch_fallback {
             if latest_epoch > fallback_epoch {
-                Some((latest_epoch, latest_mode, Some(fallback_epoch)))
+                Some((
+                    latest_epoch,
+                    latest_mode,
+                    RemergeMode::ReplaceStaleSameVersion,
+                ))
             } else {
-                Some((fallback_epoch, fallback_mode, Some(fallback_epoch)))
+                Some((
+                    fallback_epoch,
+                    fallback_mode,
+                    RemergeMode::ReplaceStaleSameVersion,
+                ))
             }
         } else if inserted && latest_epoch > merge_epoch {
-            Some((latest_epoch, latest_mode, None))
+            Some((latest_epoch, latest_mode, RemergeMode::CatchUpInserted))
         } else {
             None
         };
 
-        if let Some((target_epoch, target_mode, fallback_epoch)) = target {
-            self.apply_remerged_entry(entry, target_epoch, target_mode, fallback_epoch);
+        if let Some((target_epoch, target_mode, mode)) = target {
+            self.apply_remerged_entry(entry, target_epoch, target_mode, mode);
         }
     }
 
@@ -416,7 +419,7 @@ impl DocStore {
         entry: &Arc<DocumentEntry>,
         mut target_epoch: u64,
         mut target_mode: MergeLineComments,
-        fallback_epoch: Option<u64>,
+        mode: RemergeMode,
     ) {
         let version = entry.version;
         loop {
@@ -442,14 +445,14 @@ impl DocStore {
                 text: Arc::clone(&entry.text),
                 line_index: Arc::clone(&entry.line_index),
                 comments: remerged,
-                strings: re_extracted.strings.into(),
+                strings: Arc::clone(&entry.strings),
             });
             let mut retry_newer = false;
             self.docs.alter(entry.uri.as_ref(), |_, latest| {
                 let text_differs = latest.language_id != entry.language_id
                     || latest.text.as_str() != entry.text.as_str();
-                let can_apply = match fallback_epoch {
-                    Some(fb) => {
+                let can_apply = match mode {
+                    RemergeMode::ReplaceStaleSameVersion => {
                         if latest.version == version
                             && latest.merge_epoch > target_epoch
                             && text_differs
@@ -459,10 +462,10 @@ impl DocStore {
                         } else {
                             latest.version == version
                                 && (latest.merge_epoch < target_epoch
-                                    || (latest.merge_epoch == fb && text_differs))
+                                    || (latest.merge_epoch == target_epoch && text_differs))
                         }
                     }
-                    None => {
+                    RemergeMode::CatchUpInserted => {
                         latest.version == version
                             && latest.merge_epoch < target_epoch
                             && !text_differs
@@ -545,7 +548,7 @@ impl DocStore {
                     text: Arc::clone(&doc.text),
                     line_index: Arc::clone(&doc.line_index),
                     comments,
-                    strings: extracted.strings.into(),
+                    strings: Arc::clone(&doc.strings),
                 })
             };
             // Only replace if no newer document version or merge epoch raced ahead during re-extraction.
@@ -655,7 +658,7 @@ fn extract_spans(
 }
 
 fn compare_pos(a: Position, b: Position) -> Ordering {
-    (a.line, a.character).cmp(&(b.line, b.character))
+    a.cmp(&b)
 }
 
 fn range_contains_inclusive(range: Range, pos: Position) -> bool {
@@ -1176,6 +1179,53 @@ mod tests {
     }
 
     #[test]
+    fn same_version_stale_edit_applies_after_epoch_advance() {
+        let store = DocStore::new();
+        let uri = "file:///epoch_advance.rs";
+        store.sync(
+            sync_params(uri, 2, "rust", "// a\n// b\nfn f() {}\n"),
+            1024 * 1024,
+        );
+        store.reextract_all(MergeLineComments::Disabled);
+        store.reextract_all(MergeLineComments::Enabled);
+
+        let newer_src = "// one\n// two\nfn h() {}\n";
+        let newer_text = Arc::new(newer_src.to_owned());
+        let newer_idx = Arc::new(LineIndex::new(&newer_text));
+        let newer_spans = extract_spans(uri, "rust", &newer_text, &newer_idx);
+        let newer_comments = merge_comments_with_options(
+            newer_spans.comments,
+            &newer_text,
+            &newer_idx,
+            MergeLineComments::Enabled,
+        );
+        let stale_entry_ep2 = Arc::new(DocumentEntry {
+            uri: Arc::from(uri),
+            version: 2,
+            language_id: Arc::from("rust"),
+            merge_adjacent: MergeLineComments::Enabled,
+            merge_epoch: 0,
+            text: Arc::clone(&newer_text),
+            line_index: Arc::clone(&newer_idx),
+            comments: newer_comments.into(),
+            strings: newer_spans.strings.into(),
+        });
+        store.apply_remerged_entry(
+            &stale_entry_ep2,
+            2,
+            MergeLineComments::Enabled,
+            RemergeMode::ReplaceStaleSameVersion,
+        );
+        let after = store.get_snapshot(uri).expect("snapshot");
+        assert_eq!(
+            after.text(),
+            newer_src,
+            "same-version edit must apply after epoch advances from 1 to 2"
+        );
+        assert_eq!(after.inner.merge_epoch, 2, "snapshot must carry epoch 2");
+    }
+
+    #[test]
     fn comments_in_range_and_has_code_before_with_bom() {
         let src = "\u{FEFF}  /* a */ /* b */\n// c\nlet x = 1; // d\n";
         let store = DocStore::new();
@@ -1225,5 +1275,35 @@ mod tests {
             0,
         );
         assert!(inverted.is_empty(), "inverted range returns empty slice");
+    }
+
+    #[test]
+    fn reextract_all_reuses_strings_arc_and_contains_tracks_lifecycle() {
+        let store = DocStore::new();
+        let uri = "file:///reuse_strings.rs";
+        let src = "// first line\n// second line\nlet msg = \"Connection failed\";\n";
+        assert!(!store.contains(uri), "unopened URI must not be contained");
+
+        store.sync(sync_params(uri, 1, "rust", src), 1024 * 1024);
+        assert!(store.contains(uri), "synced URI must be contained");
+
+        let snap_before = store.get_snapshot(uri).expect("snapshot before");
+        assert_eq!(snap_before.comments().len(), 1, "adjacent comments merged");
+        let strings_before = Arc::clone(&snap_before.inner.strings);
+
+        store.reextract_all(MergeLineComments::Disabled);
+        let snap_after = store.get_snapshot(uri).expect("snapshot after");
+        assert_eq!(
+            snap_after.comments().len(),
+            2,
+            "disabling merge splits comments"
+        );
+        assert!(
+            Arc::ptr_eq(&strings_before, &snap_after.inner.strings),
+            "reextract_all must reuse existing strings Arc without reallocation"
+        );
+
+        store.close(uri);
+        assert!(!store.contains(uri), "closed URI must not be contained");
     }
 }

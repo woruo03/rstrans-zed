@@ -1725,4 +1725,68 @@ mod diagnostics_and_hover {
             i64::try_from(MAX_PENDING_HOVERS + 9).expect("fits i64")
         )));
     }
+
+    #[test]
+    fn wave4_ref_def_backtick_placeholder_setext_and_cr_regressions() {
+        assert_eq!(
+            parse_ref_link_def("[Note]: <T> must implement Send."),
+            None,
+            "prose line starting with [Tag]: must not be misclassified as ref-def"
+        );
+        assert_eq!(
+            parse_ref_link_def("[ok]: https://example.com \"Title\""),
+            Some(("ok", "https://example.com")),
+            "valid ref-def with quoted title must still parse"
+        );
+
+        let unclosed_double = [MaskedLink::Target {
+            label: "a `b`".to_owned(),
+            target: "https://example.com".to_owned(),
+        }];
+        let restored = restore_markdown_links("见 ``foo `bar` [a `b`](`LNK0`)", &unclosed_double);
+        assert!(
+            restored.contains("[a `b`](https://example.com)"),
+            "unclosed double-backtick run must not drop link: {restored}"
+        );
+
+        let sym_targets = [MaskedLink::Full("`Arc`".to_owned())];
+        assert_eq!(
+            restore_markdown_links("使用 SYM0`foo` 结束", &sym_targets),
+            "使用 `Arc``foo` 结束",
+            "adjacent code span backtick must not be stolen by bare SYM0"
+        );
+        assert_eq!(
+            restore_markdown_links("value `1 + SYM0` end", &sym_targets),
+            "value `1 + `Arc`` end",
+            "closing backtick of enclosing code span must not be stolen by bare SYM0"
+        );
+
+        let setext = "Title Line\n===\n\nBody.";
+        let segs = split_hover_markdown(setext, ClangdHeadingMode::Preserve);
+        let reassembled =
+            reassemble_hover_markdown(setext, &segs, &[batch_item("标题行"), batch_item("正文。")])
+                .expect("reassembled setext");
+        assert_eq!(
+            reassembled, "标题行\n===\n\n正文。",
+            "setext H1 underline must stay attached with single newline"
+        );
+
+        let list_bs = split_hover_markdown(
+            "- first line\\\\\\\n  second line",
+            ClangdHeadingMode::Preserve,
+        );
+        assert_eq!(
+            list_bs.len(),
+            2,
+            "odd backslash run on list item must trigger hard break: {list_bs:?}"
+        );
+
+        let cr_only = "Line one.\r\rLine two.";
+        let cr_segs = split_hover_markdown(cr_only, ClangdHeadingMode::Preserve);
+        assert_eq!(
+            cr_segs.len(),
+            2,
+            "standalone CR paragraphs must split cleanly"
+        );
+    }
 }

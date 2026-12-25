@@ -21,7 +21,8 @@ use crate::providers::{
 };
 use crate::rate_limit::RateLimiter;
 use crate::store::{
-    StoreEntry, StoreKey, TranslationStore, update_len_prefixed, update_len_prefixed_lang,
+    StoreEntry, StoreKey, StoreKeyRef, TranslationStore, update_len_prefixed,
+    update_len_prefixed_lang,
 };
 
 const DEFAULT_COOLDOWN_FALLBACK_SECS: u64 = 1;
@@ -71,8 +72,12 @@ struct ChunkExecContext<'a> {
 }
 
 #[derive(Debug)]
-struct FlightOutput {
-    items: Vec<(String, Arc<str>)>,
+enum FlightOutput {
+    Complete(Vec<(String, Arc<str>)>),
+    RateLimited {
+        next_retry_after_secs: u64,
+        completed: Vec<Option<(String, Arc<str>)>>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +102,7 @@ pub struct BatchTranslateRequest {
     pub target_lang: Option<String>,
     /// Whether to skip items already written in the target language.
     pub skip_target_lang: SkipTargetLang,
-    /// Translation prompt mode (standard or variable-name phrasing).
+    /// Translation mode (`standard`).
     pub mode: TranslateMode,
 }
 
@@ -271,10 +276,10 @@ impl TranslationEngine {
         let reset_ids = {
             let mut state = write_state(&self.inner.state);
             // Borrow existing slots without draining so state stays intact if building unwinds.
-            let existing: HashMap<Arc<str>, &ProviderSlot> = state
+            let existing: HashMap<&str, &ProviderSlot> = state
                 .slots
                 .iter()
-                .map(|slot| (Arc::clone(&slot.id), slot))
+                .map(|slot| (slot.id.as_ref(), slot))
                 .collect();
             let (new_slots, reset_ids) = build_slots(&config, &existing, &self.inner.clock);
             let new_glossary = Glossary::from_config(&config.glossary);
@@ -383,33 +388,48 @@ impl TranslationEngine {
         };
 
         // Layers 3-6: Single-flight deduplication and chunked ordered failover.
-        let flight_out = match self
+        let flight_out = self
             .translate_misses(enabled_slots, miss_texts, ctx, &cancel)
-            .await
-        {
-            Ok(out) => out,
-            Err(EngineError::AllProvidersRateLimited {
-                next_retry_after_secs,
-            }) => {
-                return Ok(PartialBatchOutcome::RateLimited {
+            .await?;
+
+        let is_rate_limited = matches!(&*flight_out, FlightOutput::RateLimited { .. });
+        if is_rate_limited {
+            let (next_retry_after_secs, mut completed_slots) = match Arc::try_unwrap(flight_out) {
+                Ok(FlightOutput::RateLimited {
                     next_retry_after_secs,
-                    items: results,
-                    cache_hits,
-                    skipped_count,
-                });
-            }
-            Err(err) => return Err(err),
-        };
-
-        let network_translated =
-            scatter_flight_output(flight_out, &miss_slots, &mut unique_counts, &mut results);
-
-        Ok(complete_batch_outcome(
-            results,
-            cache_hits,
-            network_translated,
-            skipped_count,
-        ))
+                    completed,
+                }) => (next_retry_after_secs, completed),
+                Ok(FlightOutput::Complete(_)) => unreachable!("checked RateLimited variant"),
+                Err(shared) => match &*shared {
+                    FlightOutput::RateLimited {
+                        next_retry_after_secs,
+                        completed,
+                    } => (*next_retry_after_secs, completed.clone()),
+                    FlightOutput::Complete(_) => unreachable!("checked RateLimited variant"),
+                },
+            };
+            scatter_partial_slots(
+                &mut completed_slots,
+                &miss_slots,
+                &mut unique_counts,
+                &mut results,
+            );
+            Ok(PartialBatchOutcome::RateLimited {
+                next_retry_after_secs,
+                items: results,
+                cache_hits,
+                skipped_count,
+            })
+        } else {
+            let network_translated =
+                scatter_flight_output(flight_out, &miss_slots, &mut unique_counts, &mut results);
+            Ok(complete_batch_outcome(
+                results,
+                cache_hits,
+                network_translated,
+                skipped_count,
+            ))
+        }
     }
 
     fn snapshot_batch_params(
@@ -475,10 +495,13 @@ impl TranslationEngine {
                 let out = engine
                     .translate_via_providers(&enabled_slots, &unique_texts, &ctx, &upstream_cancel)
                     .await?;
-                if out.items.len() != unique_texts.len() {
+                let actual_len = match &out {
+                    FlightOutput::Complete(items) => items.len(),
+                    FlightOutput::RateLimited { completed, .. } => completed.len(),
+                };
+                if actual_len != unique_texts.len() {
                     return Err(EngineError::InvalidResponse(format!(
-                        "provider returned {} items for {} unique texts",
-                        out.items.len(),
+                        "provider returned {actual_len} items for {} unique texts",
                         unique_texts.len()
                     )));
                 }
@@ -535,7 +558,7 @@ impl TranslationEngine {
                             opt.unwrap_or_else(|| (texts[i].clone(), Arc::clone(&slot.id)))
                         })
                         .collect();
-                    return Ok(FlightOutput { items });
+                    return Ok(FlightOutput::Complete(items));
                 }
                 Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
                 Err(err) => {
@@ -554,9 +577,6 @@ impl TranslationEngine {
                             .or_else(|| err.retry_after().map(|d| ceil_secs(d).max(1)))
                             .unwrap_or(DEFAULT_COOLDOWN_FALLBACK_SECS);
                         min_retry_after = Some(min_retry_after.map_or(secs, |cur| cur.min(secs)));
-                    } else if let Some(secs) = err.retry_after().map(|d| ceil_secs(d).max(1)) {
-                        saw_rate_limit_or_open = true;
-                        min_retry_after = Some(min_retry_after.map_or(secs, |cur| cur.min(secs)));
                     } else if saw_non_rate_limit_err.is_none() {
                         saw_non_rate_limit_err = Some(err);
                     }
@@ -565,8 +585,9 @@ impl TranslationEngine {
         }
 
         if saw_rate_limit_or_open && saw_non_rate_limit_err.is_none() {
-            return Err(EngineError::AllProvidersRateLimited {
+            return Ok(FlightOutput::RateLimited {
                 next_retry_after_secs: min_retry_after.unwrap_or(DEFAULT_COOLDOWN_FALLBACK_SECS),
+                completed,
             });
         }
         Err(saw_non_rate_limit_err.unwrap_or(EngineError::NoProvidersConfigured))
@@ -635,18 +656,16 @@ impl TranslationEngine {
             if slot.provider.is_none() {
                 continue;
             }
-            let keys: Vec<StoreKey> = unresolved
+            let keys: Vec<StoreKeyRef<'_>> = unresolved
                 .iter()
-                .map(|&u_idx| {
-                    make_store_key(
-                        &slot.id,
-                        &slot.fingerprint,
-                        &unique_texts[u_idx],
-                        ctx.source_lang,
-                        ctx.target_lang,
-                        ctx.glossary_hash,
-                        ctx.mode,
-                    )
+                .map(|&u_idx| StoreKeyRef {
+                    provider_id: slot.id.as_ref(),
+                    provider_fingerprint: slot.fingerprint.as_ref(),
+                    text: &unique_texts[u_idx],
+                    source_lang: ctx.source_lang,
+                    target_lang: ctx.target_lang,
+                    glossary_hash: ctx.glossary_hash,
+                    mode: ctx.mode,
                 })
                 .collect();
             let cached = match self.inner.store.get_batch(&keys).await {
@@ -909,17 +928,12 @@ fn scatter_cache_hits(
     (miss_texts, miss_slots, cache_hits)
 }
 
-fn scatter_flight_output(
-    flight_out: Arc<FlightOutput>,
+fn scatter_partial_slots(
+    translated_slots: &mut [Option<(String, Arc<str>)>],
     miss_slots: &[(usize, usize, usize)],
     unique_counts: &mut [usize],
     results: &mut [Option<BatchTranslateItem>],
-) -> usize {
-    let mut translated_slots: Vec<Option<(String, Arc<str>)>> = match Arc::try_unwrap(flight_out) {
-        Ok(owned) => owned.items.into_iter().map(Some).collect(),
-        Err(shared) => shared.items.iter().cloned().map(Some).collect(),
-    };
-
+) {
     for &(orig_idx, m_idx, u_idx) in miss_slots {
         let rem = &mut unique_counts[u_idx];
         *rem = rem.saturating_sub(1);
@@ -937,6 +951,23 @@ fn scatter_flight_output(
             });
         }
     }
+}
+
+fn scatter_flight_output(
+    flight_out: Arc<FlightOutput>,
+    miss_slots: &[(usize, usize, usize)],
+    unique_counts: &mut [usize],
+    results: &mut [Option<BatchTranslateItem>],
+) -> usize {
+    let mut translated_slots: Vec<Option<(String, Arc<str>)>> = match Arc::try_unwrap(flight_out) {
+        Ok(FlightOutput::Complete(items)) => items.into_iter().map(Some).collect(),
+        Ok(FlightOutput::RateLimited { completed, .. }) => completed,
+        Err(shared) => match &*shared {
+            FlightOutput::Complete(items) => items.iter().cloned().map(Some).collect(),
+            FlightOutput::RateLimited { completed, .. } => completed.clone(),
+        },
+    };
+    scatter_partial_slots(&mut translated_slots, miss_slots, unique_counts, results);
     miss_slots.len()
 }
 
@@ -946,9 +977,29 @@ enum SlotAvailability {
     InitFailed,
 }
 
+fn resolve_slot_limits(
+    prov_cfg: &ProviderConfig,
+    provider: Option<&dyn TranslationProvider>,
+) -> (BatchConfig, RateLimitConfig) {
+    let mut batch = prov_cfg.batch.clone().unwrap_or_else(|| {
+        provider.map_or_else(BatchConfig::default, TranslationProvider::default_batch)
+    });
+    if let Some(cap) = provider.and_then(TranslationProvider::max_items_cap) {
+        // Enforce hard single-item cap (e.g. Google GET, Bing WebV3) per token & permit.
+        batch.max_items = batch.max_items.max(1).min(cap.max(1));
+    }
+    let rl_cfg = prov_cfg.rate_limit.clone().unwrap_or_else(|| {
+        provider.map_or_else(
+            RateLimitConfig::default,
+            TranslationProvider::default_rate_limit,
+        )
+    });
+    (batch, rl_cfg)
+}
+
 fn build_slots(
     config: &RuntimeConfig,
-    existing: &HashMap<Arc<str>, &ProviderSlot>,
+    existing: &HashMap<&str, &ProviderSlot>,
     clock: &Arc<dyn Clock>,
 ) -> (Vec<ProviderSlot>, Vec<String>) {
     let mut slots = Vec::with_capacity(config.providers.len());
@@ -964,21 +1015,7 @@ fn build_slots(
         {
             // Reuse existing HTTP client pool, circuit breaker, and rate-limiter state across
             // unrelated settings updates so bursts and concurrency limits cannot be bypassed.
-            let mut batch = prov_cfg.batch.clone().unwrap_or_else(|| {
-                prev_slot
-                    .provider
-                    .as_ref()
-                    .map_or_else(BatchConfig::default, |p| p.default_batch())
-            });
-            if let Some(cap) = prev_slot.provider.as_ref().and_then(|p| p.max_items_cap()) {
-                batch.max_items = batch.max_items.max(1).min(cap.max(1));
-            }
-            let rl_cfg = prov_cfg.rate_limit.clone().unwrap_or_else(|| {
-                prev_slot
-                    .provider
-                    .as_ref()
-                    .map_or_else(RateLimitConfig::default, |p| p.default_rate_limit())
-            });
+            let (batch, rl_cfg) = resolve_slot_limits(prov_cfg, prev_slot.provider.as_deref());
             let limiter = if prev_slot.limiter.matches_concurrency(&rl_cfg) {
                 prev_slot.limiter.update_pacing(&rl_cfg);
                 prev_slot.limiter.clone()
@@ -1034,18 +1071,7 @@ fn build_provider_runtime(
 ) {
     match build_provider(prov_cfg, &config.network) {
         Ok(provider) => {
-            let mut batch = prov_cfg
-                .batch
-                .clone()
-                .unwrap_or_else(|| provider.default_batch());
-            if let Some(cap) = provider.max_items_cap() {
-                // Enforce hard single-item cap (e.g. Google GET, Bing WebV3) per token & permit.
-                batch.max_items = batch.max_items.max(1).min(cap.max(1));
-            }
-            let rl_cfg = prov_cfg
-                .rate_limit
-                .clone()
-                .unwrap_or_else(|| provider.default_rate_limit());
+            let (batch, rl_cfg) = resolve_slot_limits(prov_cfg, Some(provider.as_ref()));
             (
                 Some(provider),
                 None,
@@ -1054,8 +1080,7 @@ fn build_provider_runtime(
             )
         }
         Err(err) => {
-            let batch = prov_cfg.batch.clone().unwrap_or_default();
-            let rl_cfg = prov_cfg.rate_limit.clone().unwrap_or_default();
+            let (batch, rl_cfg) = resolve_slot_limits(prov_cfg, None);
             (
                 None,
                 Some(err.to_string()),
