@@ -5,8 +5,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rstrans_protocol::config::{CircuitBreakerConfig, ProviderType};
-use rstrans_protocol::types::{CircuitBreakerStateKind, ProviderStatus};
+use rstrans_protocol::config::CircuitBreakerConfig;
+use rstrans_protocol::types::CircuitBreakerStateKind;
 
 pub use crate::error::TripReason;
 use crate::error::ceil_secs;
@@ -526,6 +526,21 @@ impl CircuitBreaker {
         inner.state.kind()
     }
 
+    /// Return the current consecutive trip count.
+    #[cfg(feature = "test-util")]
+    pub fn consecutive_trips(&self) -> u32 {
+        let inner = lock_circuit(&self.inner);
+        match &inner.state {
+            CircuitState::Closed { .. } => 0,
+            CircuitState::Open {
+                consecutive_trips, ..
+            }
+            | CircuitState::HalfOpen {
+                consecutive_trips, ..
+            } => *consecutive_trips,
+        }
+    }
+
     /// Return seconds remaining until the next probe attempt if currently cooling down
     /// or while a `HalfOpen` probe is in flight.
     pub fn retry_after_secs(&self) -> Option<u64> {
@@ -540,56 +555,6 @@ impl CircuitBreaker {
             return Some(1);
         }
         inner.remaining_open_secs()
-    }
-
-    /// Build a protocol [`ProviderStatus`] snapshot for this breaker.
-    pub fn status(
-        &self,
-        provider_id: &str,
-        provider_type: ProviderType,
-        enabled: ProviderEnabled,
-    ) -> ProviderStatus {
-        let inner = lock_circuit(&self.inner);
-        let (state, retry_after_secs) = match &inner.state {
-            CircuitState::Open { .. } => {
-                if let Some(secs) = inner.remaining_open_secs() {
-                    (CircuitBreakerStateKind::Open, Some(secs))
-                } else {
-                    (CircuitBreakerStateKind::HalfOpen, None)
-                }
-            }
-            CircuitState::HalfOpen {
-                probe_in_flight: true,
-                ..
-            } => (CircuitBreakerStateKind::HalfOpen, Some(1)),
-            CircuitState::Closed { .. }
-            | CircuitState::HalfOpen {
-                probe_in_flight: false,
-                ..
-            } => (inner.state.kind(), None),
-        };
-        let (consecutive_failures, consecutive_trips) = match &inner.state {
-            CircuitState::Closed {
-                consecutive_failures,
-            } => (*consecutive_failures, 0),
-            CircuitState::Open {
-                consecutive_trips, ..
-            }
-            | CircuitState::HalfOpen {
-                consecutive_trips, ..
-            } => (0, *consecutive_trips),
-        };
-
-        ProviderStatus {
-            id: provider_id.to_owned(),
-            r#type: provider_type,
-            enabled: enabled.as_flag(),
-            state,
-            retry_after_secs,
-            consecutive_failures,
-            consecutive_trips,
-            last_error: inner.last_error.clone(),
-        }
     }
 }
 

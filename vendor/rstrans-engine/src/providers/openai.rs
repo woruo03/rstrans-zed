@@ -11,29 +11,30 @@ use tokio_util::sync::CancellationToken;
 use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
-    ProviderFuture, TranslateMode, TranslationProvider, append_path_segment,
-    build_http_client_for_url, contains_ascii_ci, ensure_non_empty_translations, find_ascii_ci,
-    is_localhost_url, resolve_endpoint, resolve_optional_api_key, send_checked_text,
+    TranslateMode, TranslationProvider, append_path_segment, build_http_client_for_url,
+    contains_ascii_ci, ensure_non_empty_translations, find_ascii_ci, is_localhost_url,
+    resolve_endpoint, resolve_optional_api_key, send_checked_text,
 };
+use crate::store::BoxFuture;
 
 /// Default base URL for OpenAI-compatible API calls (`DeepSeek`).
-pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com/v1";
+const DEFAULT_BASE_URL: &str = "https://api.deepseek.com/v1";
 /// Default model identifier.
-pub const DEFAULT_MODEL: &str = "deepseek-chat";
+const DEFAULT_MODEL: &str = "deepseek-chat";
 
 /// OpenAI-compatible chat completions backend.
 pub struct OpenAiProvider {
     id: String,
     endpoint: String,
     model: String,
-    api_key: Option<String>,
+    auth_header: Option<reqwest::header::HeaderValue>,
     client: Client,
     force_minimal: AtomicBool,
 }
 
 impl fmt::Debug for OpenAiProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let redacted = self.api_key.as_ref().map(|_| "[REDACTED]");
+        let redacted = self.auth_header.as_ref().map(|_| "[REDACTED]");
         f.debug_struct("OpenAiProvider")
             .field("id", &self.id)
             .field("endpoint", &self.endpoint)
@@ -99,14 +100,20 @@ impl OpenAiProvider {
             )));
         }
 
-        if let Some(key) = &api_key {
-            reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| {
-                EngineError::Config(format!(
-                    "provider '{}' (openaiCompatible) API key contains invalid HTTP header characters",
-                    cfg.id
-                ))
-            })?;
-        }
+        let auth_header = match api_key {
+            Some(key) => {
+                let mut hv = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))
+                    .map_err(|_| {
+                        EngineError::Config(format!(
+                            "provider '{}' (openaiCompatible) API key contains invalid HTTP header characters",
+                            cfg.id
+                        ))
+                    })?;
+                hv.set_sensitive(true);
+                Some(hv)
+            }
+            None => None,
+        };
         let endpoint = append_path_segment(&base_url, "/chat/completions");
         let client = build_http_client_for_url(&endpoint, proxy, timeout_ms)?;
         let force_minimal = AtomicBool::new(is_reasoning_model(&model));
@@ -114,7 +121,7 @@ impl OpenAiProvider {
             id: cfg.id.clone(),
             endpoint,
             model,
-            api_key,
+            auth_header,
             client,
             force_minimal,
         })
@@ -200,8 +207,8 @@ impl OpenAiProvider {
             ],
         };
         let mut req = self.client.post(&self.endpoint).json(&body);
-        if let Some(key) = &self.api_key {
-            req = req.bearer_auth(key);
+        if let Some(auth) = &self.auth_header {
+            req = req.header(reqwest::header::AUTHORIZATION, auth.clone());
         }
         send_checked_text(req, cancel).await
     }
@@ -279,7 +286,7 @@ impl TranslationProvider for OpenAiProvider {
         glossary_prompt: Option<&'a str>,
         mode: TranslateMode,
         cancel: CancellationToken,
-    ) -> ProviderFuture<'a, Result<Vec<String>, EngineError>> {
+    ) -> BoxFuture<'a, Result<Vec<String>, EngineError>> {
         Box::pin(async move {
             if items.is_empty() {
                 return Ok(Vec::new());
@@ -438,6 +445,12 @@ fn parse_translations_json(content: &str, expected_len: usize) -> Result<Vec<Str
         return Ok(items);
     }
 
+    // Never scan nested string arrays inside a standalone non-matching JSON object
+    // (e.g. `{"error":"overloaded","hints":["retry later"]}`).
+    if serde_json::from_str::<serde_json::Value>(cleaned).is_ok_and(|v| v.is_object()) {
+        return try_parse_json_items(cleaned, expected_len);
+    }
+
     // Try extracting a fenced code block embedded after prose preamble.
     // Try both first and last closing fences so JSON strings containing ``` still parse.
     for fenced in extract_embedded_fenced_candidates(without_think)
@@ -449,26 +462,65 @@ fn parse_translations_json(content: &str, expected_len: usize) -> Result<Vec<Str
         }
     }
 
-    // Scan candidate `{` and `[` positions with streaming deserialization so prose containing
-    // `{count}` or `[idx]` before/after the JSON payload never breaks extraction.
-    for (pos, ch) in without_think.char_indices() {
-        let slice = &without_think[pos..];
-        let parsed = match ch {
-            '{' => serde_json::Deserializer::from_str(slice)
-                .into_iter::<TranslationsEnvelope>()
-                .next()
-                .and_then(Result::ok)
-                .map(|env| env.translations),
-            '[' => serde_json::Deserializer::from_str(slice)
-                .into_iter::<Vec<String>>()
-                .next()
-                .and_then(Result::ok),
-            _ => continue,
-        };
-        if let Some(items) = parsed
-            && items.len() == expected_len
-        {
-            return Ok(items);
+    // Pass 1: scan `{` positions for a `TranslationsEnvelope` matching `expected_len`,
+    // skipping full byte spans of valid non-matching JSON objects so prose quoting input
+    // arrays or wrapping error objects never hijacks extraction.
+    let bytes = without_think.as_bytes();
+    let mut pos = 0_usize;
+    while pos < bytes.len() {
+        if bytes[pos] == b'{' {
+            let slice = &without_think[pos..];
+            let mut env_stream =
+                serde_json::Deserializer::from_str(slice).into_iter::<TranslationsEnvelope>();
+            if let Some(Ok(env)) = env_stream.next() {
+                if env.translations.len() == expected_len {
+                    return Ok(env.translations);
+                }
+                if env_stream.byte_offset() > 0 {
+                    pos += env_stream.byte_offset();
+                    continue;
+                }
+            } else {
+                let mut skip_stream =
+                    serde_json::Deserializer::from_str(slice).into_iter::<serde::de::IgnoredAny>();
+                if matches!(skip_stream.next(), Some(Ok(_))) && skip_stream.byte_offset() > 0 {
+                    pos += skip_stream.byte_offset();
+                    continue;
+                }
+            }
+        }
+        pos += 1;
+    }
+
+    // Pass 2: scan `[` positions for a bare `Vec<String>` matching `expected_len`,
+    // skipping full byte spans of valid non-matching JSON objects so nested arrays
+    // inside prose-wrapped error objects are never misread as translations.
+    let mut pos = 0_usize;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'{' => {
+                let mut stream = serde_json::Deserializer::from_str(&without_think[pos..])
+                    .into_iter::<serde::de::IgnoredAny>();
+                if matches!(stream.next(), Some(Ok(_))) && stream.byte_offset() > 0 {
+                    pos += stream.byte_offset();
+                    continue;
+                }
+                pos += 1;
+            }
+            b'[' => {
+                if let Some(items) = serde_json::Deserializer::from_str(&without_think[pos..])
+                    .into_iter::<Vec<String>>()
+                    .next()
+                    .and_then(Result::ok)
+                    && items.len() == expected_len
+                {
+                    return Ok(items);
+                }
+                pos += 1;
+            }
+            _ => {
+                pos += 1;
+            }
         }
     }
 
@@ -736,6 +788,60 @@ mod tests {
                 expect_minimal,
                 "model {model} initial force_minimal mismatch"
             );
+            assert!(
+                provider
+                    .auth_header
+                    .as_ref()
+                    .is_some_and(reqwest::header::HeaderValue::is_sensitive),
+                "pre-built Authorization HeaderValue must be marked sensitive"
+            );
         }
+    }
+
+    #[test]
+    fn parse_translations_json_rejects_nested_error_arrays_and_prefers_envelope_over_quoted_array()
+    {
+        let err_obj = r#"{"error":"overloaded","hints":["retry later"]}"#;
+        assert!(
+            parse_translations_json(err_obj, 1).is_err(),
+            "standalone JSON error object must not yield nested hints array"
+        );
+
+        let fenced_err_obj = "```json\n{\"error\":\"overloaded\",\"hints\":[\"retry later\"]}\n```";
+        assert!(
+            parse_translations_json(fenced_err_obj, 1).is_err(),
+            "fenced JSON error object must not yield nested hints array"
+        );
+
+        let prose_err_obj =
+            "Upstream returned: {\"error\":\"overloaded\",\"hints\":[\"retry later\"]}";
+        assert!(
+            parse_translations_json(prose_err_obj, 1).is_err(),
+            "prose-wrapped JSON error object must skip full object span and not yield nested hints"
+        );
+
+        let prose_nested_env =
+            "Upstream returned: {\"error\":\"overloaded\",\"debug\":{\"translations\":[\"fake\"]}}";
+        assert!(
+            parse_translations_json(prose_nested_env, 1).is_err(),
+            "prose-wrapped JSON error object must skip full object span and not yield nested envelope"
+        );
+
+        let quoted_then_envelope = "Translated [\"Hello\"] ->\n{\"translations\":[\"你好\"]}";
+        assert_eq!(
+            parse_translations_json(quoted_then_envelope, 1)
+                .expect("envelope should win over earlier quoted input array"),
+            vec!["你好"],
+            "Pass 1 must match TranslationsEnvelope before Pass 2 considers bare arrays"
+        );
+
+        let obj_then_bare_array =
+            "Meta {\"unrelated\":1,\"tags\":[\"ignore\"]} then:\n[\"最终译文\"]";
+        assert_eq!(
+            parse_translations_json(obj_then_bare_array, 1)
+                .expect("bare array after skipped unrelated JSON object"),
+            vec!["最终译文"],
+            "Pass 2 must skip valid non-matching JSON object span and still extract following bare array"
+        );
     }
 }

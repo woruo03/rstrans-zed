@@ -195,28 +195,38 @@ pub fn restore(protected: &ProtectedText, translated: &str) -> RestoreResult {
     }
 }
 
-/// Escape raw text as HTML and normalize `\r\n` -> `\n` -> `<br>` directly into `out`.
+/// Escape raw text as HTML and normalize `\r\n`, `\n`, and standalone `\r` to `<br>` into `out`.
 fn encode_html_fragment_into(raw: &str, out: &mut String) {
     let escaped = html_escape::encode_text(raw);
-    if !escaped.contains('\n') {
-        out.push_str(&escaped);
+    encode_escaped_html_newlines_into(&escaped, out);
+}
+
+fn encode_escaped_html_newlines_into(escaped: &str, out: &mut String) {
+    if !escaped.contains(['\n', '\r']) {
+        out.push_str(escaped);
         return;
     }
     let bytes = escaped.as_bytes();
     let mut start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'\n' {
-            let end = if i > start && bytes[i - 1] == b'\r' {
-                i - 1
-            } else {
-                i
-            };
-            out.push_str(&escaped[start..end]);
+        if bytes[i] == b'\r' {
+            out.push_str(&escaped[start..i]);
             out.push_str("<br>");
-            start = i + 1;
+            i += if bytes.get(i + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            };
+            start = i;
+        } else if bytes[i] == b'\n' {
+            out.push_str(&escaped[start..i]);
+            out.push_str("<br>");
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
         }
-        i += 1;
     }
     if start < escaped.len() {
         out.push_str(&escaped[start..]);
@@ -226,11 +236,39 @@ fn encode_html_fragment_into(raw: &str, out: &mut String) {
 #[cfg(test)]
 fn encode_html_fragment(raw: &str) -> Cow<'_, str> {
     let escaped = html_escape::encode_text(raw);
-    if !escaped.contains('\n') {
+    if !escaped.contains(['\n', '\r']) {
         return escaped;
     }
     let mut out = String::with_capacity(escaped.len() + 16);
-    encode_html_fragment_into(raw, &mut out);
+    encode_escaped_html_newlines_into(&escaped, &mut out);
+    Cow::Owned(out)
+}
+
+fn normalize_eols_to_lf(s: &str) -> Cow<'_, str> {
+    if !s.contains('\r') {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push_str(&s[start..i]);
+            out.push('\n');
+            i += if bytes.get(i + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            };
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < s.len() {
+        out.push_str(&s[start..]);
+    }
     Cow::Owned(out)
 }
 
@@ -275,18 +313,10 @@ fn restore_html_spans(protected: &ProtectedText, translated: &str) -> RestoreRes
 
     let mut missing_tokens = Vec::new();
     for ph in &protected.placeholders {
-        let rep_lf: Cow<'_, str> = if ph.replacement.contains('\r') {
-            Cow::Owned(ph.replacement.replace("\r\n", "\n"))
-        } else {
-            Cow::Borrowed(ph.replacement.as_str())
-        };
-        let orig_lf: Cow<'_, str> = if ph.original.contains('\r') {
-            Cow::Owned(ph.original.replace("\r\n", "\n"))
-        } else {
-            Cow::Borrowed(ph.original.as_str())
-        };
-        // Restore exact CRLF line endings for protected spans whose source contained CRLF.
-        if ph.replacement.contains("\r\n")
+        let rep_lf = normalize_eols_to_lf(&ph.replacement);
+        let orig_lf = normalize_eols_to_lf(&ph.original);
+        // Restore exact CR/CRLF line endings for protected spans whose source contained '\r'.
+        if ph.replacement.contains('\r')
             && !text.contains(&ph.replacement)
             && text.contains(rep_lf.as_ref())
         {
@@ -401,16 +431,16 @@ fn match_common_prefix_token(
         return None;
     }
     let end = after_digits + 2;
-    let idx = digits.parse::<usize>().ok()?;
-    if parsed
-        .get(idx)
-        .copied()
-        .flatten()
-        .is_some_and(|(_, expected_digits)| expected_digits == digits)
+    if let Ok(idx) = digits.parse::<usize>()
+        && parsed
+            .get(idx)
+            .copied()
+            .flatten()
+            .is_some_and(|(_, expected_digits)| expected_digits == digits)
     {
         return Some((idx, end));
     }
-    // Fallback linear match if indices weren't dense 0..N.
+    // Fallback linear match if indices weren't dense 0..N or overflowed usize.
     parsed
         .iter()
         .enumerate()
@@ -518,9 +548,11 @@ pub(crate) fn find_fenced_code_block_end(bytes: &[u8], fence_start: usize) -> Op
             lp += 1;
         }
         let close_prefix = &bytes[scan..lp];
+        let is_cm_indent = |s: &[u8]| s.len() <= 3 && s.iter().all(|&b| b == b' ');
         let valid_indent = close_prefix
             .strip_prefix(open_prefix)
-            .is_some_and(|extra| extra.len() <= 3 && extra.iter().all(|&b| b == b' '));
+            .is_some_and(is_cm_indent)
+            || (is_cm_indent(open_prefix) && is_cm_indent(close_prefix));
         let close_len = bytes[lp..].iter().take_while(|&&b| b == ch).count();
         let close_after = lp + close_len;
         let close_line_end = bytes[close_after..]
@@ -1086,6 +1118,79 @@ mod tests {
         assert_eq!(
             &url3[..trim_url_trailing_punct(url3)],
             "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+        );
+    }
+
+    #[test]
+    fn protect_commonmark_smaller_indent_closing_fence_standalone_cr_and_overflow_token() {
+        let glossary = Glossary::from_config(&rstrans_protocol::config::GlossaryConfig {
+            enabled: false,
+            ..rstrans_protocol::config::GlossaryConfig::default()
+        });
+
+        let indented_open = "  ```rust\n  let x = 1;\n```\nTrailing prose.";
+        let protected = protect(indented_open, ProtectionStyle::OpaqueToken, &glossary);
+        assert_eq!(
+            protected.placeholders.len(),
+            1,
+            "0-space closing fence must close 2-space opening fence"
+        );
+        assert_eq!(
+            protected.placeholders[0].original, "```rust\n  let x = 1;\n```",
+            "fenced block should stop at 0-space closing fence"
+        );
+        assert!(
+            protected.masked.contains("Trailing prose."),
+            "trailing prose must remain translatable: {:?}",
+            protected.masked
+        );
+
+        assert_eq!(
+            encode_html_fragment("a\rb\r\nc\nd"),
+            "a<br>b<br>c<br>d",
+            "standalone CR, CRLF, and LF must all encode as <br>"
+        );
+        let cr_input = "Intro\r```rust\rlet x = 1;\r```";
+        let cr_protected = protect(cr_input, ProtectionStyle::HtmlSpan, &glossary);
+        assert!(
+            cr_protected.masked.contains("Intro<br>"),
+            "standalone CR in plain HTML text must encode as <br>: {:?}",
+            cr_protected.masked
+        );
+        let cr_restored = restore(
+            &cr_protected,
+            "介绍\n<span class=\"notranslate\" translate=\"no\">```rust\nlet x = 1;\n```</span>",
+        );
+        assert_eq!(
+            cr_restored.missing_tokens,
+            Vec::<String>::new(),
+            "CR-only fenced block must not report missing tokens after upstream LF normalization"
+        );
+        assert!(
+            cr_restored.text.contains("```rust\rlet x = 1;\r```"),
+            "CR line endings inside protected code block should be restored: {:?}",
+            cr_restored.text
+        );
+
+        let huge_token = "__RST999999999999999999999999999999__";
+        let manual = ProtectedText {
+            masked: format!("Use {huge_token} here"),
+            style: ProtectionStyle::OpaqueToken,
+            placeholders: vec![Placeholder {
+                token: huge_token.to_owned(),
+                original: "`x`".to_owned(),
+                replacement: "`x`".to_owned(),
+            }],
+        };
+        let overflow_restored = restore(&manual, &format!("使用 {huge_token}"));
+        assert_eq!(
+            overflow_restored.text, "使用 `x`",
+            "overflowing digit index must fall back to linear scan"
+        );
+        assert_eq!(
+            overflow_restored.missing_tokens,
+            Vec::<String>::new(),
+            "overflowing digit index must be marked seen"
         );
     }
 }

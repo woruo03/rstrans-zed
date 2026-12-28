@@ -166,8 +166,8 @@ impl Default for LanguagesConfig {
     fn default() -> Self {
         Self {
             source: "auto".to_owned(),
-            target: "en".to_owned(),
-            secondary: "zh-CN".to_owned(),
+            target: "zh-CN".to_owned(),
+            secondary: "en".to_owned(),
             skip_if_target_lang: true,
         }
     }

@@ -13,7 +13,7 @@ pub struct CacheKeyRef<'a> {
     pub source_lang: &'a str,
     /// Target language code (e.g. `"zh-CN"`, `"en"`).
     pub target_lang: &'a str,
-    /// Translation mode discriminator (e.g. `"standard"`, `"varname"`).
+    /// Translation mode discriminator (e.g. `"standard"`).
     pub mode: &'a str,
     /// Stable hash of the active glossary configuration.
     pub glossary_hash: &'a str,
@@ -58,11 +58,11 @@ impl<'a> CacheKeyRef<'a> {
 
     /// Compute the stack-allocated BLAKE3 digest hash using length-prefixed field encoding.
     ///
-    /// Callers can convert the returned [`blake3::Hash`] with `.to_hex()` on the stack to
+    /// Callers can convert the returned [`crate::CacheHash`] with `.to_hex()` on the stack to
     /// probe L1 without heap allocations. Language tags are streamed directly into the
     /// hasher without allocating intermediate `String`s.
     #[must_use]
-    pub fn digest_hash(&self) -> blake3::Hash {
+    pub fn digest_hash(&self) -> crate::CacheHash {
         let normalized_text = normalize_text(self.text);
 
         let mut hasher = blake3::Hasher::new();
@@ -80,28 +80,28 @@ impl<'a> CacheKeyRef<'a> {
 /// Identifies a unique cached translation entry (used by unit tests).
 #[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct CacheKey {
+pub(crate) struct CacheKey {
     /// Translation provider identifier (e.g. `"google2"`, `"bing"`).
-    pub provider_id: String,
+    pub(crate) provider_id: String,
     /// Fingerprint of provider connection/model settings (e.g. model, base URL, mirror).
-    pub provider_fingerprint: String,
+    pub(crate) provider_fingerprint: String,
     /// Source language code or `"auto"`.
-    pub source_lang: String,
+    pub(crate) source_lang: String,
     /// Target language code (e.g. `"zh-CN"`, `"en"`).
-    pub target_lang: String,
-    /// Translation mode discriminator (e.g. `"standard"`, `"varname"`).
-    pub mode: String,
+    pub(crate) target_lang: String,
+    /// Translation mode discriminator (e.g. `"standard"`).
+    pub(crate) mode: String,
     /// Stable hash of the active glossary configuration.
-    pub glossary_hash: String,
+    pub(crate) glossary_hash: String,
     /// Source text to be translated.
-    pub text: String,
+    pub(crate) text: String,
 }
 
 #[cfg(test)]
 impl CacheKey {
     /// Construct a new cache key with empty `provider_fingerprint` and `glossary_hash`.
     #[must_use]
-    pub fn new(
+    pub(crate) fn new(
         provider_id: &str,
         source_lang: &str,
         target_lang: &str,
@@ -132,19 +132,16 @@ impl CacheKey {
         }
     }
 
-    #[cfg(test)]
     fn with_provider_fingerprint(mut self, fingerprint: &str) -> Self {
         fingerprint.clone_into(&mut self.provider_fingerprint);
         self
     }
 
-    #[cfg(test)]
     fn with_glossary_hash(mut self, glossary_hash: &str) -> Self {
         glossary_hash.clone_into(&mut self.glossary_hash);
         self
     }
 
-    #[cfg(test)]
     fn digest(&self) -> String {
         self.as_ref_key().digest_hash().to_hex().to_string()
     }
@@ -159,9 +156,7 @@ fn normalize_text(text: &str) -> Cow<'_, str> {
 
     let mut out = String::with_capacity(trimmed.len());
     out.push_str(&trimmed[..first_cr]);
-    out.push('\n');
-    let after = &trimmed[first_cr + 1..];
-    let mut rest = after.strip_prefix('\n').unwrap_or(after);
+    let mut rest = &trimmed[first_cr..];
     while let Some(pos) = rest.find('\r') {
         out.push_str(&rest[..pos]);
         out.push('\n');
@@ -172,12 +167,11 @@ fn normalize_text(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Stream a trimmed and BCP-47-normalized language tag as byte slices without allocating.
+/// Stream a pre-trimmed, BCP-47-normalized language tag as byte slices without allocating.
 ///
 /// Every ASCII transformation and `_` -> `-` substitution preserves byte length,
-/// so the total emitted length always equals `lang.trim().len()`.
-fn write_normalized_lang(lang: &str, mut write: impl FnMut(&[u8])) {
-    let trimmed = lang.trim();
+/// so the total emitted length always equals `trimmed.len()`.
+fn write_normalized_lang(trimmed: &str, mut write: impl FnMut(&[u8])) {
     if trimmed.is_empty() {
         return;
     }

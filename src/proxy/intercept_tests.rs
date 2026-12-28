@@ -32,7 +32,7 @@ mod markdown_split {
     #[test]
     fn keeps_clangd_heading_and_code_verbatim_while_translating_doxygen_prose() {
         let md = "### function `epoll_wait`\n\n---\n\nWaits for events on an epoll instance.\n\n```cpp\nint epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout);\n```";
-        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
+        let segs = split_hover_markdown(md, ClangdHeadingMode::KeepVerbatim);
         assert_eq!(
             prose_texts(&segs),
             vec!["Waits for events on an epoll instance."]
@@ -53,7 +53,7 @@ mod markdown_split {
             "```rust\nlet (tx, rx) = oneshot::channel();\n```\n\n",
             "[task]: https://docs.rs/tokio/1.55.0/tokio/task/index.html"
         );
-        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
+        let segs = split_hover_markdown(md, ClangdHeadingMode::KeepVerbatim);
 
         let texts = prose_texts(&segs);
         assert_eq!(texts.len(), 2);
@@ -89,7 +89,7 @@ mod markdown_split {
             "| --- | --- |\n",
             "| oneshot | single |"
         );
-        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
+        let segs = split_hover_markdown(md, ClangdHeadingMode::KeepVerbatim);
         let prose: Vec<(&str, String)> = segs
             .iter()
             .filter_map(|s| match s {
@@ -113,7 +113,7 @@ mod markdown_split {
     #[test]
     fn handles_nested_parens_in_urls_tilde_fences_unclosed_fences_and_crlf() {
         let md = "See [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language))\r\nwith wrap.\r\n\r\n~~~rust\r\nlet a = 1;\r\n~~~\r\n\r\n```c\r\nint unclosed = 0;";
-        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
+        let segs = split_hover_markdown(md, ClangdHeadingMode::KeepVerbatim);
         assert_eq!(prose_texts(&segs), vec!["See [Rust](`LNK0`) with wrap."]);
 
         let targets = match &segs[0] {
@@ -150,7 +150,7 @@ mod markdown_split {
             ]
         });
         let md = extract_hover_markdown(&result).expect("markdown");
-        let segs = split_hover_markdown(&md, ClangdHeadingMode::Strip);
+        let segs = split_hover_markdown(&md, ClangdHeadingMode::KeepVerbatim);
         assert_eq!(
             prose_texts(&segs),
             vec!["Dial connects to the address on the named network."]
@@ -164,7 +164,7 @@ mod markdown_split {
             "contents": { "language": "rust", "value": "pub fn spawn<T>(future: T)" }
         });
         let single_md = extract_hover_markdown(&single_code).expect("single code md");
-        let single_segs = split_hover_markdown(&single_md, ClangdHeadingMode::Strip);
+        let single_segs = split_hover_markdown(&single_md, ClangdHeadingMode::KeepVerbatim);
         assert!(
             single_segs
                 .iter()
@@ -184,7 +184,7 @@ mod markdown_split {
     #[test]
     fn handles_bare_blockquote_separator_and_cjk_bold_emphasis() {
         let md = "> First quote paragraph.\n>\n> Second quote paragraph.";
-        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
+        let segs = split_hover_markdown(md, ClangdHeadingMode::KeepVerbatim);
         let prose: Vec<(&str, String)> = segs
             .iter()
             .filter_map(|s| match s {
@@ -223,7 +223,7 @@ mod markdown_split {
     #[test]
     fn coalesces_compound_rustdoc_types_and_splits_span_heavy_paragraphs_by_sentence() {
         let input = "Additionally, the return value of this function is [`fmt::Result`](https://doc.rust-lang.org/Result) which is a type alias of [`Result`](https://doc.rust-lang.org/core/result)`<(), `[`std::fmt::Error`](https://doc.rust-lang.org/Error)`>`. Formatting implementations should ensure that they propagate errors from the [`Formatter`](https://doc.rust-lang.org/Formatter) (e.g., when calling [`write!`](https://doc.rust-lang.org/write)). However, they should never return errors spuriously.";
-        let segs = split_hover_markdown(input, ClangdHeadingMode::Strip);
+        let segs = split_hover_markdown(input, ClangdHeadingMode::KeepVerbatim);
         let HoverSegment::Prose {
             sentences,
             link_targets,
@@ -268,7 +268,7 @@ mod markdown_split {
             "val 1 | val 2\n\n",
             "After table prose."
         );
-        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
+        let segs = split_hover_markdown(md, ClangdHeadingMode::KeepVerbatim);
         assert!(segs.iter().any(|s| matches!(
             s,
             HoverSegment::Verbatim(v) if v == "> ```rust\n> let x = 1;\n> ```"
@@ -355,7 +355,7 @@ mod markdown_split {
     #[test]
     fn reassemble_returns_none_when_only_sym_backticks_were_stripped() {
         let md = "Use [`Foo`](https://example.com/Foo).";
-        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
+        let segs = split_hover_markdown(md, ClangdHeadingMode::KeepVerbatim);
         let items = vec![batch_item("Use SYM0.")];
         assert!(reassemble_hover_markdown(md, &segs, &items).is_none());
     }
@@ -368,7 +368,7 @@ mod markdown_split {
             "\n",
             "This paragraph must be translated."
         );
-        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
+        let segs = split_hover_markdown(md, ClangdHeadingMode::KeepVerbatim);
         assert!(
             segs.iter()
                 .any(|s| matches!(s, HoverSegment::Verbatim(v) if v.contains("let x = 1;"))),
@@ -380,7 +380,7 @@ mod markdown_split {
         );
 
         let md_tight = "> ```rust\n> let x = 1;\nImmediate prose line.";
-        let segs_tight = split_hover_markdown(md_tight, ClangdHeadingMode::Strip);
+        let segs_tight = split_hover_markdown(md_tight, ClangdHeadingMode::KeepVerbatim);
         assert_eq!(prose_texts(&segs_tight), vec!["Immediate prose line."]);
     }
 
@@ -399,7 +399,7 @@ mod markdown_split {
             "| --- | --- |\n",
             "| 1 | 2 |"
         );
-        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
+        let segs = split_hover_markdown(md, ClangdHeadingMode::KeepVerbatim);
         assert!(
             segs.iter()
                 .any(|s| matches!(s, HoverSegment::Verbatim(v) if v == "==="))
@@ -421,6 +421,178 @@ mod markdown_split {
             s,
             HoverSegment::Verbatim(v) if v == "| A | B |\n| --- | --- |\n| 1 | 2 |"
         )));
+    }
+
+    #[test]
+    fn reassemble_returns_none_when_only_sym_backticks_stripped_on_soft_wrap_or_ref_link() {
+        // Soft-wrapped English where MT leaves text untranslated and only strips backticks.
+        let wrapped = "Use [`Foo`](https://example.com/Foo)\nhere.";
+        let wrapped_segs = split_hover_markdown(wrapped, ClangdHeadingMode::KeepVerbatim);
+        assert!(
+            reassemble_hover_markdown(wrapped, &wrapped_segs, &[batch_item("Use SYM0 here.")])
+                .is_none(),
+            "soft-wrapped untranslated hover must return None instead of duplicating English"
+        );
+        assert!(
+            reassemble_hover_markdown(wrapped, &wrapped_segs, &[batch_item("在这里使用 SYM0。")])
+                .is_some(),
+            "genuinely translated soft-wrapped hover must still return Some"
+        );
+
+        // Resolved shortcut reference link where MT only strips placeholder backticks.
+        let ref_md = "Use [`Foo`] here.\n\n[`Foo`]: https://example.com/Foo";
+        let ref_segs = split_hover_markdown(ref_md, ClangdHeadingMode::KeepVerbatim);
+        assert!(
+            reassemble_hover_markdown(ref_md, &ref_segs, &[batch_item("Use SYM0 here.")]).is_none(),
+            "resolved ref-link hover with no real translation must return None"
+        );
+
+        // Tight single-newline block followed by horizontal rule.
+        let tight = "Use [`Foo`](https://example.com/Foo).\n---";
+        let tight_segs = split_hover_markdown(tight, ClangdHeadingMode::KeepVerbatim);
+        assert!(
+            reassemble_hover_markdown(tight, &tight_segs, &[batch_item("Use SYM0.")]).is_none(),
+            "tight-block hover with only stripped SYM backticks must return None"
+        );
+    }
+
+    #[test]
+    fn blockquote_handles_headings_horizontal_rules_and_hard_breaks() {
+        let md = concat!(
+            "> ## Safety\n",
+            "> Caller must uphold invariants.\n",
+            ">   ### Indented Title\n",
+            "> ---\n",
+            "> - - -\n",
+            "> Line 1\\\n",
+            "> Line 2  \n",
+            "> Line 3\n",
+            "> - Item 1\\\n",
+            "> After list item\n\n",
+            "    > indented code not blockquote"
+        );
+        let segs = split_hover_markdown(md, ClangdHeadingMode::KeepVerbatim);
+        let prose: Vec<(&str, Vec<&str>)> = segs
+            .iter()
+            .filter_map(|s| match s {
+                HoverSegment::Prose {
+                    prefix, sentences, ..
+                } => Some((
+                    prefix.as_str(),
+                    sentences.iter().map(String::as_str).collect(),
+                )),
+                HoverSegment::Verbatim(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            prose,
+            vec![
+                ("> ## ", vec!["Safety"]),
+                ("> ", vec!["Caller must uphold invariants."]),
+                (">   ### ", vec!["Indented Title"]),
+                ("> ", vec!["Line 1"]),
+                ("> ", vec!["Line 2"]),
+                ("> ", vec!["Line 3"]),
+                ("> - ", vec!["Item 1"]),
+                ("> ", vec!["After list item"]),
+            ]
+        );
+        let verbatims: Vec<&str> = segs
+            .iter()
+            .filter_map(|s| match s {
+                HoverSegment::Verbatim(v) => Some(v.as_str()),
+                HoverSegment::Prose { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            verbatims,
+            vec!["> ---", "> - - -", "    > indented code not blockquote"]
+        );
+    }
+
+    #[test]
+    fn gfm_table_terminates_before_heading_blockquote_list_or_hr_with_pipe() {
+        let cases = [
+            (
+                "| A | B |\n| --- | --- |\n| 1 | 2 |\n## Heading | Pipe",
+                "## ",
+                "Heading | Pipe",
+            ),
+            (
+                "| A | B |\n| --- | --- |\n| 1 | 2 |\n> quote | pipe",
+                "> ",
+                "quote | pipe",
+            ),
+            (
+                "| A | B |\n| --- | --- |\n| 1 | 2 |\n- supports `a | b`",
+                "- ",
+                "supports `a | b`",
+            ),
+            (
+                "| A | B |\n| --- | --- |\n| 1 | 2 |\n1. mode | flag",
+                "1. ",
+                "mode | flag",
+            ),
+        ];
+        for (md, expected_prefix, expected_text) in cases {
+            let segs = split_hover_markdown(md, ClangdHeadingMode::KeepVerbatim);
+            assert_eq!(segs.len(), 2, "table must terminate before block: {segs:?}");
+            assert!(matches!(
+                &segs[0],
+                HoverSegment::Verbatim(v) if v == "| A | B |\n| --- | --- |\n| 1 | 2 |"
+            ));
+            assert!(matches!(
+                &segs[1],
+                HoverSegment::Prose { prefix, sentences, .. }
+                    if prefix == expected_prefix && sentences == &[expected_text]
+            ));
+        }
+
+        let hr_md = "| A | B |\n| --- | --- |\n| 1 | 2 |\n---";
+        let hr_segs = split_hover_markdown(hr_md, ClangdHeadingMode::KeepVerbatim);
+        assert_eq!(hr_segs.len(), 2);
+        assert!(matches!(&hr_segs[1], HoverSegment::Verbatim(v) if v == "---"));
+    }
+
+    #[test]
+    fn extract_hover_markdown_uses_dynamic_fence_for_inner_backticks_and_skips_empty_array_items() {
+        let array_result = json!({
+            "contents": [
+                "",
+                { "language": "markdown", "value": "```rust\nlet x = 1;\n```" },
+                "",
+                { "value": "" },
+                "Prose after fenced marked string.",
+                ""
+            ]
+        });
+        let md = extract_hover_markdown(&array_result).expect("array markdown");
+        assert_eq!(
+            md,
+            "````markdown\n```rust\nlet x = 1;\n```\n````\n\nProse after fenced marked string."
+        );
+        let segs = split_hover_markdown(&md, ClangdHeadingMode::KeepVerbatim);
+        assert_eq!(segs.len(), 2);
+        assert!(matches!(
+            &segs[0],
+            HoverSegment::Verbatim(v) if v == "````markdown\n```rust\nlet x = 1;\n```\n````"
+        ));
+        assert_eq!(
+            prose_texts(&segs),
+            vec!["Prose after fenced marked string."]
+        );
+
+        let single_result = json!({
+            "contents": { "language": "markdown", "value": "```rust\nfn demo() {}\n```" }
+        });
+        let single_md = extract_hover_markdown(&single_result).expect("single markdown");
+        assert_eq!(single_md, "````markdown\n```rust\nfn demo() {}\n```\n````");
+        let single_segs = split_hover_markdown(&single_md, ClangdHeadingMode::KeepVerbatim);
+        assert_eq!(single_segs.len(), 1);
+        assert!(matches!(&single_segs[0], HoverSegment::Verbatim(_)));
+
+        assert_eq!(match_html_code_span("<code></code>", 0), Some(13));
+        assert_eq!(match_html_code_span("<code></cod>", 0), None);
     }
 }
 
@@ -589,7 +761,7 @@ mod link_masking {
             "[`RwLock`]: https://doc.rust-lang.org/stable/std/sync/struct.RwLock.html"
         );
 
-        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
+        let segs = split_hover_markdown(md, ClangdHeadingMode::KeepVerbatim);
         let prose_items: Vec<String> = segs
             .iter()
             .flat_map(|s| match s {
@@ -670,7 +842,7 @@ mod link_masking {
 ",
         );
 
-        let segs = split_hover_markdown(md, ClangdHeadingMode::Preserve);
+        let segs = split_hover_markdown(md, ClangdHeadingMode::Translate);
         let prose_items: Vec<&str> = segs
             .iter()
             .flat_map(|s| match s {
@@ -758,7 +930,7 @@ mod link_masking {
 
         // Unresolved full ref link preserves `[m]`.
         let md = "Use [`Mutex`][m].\n\n[m]: crate::sync::Mutex";
-        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
+        let segs = split_hover_markdown(md, ClangdHeadingMode::KeepVerbatim);
         let HoverSegment::Prose {
             sentences,
             link_targets,
@@ -946,6 +1118,11 @@ mod link_masking {
             ],
             "unclosed backtick after `SYM0` must never coalesce `SYM0` into `SYM1`"
         );
+        assert_eq!(
+            restore_markdown_links(&masked_sym_adj, &sym_adj_targets),
+            "See [`A`](https://a) x`[<code>B</code>](https://b)",
+            "restoring after an unclosed literal backtick must not leak an extra backtick"
+        );
 
         // parse_ref_link_def rejects unclosed `<...` and stray `]` not followed by `:`.
         assert!(parse_ref_link_def("[foo]: <https://example.com").is_none());
@@ -961,11 +1138,68 @@ mod link_masking {
         ));
         assert!(contains_markdown_link_or_code_tag("[m](index.html?q=1)"));
     }
+
+    #[test]
+    fn restores_sym_after_unclosed_literal_backtick_without_forging_double_ticks() {
+        // An unclosed literal backtick immediately before a masked code link produces `x``SYM1``;
+        // unmasking must consume only the synthetic `SYM1` ticks and preserve the single literal tick.
+        let src = "See [`A`](https://a) x`[<code>B</code>](https://b)";
+        let (masked, targets) = mask_markdown_links(src);
+        assert_eq!(masked, "See `SYM0` x``SYM1`");
+        assert_eq!(restore_markdown_links(&masked, &targets), src);
+
+        // Two `x``SYM` sequences on one line must never forge two ` `` ` runs that
+        // `sanitize_unbalanced_backticks` would pair around intervening CJK prose and links.
+        let multi_targets = [
+            MaskedLink::Full("[`A`](https://a)".to_owned()),
+            MaskedLink::Full("[<code>B</code>](https://b)".to_owned()),
+            MaskedLink::Full("[<code>C</code>](https://c)".to_owned()),
+        ];
+        let translated = "参见 `SYM0` x``SYM1` 中间说明 y``SYM2`";
+        let restored = restore_markdown_links(translated, &multi_targets);
+        assert_eq!(
+            restored,
+            "参见 [`A`](https://a) x`[<code>B</code>](https://b) 中间说明 y`[<code>C</code>](https://c)"
+        );
+        assert!(
+            !restored.contains("``"),
+            "restored line must not contain forged double backticks: {restored}"
+        );
+        let sanitized = sanitize_unbalanced_backticks(&restored);
+        assert_eq!(
+            sanitized,
+            "参见 [`A`](https://a) x[<code>B</code>](https://b) 中间说明 y[<code>C</code>](https://c)",
+            "sanitization must drop orphaned single ticks without swallowing intervening CJK prose or links"
+        );
+
+        // Genuine double-backtick spans around SYM0 must keep both backticks intact.
+        let sym0 = [MaskedLink::Full("`Arc`".to_owned())];
+        assert_eq!(restore_markdown_links("``SYM0``", &sym0), "```Arc```");
+        assert_eq!(
+            restore_markdown_links("``SYM0 + 1``", &sym0),
+            "```Arc` + 1``"
+        );
+    }
+
+    #[test]
+    fn restore_markdown_links_preserves_literal_lnk_when_slot_is_full_sym() {
+        let targets = [MaskedLink::Full(
+            "[`Arc`](https://doc.rust-lang.org/Arc)".to_owned(),
+        )];
+        assert_eq!(
+            restore_markdown_links("See `SYM0` and linker flag LNK0 here.", &targets),
+            "See [`Arc`](https://doc.rust-lang.org/Arc) and linker flag LNK0 here."
+        );
+        let untouched = "Linker section LNK0 only.";
+        assert!(matches!(
+            restore_markdown_links(untouched, &targets),
+            Cow::Borrowed(s) if s == untouched
+        ));
+    }
 }
 
 mod diagnostics_and_hover {
     use super::*;
-    use crate::store::CacheStoreAdapter;
     use serde_json::json;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -973,11 +1207,7 @@ mod diagnostics_and_hover {
     fn make_interceptor(base_url: String, hover_timeout_ms: u64) -> Arc<ProxyInterceptor> {
         let mut cfg = crate::test_support::mock_openai_config(base_url);
         cfg.proxy.hover_timeout_ms = hover_timeout_ms;
-        let rt_cfg = cfg.to_runtime_config().expect("rt cfg");
-        let cache = crate::test_support::make_test_cache(rt_cfg.cache.clone());
-        let engine =
-            TranslationEngine::new(rt_cfg, Arc::new(CacheStoreAdapter::new(cache))).expect("eng");
-        Arc::new(ProxyInterceptor::new(engine, cfg))
+        Arc::new(ProxyInterceptor::test_with_config(cfg, None))
     }
 
     #[test]
@@ -1196,15 +1426,7 @@ mod diagnostics_and_hover {
             global_zed_settings: None,
         };
         let (initial_cfg, _) = load_config_from_paths(&paths).expect("load");
-        let rt_cfg = initial_cfg.to_runtime_config().expect("rt");
-        let cache = crate::test_support::make_test_cache(rt_cfg.cache.clone());
-        let engine =
-            TranslationEngine::new(rt_cfg, Arc::new(CacheStoreAdapter::new(cache))).expect("eng");
-        let interceptor = Arc::new(ProxyInterceptor::with_config_paths(
-            engine,
-            initial_cfg,
-            paths,
-        ));
+        let interceptor = Arc::new(ProxyInterceptor::test_with_config(initial_cfg, Some(paths)));
 
         let sample = || {
             json!({
@@ -1327,7 +1549,7 @@ mod diagnostics_and_hover {
     #[test]
     fn unwraps_multiline_blockquote_into_single_prose_segment_and_splits_on_bare_quote() {
         let md = "> First line of a wrapped\n> blockquote note.\n>\n> Second blockquote paragraph.";
-        let segs = split_hover_markdown(md, ClangdHeadingMode::Strip);
+        let segs = split_hover_markdown(md, ClangdHeadingMode::KeepVerbatim);
         assert_eq!(segs.len(), 2);
         match &segs[0] {
             HoverSegment::Prose {
@@ -1601,7 +1823,7 @@ mod diagnostics_and_hover {
             "```",
         );
 
-        let segments = split_hover_markdown(md, ClangdHeadingMode::Strip);
+        let segments = split_hover_markdown(md, ClangdHeadingMode::KeepVerbatim);
         let doxygen_prefixes: Vec<&str> = segments
             .iter()
             .filter_map(|seg| match seg {
@@ -1637,12 +1859,9 @@ mod diagnostics_and_hover {
                     }
                     other => other,
                 };
-                rstrans_engine::pipeline::BatchTranslateItem {
-                    text: text.to_owned(),
-                    provider_id: "mock".to_owned(),
-                    from_cache: false,
-                    skipped: text == *s,
-                }
+                let mut item = batch_item(text);
+                item.skipped = text == *s;
+                item
             })
             .collect();
 
@@ -1662,7 +1881,7 @@ mod diagnostics_and_hover {
             "\\@return The parameter cast to an rvalue-reference.  \n",
             "\\@since C++11",
         );
-        let segments = split_hover_markdown(md, ClangdHeadingMode::Strip);
+        let segments = split_hover_markdown(md, ClangdHeadingMode::KeepVerbatim);
         let prefixes: Vec<&str> = segments
             .iter()
             .filter_map(|seg| match seg {
@@ -1762,7 +1981,7 @@ mod diagnostics_and_hover {
         );
 
         let setext = "Title Line\n===\n\nBody.";
-        let segs = split_hover_markdown(setext, ClangdHeadingMode::Preserve);
+        let segs = split_hover_markdown(setext, ClangdHeadingMode::Translate);
         let reassembled =
             reassemble_hover_markdown(setext, &segs, &[batch_item("标题行"), batch_item("正文。")])
                 .expect("reassembled setext");
@@ -1773,7 +1992,7 @@ mod diagnostics_and_hover {
 
         let list_bs = split_hover_markdown(
             "- first line\\\\\\\n  second line",
-            ClangdHeadingMode::Preserve,
+            ClangdHeadingMode::Translate,
         );
         assert_eq!(
             list_bs.len(),
@@ -1782,11 +2001,115 @@ mod diagnostics_and_hover {
         );
 
         let cr_only = "Line one.\r\rLine two.";
-        let cr_segs = split_hover_markdown(cr_only, ClangdHeadingMode::Preserve);
+        let cr_segs = split_hover_markdown(cr_only, ClangdHeadingMode::Translate);
         assert_eq!(
             cr_segs.len(),
             2,
             "standalone CR paragraphs must split cleanly"
+        );
+    }
+
+    #[test]
+    fn new_interceptor_set_workspace_root_isolates_global_zed_settings() {
+        let empty_ws = tempfile::tempdir().expect("tempdir");
+        let interceptor = ProxyInterceptor::test_with_config(ZedConfig::default(), None);
+
+        interceptor.set_workspace_root(empty_ws.path());
+        let active_paths = interceptor
+            .config_paths
+            .read()
+            .expect("config_paths lock")
+            .clone()
+            .expect("paths initialized");
+        assert!(
+            active_paths.global_zed_settings.is_none(),
+            "ProxyInterceptor::new must never discover host global Zed settings on initialize"
+        );
+
+        // By contrast, an interceptor explicitly created with global_zed_settings preserves it.
+        let fake_global = empty_ws.path().join("global_settings.json");
+        let with_global = ProxyInterceptor::test_with_config(
+            ZedConfig::default(),
+            Some(ConfigPaths {
+                project_standalone: None,
+                project_zed_settings: None,
+                global_zed_settings: Some(fake_global),
+            }),
+        );
+        with_global.set_workspace_root(empty_ws.path());
+        let preserved = with_global
+            .config_paths
+            .read()
+            .expect("config_paths lock")
+            .clone()
+            .expect("paths initialized");
+        assert_eq!(
+            preserved.global_zed_settings,
+            ConfigPaths::discover(Some(empty_ws.path())).global_zed_settings,
+            "explicit global policy should continue discovering global Zed settings"
+        );
+    }
+
+    #[test]
+    fn workspace_switch_to_invalid_config_resets_to_default_while_same_workspace_retains_valid() {
+        use rstrans_protocol::config::HoverDisplayMode;
+
+        let proj_a = tempfile::tempdir().expect("proj_a");
+        let proj_b = tempfile::tempdir().expect("proj_b");
+        let proj_c = tempfile::tempdir().expect("proj_c");
+        for dir in [&proj_a, &proj_b, &proj_c] {
+            std::fs::create_dir_all(dir.path().join(".zed")).expect("mkdir .zed");
+        }
+        let cfg_a_path = proj_a.path().join(".zed").join("rstrans.json");
+        let valid_a_json = r#"{ "proxy": { "hoverContentMode": "prependAbove" } }"#;
+        std::fs::write(&cfg_a_path, valid_a_json).expect("write proj_a");
+        std::fs::write(proj_b.path().join(".zed").join("rstrans.json"), "{ invalid")
+            .expect("write proj_b");
+        std::fs::write(
+            proj_c.path().join(".zed").join("rstrans.json"),
+            r#"{ "cache": { "ttlDays": 0 } }"#,
+        )
+        .expect("write proj_c");
+
+        let mut initial_paths = ConfigPaths::discover(Some(proj_a.path()));
+        initial_paths.global_zed_settings = None;
+        let (cfg_a, _) = load_config_from_paths(&initial_paths).expect("load proj_a");
+        let interceptor = ProxyInterceptor::test_with_config(cfg_a, Some(initial_paths));
+        assert_eq!(
+            interceptor.current_config().proxy.hover_content_mode,
+            HoverDisplayMode::PrependAbove
+        );
+
+        // Switching to a different workspace with syntax-invalid config resets to defaults.
+        interceptor.set_workspace_root(proj_b.path());
+        assert_eq!(
+            interceptor.current_config().proxy.hover_content_mode,
+            ZedConfig::default().proxy.hover_content_mode
+        );
+
+        // Switching back to valid workspace restores its config, then semantic error resets too.
+        interceptor.set_workspace_root(proj_a.path());
+        assert_eq!(
+            interceptor.current_config().proxy.hover_content_mode,
+            HoverDisplayMode::PrependAbove
+        );
+        interceptor.set_workspace_root(proj_c.path());
+        assert_eq!(
+            interceptor.current_config().proxy.hover_content_mode,
+            ZedConfig::default().proxy.hover_content_mode
+        );
+
+        // Same-workspace didChangeConfiguration with invalid config retains previous valid config.
+        interceptor.set_workspace_root(proj_a.path());
+        assert_eq!(
+            interceptor.current_config().proxy.hover_content_mode,
+            HoverDisplayMode::PrependAbove
+        );
+        std::fs::write(&cfg_a_path, "{ broken mid-edit").expect("corrupt proj_a");
+        assert!(!interceptor.reload_config());
+        assert_eq!(
+            interceptor.current_config().proxy.hover_content_mode,
+            HoverDisplayMode::PrependAbove
         );
     }
 }

@@ -57,6 +57,10 @@ const fn error_code(code: lsp_server::ErrorCode) -> i32 {
     code as i32
 }
 
+fn err_response(id: RequestId, code: lsp_server::ErrorCode, msg: impl Into<String>) -> Response {
+    Response::new_err(id, error_code(code), msg.into())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GlobalSettingsPolicy {
     Include,
@@ -216,10 +220,8 @@ impl ServerState {
         read_lock(&self.workspace_root, "workspace_root").clone()
     }
 
-    fn set_workspace_root(&self, root: Option<PathBuf>) {
-        if let Some(path) = root {
-            *write_lock(&self.workspace_root, "workspace_root") = Some(path);
-        }
+    fn set_workspace_root(&self, root: PathBuf) {
+        *write_lock(&self.workspace_root, "workspace_root") = Some(root);
     }
 
     fn set_refresh_capabilities(&self, init_params: &Value) {
@@ -343,15 +345,16 @@ pub fn run_connection(
     let prev_ws = state.workspace_root();
     let ws_from_json = extract_workspace_root_from_json(&init_params_val);
     let ws_changed = ws_from_json.is_some() && ws_from_json != prev_ws;
-    state.set_workspace_root(ws_from_json);
+    let reset_on_switch = ws_changed && prev_ws.is_some();
+    let paths = state.config_paths(ws_from_json.as_deref().or(prev_ws.as_deref()));
+    if ws_changed && let Some(root) = ws_from_json {
+        state.set_workspace_root(root);
+    }
     state.set_refresh_capabilities(&init_params_val);
 
     let opts = init_params_val
         .get_mut("initializationOptions")
         .map_or(Value::Null, Value::take);
-    let ws = state.workspace_root();
-    let paths = state.config_paths(ws.as_deref());
-    let reset_on_switch = ws_changed && prev_ws.is_some();
     match resolve_for_lsp_update_with_paths(&paths, opts) {
         Ok((resolved, source)) if source != ConfigSource::Default || reset_on_switch => {
             if let Err(err) = state.apply_config(resolved) {
@@ -526,9 +529,9 @@ fn spawn_cancellable_request<P, R, F, Fut>(
         Ok(params) => params,
         Err(err) => {
             tracing::warn!(method, error = %err, "invalid LSP request params");
-            let _ = sender.send(Message::Response(Response::new_err(
+            let _ = sender.send(Message::Response(err_response(
                 id,
-                error_code(lsp_server::ErrorCode::InvalidParams),
+                lsp_server::ErrorCode::InvalidParams,
                 format!("invalid params for {method}: {err}"),
             )));
             return;
@@ -545,10 +548,10 @@ fn spawn_cancellable_request<P, R, F, Fut>(
         let res = handler(params, Arc::clone(&state), cfg, cancel.clone()).await;
         state.in_flight.remove_if(&id, |_, (s, _)| *s == seq);
         let resp = if cancel.is_cancelled() {
-            Response::new_err(
+            err_response(
                 id,
-                error_code(lsp_server::ErrorCode::RequestCanceled),
-                "request cancelled".to_owned(),
+                lsp_server::ErrorCode::RequestCanceled,
+                "request cancelled",
             )
         } else {
             let val = serde_json::to_value(res).unwrap_or(Value::Null);
@@ -606,9 +609,9 @@ fn dispatch_request(req: Request, state: &Arc<ServerState>, connection: &Connect
                 Ok(lens) => Response::new_ok(id, serde_json::to_value(lens).unwrap_or(Value::Null)),
                 Err(err) => {
                     tracing::warn!(method = CodeLensResolve::METHOD, error = %err, "invalid LSP request params");
-                    Response::new_err(
+                    err_response(
                         id,
-                        error_code(lsp_server::ErrorCode::InvalidParams),
+                        lsp_server::ErrorCode::InvalidParams,
                         format!("invalid params for {}: {err}", CodeLensResolve::METHOD),
                     )
                 }
@@ -619,9 +622,9 @@ fn dispatch_request(req: Request, state: &Arc<ServerState>, connection: &Connect
             handle_execute_command(params, id, state, connection, rt);
         }
         _ => {
-            let _ = connection.sender.send(Message::Response(Response::new_err(
+            let _ = connection.sender.send(Message::Response(err_response(
                 id,
-                error_code(lsp_server::ErrorCode::MethodNotFound),
+                lsp_server::ErrorCode::MethodNotFound,
                 format!("method not found: {method}"),
             )));
         }
@@ -649,9 +652,9 @@ fn handle_execute_command(
         Ok(params) => params,
         Err(err) => {
             tracing::warn!(error = %err, "invalid workspace/executeCommand params");
-            let _ = connection.sender.send(Message::Response(Response::new_err(
+            let _ = connection.sender.send(Message::Response(err_response(
                 id,
-                error_code(lsp_server::ErrorCode::InvalidParams),
+                lsp_server::ErrorCode::InvalidParams,
                 format!("invalid params for workspace/executeCommand: {err}"),
             )));
             return;
@@ -665,9 +668,9 @@ fn handle_execute_command(
         RELOAD_CONFIG_COMMAND => exec_reload_config(id, state, connection),
         unknown => {
             tracing::warn!(command = unknown, "unknown executeCommand");
-            let _ = connection.sender.send(Message::Response(Response::new_err(
+            let _ = connection.sender.send(Message::Response(err_response(
                 id,
-                error_code(lsp_server::ErrorCode::InvalidParams),
+                lsp_server::ErrorCode::InvalidParams,
                 format!("unknown command: {unknown}"),
             )));
         }
@@ -684,10 +687,10 @@ fn exec_show_translation(
     let translated = args.get(1).and_then(Value::as_str).unwrap_or_default();
     if original.is_empty() && translated.is_empty() {
         tracing::warn!("rstrans.showTranslation called without non-empty string arguments");
-        let _ = connection.sender.send(Message::Response(Response::new_err(
+        let _ = connection.sender.send(Message::Response(err_response(
             id,
-            error_code(lsp_server::ErrorCode::InvalidParams),
-            "rstrans.showTranslation requires at least one non-empty string argument".to_owned(),
+            lsp_server::ErrorCode::InvalidParams,
+            "rstrans.showTranslation requires at least one non-empty string argument",
         )));
         return;
     }
@@ -754,11 +757,7 @@ fn exec_clear_cache(
                 ) {
                     let _ = sender.send(msg);
                 }
-                Response::new_err(
-                    id,
-                    error_code(lsp_server::ErrorCode::InternalError),
-                    err.to_string(),
-                )
+                err_response(id, lsp_server::ErrorCode::InternalError, err.to_string())
             }
         };
         let _ = sender.send(Message::Response(resp));
@@ -796,11 +795,7 @@ fn exec_cache_stats(
                 ) {
                     let _ = sender.send(msg);
                 }
-                Response::new_err(
-                    id,
-                    error_code(lsp_server::ErrorCode::InternalError),
-                    err.to_string(),
-                )
+                err_response(id, lsp_server::ErrorCode::InternalError, err.to_string())
             }
         };
         let _ = sender.send(Message::Response(resp));
@@ -832,11 +827,7 @@ fn exec_reload_config(id: RequestId, state: &Arc<ServerState>, connection: &Conn
             ) {
                 let _ = connection.sender.send(msg);
             }
-            Response::new_err(
-                id,
-                error_code(lsp_server::ErrorCode::InternalError),
-                err.to_string(),
-            )
+            err_response(id, lsp_server::ErrorCode::InternalError, err.to_string())
         }
     };
     let _ = connection.sender.send(Message::Response(resp));

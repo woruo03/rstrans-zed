@@ -9,19 +9,20 @@ use tokio_util::sync::CancellationToken;
 use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
-    ProviderFuture, TRANSIENT_RETRY_DELAY, TranslateMode, TranslationProvider, append_path_segment,
+    TRANSIENT_RETRY_DELAY, TranslateMode, TranslationProvider, append_path_segment,
     build_http_client_for_url, ensure_non_empty_translations, normalize_base_url,
     normalize_source_lang, send_checked_text,
 };
+use crate::store::BoxFuture;
 
 /// Default base URL for Google Translate v2.
-pub const DEFAULT_BASE_URL: &str = "https://translate-pa.googleapis.com";
+pub(crate) const DEFAULT_BASE_URL: &str = "https://translate-pa.googleapis.com";
 
 /// Google Translate mobile/web `v1/translateHtml` backend.
 pub struct Google2Provider {
     id: String,
     endpoint: String,
-    api_key: String,
+    api_key: reqwest::header::HeaderValue,
     client: Client,
 }
 
@@ -54,15 +55,16 @@ impl Google2Provider {
                     "provider '{id}' (google2) requires an explicit API key via apiKey or apiKeyEnv"
                 ))
             })?;
-        reqwest::header::HeaderValue::from_str(&resolved_key).map_err(|_| {
+        let mut api_key = reqwest::header::HeaderValue::from_str(&resolved_key).map_err(|_| {
             EngineError::Config(format!(
                 "provider '{id}' (google2) API key contains invalid HTTP header characters"
             ))
         })?;
+        api_key.set_sensitive(true);
         Ok(Self {
             id,
             endpoint,
-            api_key: resolved_key,
+            api_key,
             client,
         })
     }
@@ -77,7 +79,7 @@ impl Google2Provider {
             .client
             .post(&self.endpoint)
             .header(reqwest::header::CONTENT_TYPE, "application/json+protobuf")
-            .header("X-Goog-Api-Key", &self.api_key)
+            .header("X-Goog-Api-Key", self.api_key.clone())
             .body(serialized.to_owned());
 
         let body = send_checked_text(req, cancel).await?;
@@ -122,7 +124,7 @@ impl TranslationProvider for Google2Provider {
         _glossary_prompt: Option<&'a str>,
         _mode: TranslateMode,
         cancel: CancellationToken,
-    ) -> ProviderFuture<'a, Result<Vec<String>, EngineError>> {
+    ) -> BoxFuture<'a, Result<Vec<String>, EngineError>> {
         Box::pin(async move {
             if items.is_empty() {
                 return Ok(Vec::new());
@@ -302,6 +304,10 @@ mod tests {
         assert!(
             !dbg.contains("secret-key-123") && dbg.contains("[REDACTED]"),
             "Debug output must redact API key: {dbg}"
+        );
+        assert!(
+            provider.api_key.is_sensitive(),
+            "Google2 API key HeaderValue must be marked sensitive"
         );
         let bad_header = Google2Provider::new(
             "g2".to_owned(),

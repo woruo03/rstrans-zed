@@ -26,7 +26,6 @@ test-util = []
 [dev-dependencies]
 rstrans-engine = { path = ".", features = ["test-util"] }
 wiremock.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]
 workspace = true

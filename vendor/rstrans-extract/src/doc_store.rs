@@ -1,6 +1,5 @@
 //! Thread-safe document store caching parsed comments and string spans per `(uri, version)`.
 
-use std::cmp::Ordering;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -37,6 +36,35 @@ struct DocumentEntry {
     line_index: Arc<LineIndex>,
     comments: Arc<[CommentBlock]>,
     strings: Arc<[StringSpan]>,
+}
+
+impl DocumentEntry {
+    fn with_merge_state(&self, target_mode: MergeLineComments, target_epoch: u64) -> Arc<Self> {
+        let comments = if self.merge_adjacent == target_mode {
+            Arc::clone(&self.comments)
+        } else {
+            let extracted =
+                extract_spans(&self.uri, &self.language_id, &self.text, &self.line_index);
+            merge_comments_with_options(
+                extracted.comments,
+                &self.text,
+                &self.line_index,
+                target_mode,
+            )
+            .into()
+        };
+        Arc::new(Self {
+            uri: Arc::clone(&self.uri),
+            version: self.version,
+            language_id: Arc::clone(&self.language_id),
+            merge_adjacent: target_mode,
+            merge_epoch: target_epoch,
+            text: Arc::clone(&self.text),
+            line_index: Arc::clone(&self.line_index),
+            comments,
+            strings: Arc::clone(&self.strings),
+        })
+    }
 }
 
 /// Cheap `Arc`-backed immutable snapshot of a synchronized document.
@@ -100,7 +128,7 @@ impl DocumentSnapshot {
         let idx = self
             .inner
             .comments
-            .partition_point(|block| compare_pos(block.range.end, pos).is_lt());
+            .partition_point(|block| block.range.end < pos);
         let block = self.inner.comments.get(idx)?;
         range_contains_inclusive(block.range, pos).then_some(block)
     }
@@ -110,7 +138,7 @@ impl DocumentSnapshot {
         let idx = self
             .inner
             .strings
-            .partition_point(|span| compare_pos(span.range.end, pos).is_lt());
+            .partition_point(|span| span.range.end < pos);
         let span = self.inner.strings.get(idx)?;
         range_contains_inclusive(span.range, pos).then_some(span)
     }
@@ -128,66 +156,6 @@ impl DocumentSnapshot {
         let start_idx = self.inner.comments.partition_point(|b| b.end_line < lo);
         let end_idx = self.inner.comments.partition_point(|b| b.start_line <= hi);
         self.inner.comments.get(start_idx..end_idx).unwrap_or(&[])
-    }
-
-    /// Return all comment blocks overlapping any of `ranges`, expanded by `buffer_lines`.
-    ///
-    /// Overlapping input ranges are merged and deduplicated, and results preserve
-    /// document order in O(M log M + log N + K) time.
-    pub fn comments_in_ranges(&self, ranges: &[Range], buffer_lines: u32) -> Vec<&CommentBlock> {
-        if ranges.is_empty() || self.inner.comments.is_empty() {
-            return Vec::new();
-        }
-        let mut expanded: Vec<(u32, u32)> = ranges
-            .iter()
-            .filter(|r| r.start.line <= r.end.line)
-            .map(|r| {
-                let start = r.start.line.saturating_sub(buffer_lines);
-                let end = r.end.line.saturating_add(buffer_lines);
-                (start, end)
-            })
-            .collect();
-        if expanded.is_empty() {
-            return Vec::new();
-        }
-        expanded.sort_unstable_by_key(|&(start, end)| (start, end));
-
-        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(expanded.len());
-        for (start, end) in expanded {
-            if let Some(last) = merged.last_mut()
-                && start <= last.1.saturating_add(1)
-            {
-                last.1 = last.1.max(end);
-            } else {
-                merged.push((start, end));
-            }
-        }
-
-        let mut out = Vec::new();
-        let mut prev_end = 0;
-        for (lo, hi) in merged {
-            // Extracted comments are non-overlapping and sorted in document order, so
-            // `end_line` is non-decreasing.
-            let first = self.inner.comments.partition_point(|b| b.end_line < lo);
-            let start = first.max(prev_end);
-            let mut idx = start;
-            while let Some(block) = self.inner.comments.get(idx) {
-                if block.start_line > hi {
-                    break;
-                }
-                if block.end_line >= lo {
-                    out.push(block);
-                }
-                idx += 1;
-            }
-            prev_end = idx;
-        }
-        out
-    }
-
-    /// Slice document text using a UTF-16 `Range`.
-    pub fn slice_range(&self, range: Range) -> Result<&str, ExtractError> {
-        self.inner.line_index.slice_range(&self.inner.text, range)
     }
 }
 
@@ -423,30 +391,7 @@ impl DocStore {
     ) {
         let version = entry.version;
         loop {
-            let re_extracted = extract_spans(
-                &entry.uri,
-                &entry.language_id,
-                &entry.text,
-                &entry.line_index,
-            );
-            let remerged: Arc<[CommentBlock]> = merge_comments_with_options(
-                re_extracted.comments,
-                &entry.text,
-                &entry.line_index,
-                target_mode,
-            )
-            .into();
-            let updated = Arc::new(DocumentEntry {
-                uri: Arc::clone(&entry.uri),
-                version,
-                language_id: Arc::clone(&entry.language_id),
-                merge_adjacent: target_mode,
-                merge_epoch: target_epoch,
-                text: Arc::clone(&entry.text),
-                line_index: Arc::clone(&entry.line_index),
-                comments: remerged,
-                strings: Arc::clone(&entry.strings),
-            });
+            let updated = entry.with_merge_state(target_mode, target_epoch);
             let mut retry_newer = false;
             self.docs.alter(entry.uri.as_ref(), |_, latest| {
                 let text_differs = latest.language_id != entry.language_id
@@ -517,40 +462,7 @@ impl DocStore {
             .collect();
 
         for doc in docs_to_update {
-            let updated = if doc.merge_adjacent == merge_adjacent {
-                Arc::new(DocumentEntry {
-                    uri: Arc::clone(&doc.uri),
-                    version: doc.version,
-                    language_id: Arc::clone(&doc.language_id),
-                    merge_adjacent,
-                    merge_epoch: new_epoch,
-                    text: Arc::clone(&doc.text),
-                    line_index: Arc::clone(&doc.line_index),
-                    comments: Arc::clone(&doc.comments),
-                    strings: Arc::clone(&doc.strings),
-                })
-            } else {
-                let extracted =
-                    extract_spans(&doc.uri, &doc.language_id, &doc.text, &doc.line_index);
-                let comments: Arc<[CommentBlock]> = merge_comments_with_options(
-                    extracted.comments,
-                    &doc.text,
-                    &doc.line_index,
-                    merge_adjacent,
-                )
-                .into();
-                Arc::new(DocumentEntry {
-                    uri: Arc::clone(&doc.uri),
-                    version: doc.version,
-                    language_id: Arc::clone(&doc.language_id),
-                    merge_adjacent,
-                    merge_epoch: new_epoch,
-                    text: Arc::clone(&doc.text),
-                    line_index: Arc::clone(&doc.line_index),
-                    comments,
-                    strings: Arc::clone(&doc.strings),
-                })
-            };
+            let updated = doc.with_merge_state(merge_adjacent, new_epoch);
             // Only replace if no newer document version or merge epoch raced ahead during re-extraction.
             self.docs.alter(doc.uri.as_ref(), |_, current| {
                 if current.version == doc.version
@@ -610,28 +522,6 @@ impl DocStore {
     pub fn string_at(&self, uri: &str, pos: Position) -> Result<Option<StringSpan>, ExtractError> {
         Ok(self.get_snapshot(uri)?.string_at(pos).cloned())
     }
-
-    /// Return comment blocks overlapping `ranges` expanded by `buffer_lines`.
-    pub fn comments_in_ranges(
-        &self,
-        uri: &str,
-        ranges: &[Range],
-        buffer_lines: u32,
-    ) -> Result<Vec<CommentBlock>, ExtractError> {
-        Ok(self
-            .get_snapshot(uri)?
-            .comments_in_ranges(ranges, buffer_lines)
-            .into_iter()
-            .cloned()
-            .collect())
-    }
-
-    /// Slice text from `uri` for the given UTF-16 `range`.
-    pub fn slice_range(&self, uri: &str, range: Range) -> Result<String, ExtractError> {
-        self.get_snapshot(uri)?
-            .slice_range(range)
-            .map(str::to_owned)
-    }
 }
 
 fn extract_spans(
@@ -657,12 +547,8 @@ fn extract_spans(
     }
 }
 
-fn compare_pos(a: Position, b: Position) -> Ordering {
-    a.cmp(&b)
-}
-
 fn range_contains_inclusive(range: Range, pos: Position) -> bool {
-    compare_pos(range.start, pos).is_le() && compare_pos(pos, range.end).is_le()
+    range.start <= pos && pos <= range.end
 }
 
 #[cfg(test)]
@@ -750,7 +636,7 @@ mod tests {
     }
 
     #[test]
-    fn comments_in_ranges_applies_buffer_and_deduplicates() {
+    fn comments_in_range_applies_buffer_and_finds_spanning_multiline_blocks() {
         let mut lines = Vec::new();
         for i in 0..40_u32 {
             lines.push(format!("// comment {i}"));
@@ -759,21 +645,12 @@ mod tests {
         let src = lines.join("\n");
         let store = DocStore::new();
         store.sync(sync_params("file:///many.rs", 1, "rust", &src), 1024 * 1024);
+        let snap = store.get_snapshot("file:///many.rs").expect("snapshot");
 
-        let visible = [
+        let found = snap.comments_in_range(
             Range {
                 start: Position {
                     line: 20,
-                    character: 0,
-                },
-                end: Position {
-                    line: 24,
-                    character: 0,
-                },
-            },
-            Range {
-                start: Position {
-                    line: 22,
                     character: 0,
                 },
                 end: Position {
@@ -781,135 +658,44 @@ mod tests {
                     character: 0,
                 },
             },
-        ];
-
-        let found = store
-            .comments_in_ranges("file:///many.rs", &visible, 4)
-            .unwrap();
-        // Expanded range covers lines 16..=30 -> comments on even lines 16, 18, 20, 22, 24, 26, 28, 30
-        assert_eq!(found.len(), 8, "deduplicated buffered comments");
+            4,
+        );
+        // Expanded range covers lines 16..=30 -> comments on even lines 16..=30
+        assert_eq!(found.len(), 8, "buffered comments in range");
         assert_eq!(found[0].start_line, 16, "starts at lower buffer edge");
         assert_eq!(found[7].start_line, 30, "ends at upper buffer edge");
-    }
 
-    #[test]
-    fn comments_in_ranges_finds_multiline_block_spanning_into_viewport() {
-        let mut lines: Vec<String> = (0..5_u32).map(|i| format!("let a{i} = {i};")).collect();
-        lines.push("/* start of long block".to_owned());
+        let mut block_lines: Vec<String> = (0..5_u32).map(|i| format!("let a{i} = {i};")).collect();
+        block_lines.push("/* start of long block".to_owned());
         for i in 6..20_u32 {
-            lines.push(format!(" * middle line {i}"));
+            block_lines.push(format!(" * middle line {i}"));
         }
-        lines.push(" * end of long block */".to_owned());
+        block_lines.push(" * end of long block */".to_owned());
         for i in 21..30_u32 {
-            lines.push(format!("let b{i} = {i};"));
+            block_lines.push(format!("let b{i} = {i};"));
         }
-        let src = lines.join("\n");
-        let store = DocStore::new();
+        let block_src = block_lines.join("\n");
         store.sync(
-            sync_params("file:///block.rs", 1, "rust", &src),
+            sync_params("file:///block.rs", 1, "rust", &block_src),
             1024 * 1024,
         );
-
-        let viewport = [Range {
-            start: Position {
-                line: 15,
-                character: 0,
+        let block_snap = store.get_snapshot("file:///block.rs").expect("snapshot");
+        let spanning = block_snap.comments_in_range(
+            Range {
+                start: Position {
+                    line: 15,
+                    character: 0,
+                },
+                end: Position {
+                    line: 25,
+                    character: 0,
+                },
             },
-            end: Position {
-                line: 25,
-                character: 0,
-            },
-        }];
-
-        let found = store
-            .comments_in_ranges("file:///block.rs", &viewport, 0)
-            .unwrap();
-        assert_eq!(found.len(), 1, "spanning block comment must be found");
-        assert_eq!(found[0].start_line, 5, "block starts on line 5");
-        assert_eq!(found[0].end_line, 20, "block ends on line 20");
-    }
-
-    #[test]
-    fn comments_in_ranges_handles_disjoint_unsorted_ranges_without_duplicates() {
-        let mut lines = Vec::new();
-        for i in 0..30_u32 {
-            lines.push(format!("// c{i}"));
-            lines.push(format!("let v{i} = {i};"));
-        }
-        let src = lines.join("\n");
-        let store = DocStore::new();
-        store.sync(
-            sync_params("file:///multi.rs", 1, "rust", &src),
-            1024 * 1024,
+            0,
         );
-
-        // Unsorted, non-overlapping ranges plus an adjacent range.
-        let ranges = [
-            Range {
-                start: Position {
-                    line: 40,
-                    character: 0,
-                },
-                end: Position {
-                    line: 42,
-                    character: 0,
-                },
-            },
-            Range {
-                start: Position {
-                    line: 4,
-                    character: 0,
-                },
-                end: Position {
-                    line: 6,
-                    character: 0,
-                },
-            },
-            Range {
-                start: Position {
-                    line: 7,
-                    character: 0,
-                },
-                end: Position {
-                    line: 8,
-                    character: 0,
-                },
-            },
-        ];
-
-        let found = store
-            .comments_in_ranges("file:///multi.rs", &ranges, 0)
-            .unwrap();
-        let start_lines: Vec<u32> = found.iter().map(|b| b.start_line).collect();
-        assert_eq!(
-            start_lines,
-            vec![4, 6, 8, 40, 42],
-            "results must be deduplicated and in document order"
-        );
-    }
-
-    #[test]
-    fn slice_range_returns_exact_utf16_text() {
-        let src = "let x = \"你好😀world\";\n";
-        let store = DocStore::new();
-        store.sync(sync_params("file:///u.rs", 1, "rust", src), 1024 * 1024);
-
-        let sliced = store
-            .slice_range(
-                "file:///u.rs",
-                Range {
-                    start: Position {
-                        line: 0,
-                        character: 9,
-                    },
-                    end: Position {
-                        line: 0,
-                        character: 13,
-                    },
-                },
-            )
-            .unwrap();
-        assert_eq!(sliced, "你好😀", "UTF-16 slice handles CJK and emoji");
+        assert_eq!(spanning.len(), 1, "spanning block comment must be found");
+        assert_eq!(spanning[0].start_line, 5, "block starts on line 5");
+        assert_eq!(spanning[0].end_line, 20, "block ends on line 20");
     }
 
     #[test]
@@ -1223,6 +1009,14 @@ mod tests {
             "same-version edit must apply after epoch advances from 1 to 2"
         );
         assert_eq!(after.inner.merge_epoch, 2, "snapshot must carry epoch 2");
+        assert!(
+            Arc::ptr_eq(&stale_entry_ep2.comments, &after.inner.comments),
+            "apply_remerged_entry must reuse comments Arc when merge_adjacent already matches target_mode"
+        );
+        assert!(
+            Arc::ptr_eq(&stale_entry_ep2.strings, &after.inner.strings),
+            "apply_remerged_entry must reuse strings Arc"
+        );
     }
 
     #[test]

@@ -8,16 +8,17 @@ use tokio_util::sync::CancellationToken;
 use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
-    ProviderFuture, TranslateMode, TranslationProvider, append_path_segment,
-    build_http_client_for_url, ensure_non_empty_translations, normalize_base_url,
-    normalize_source_lang, push_form_component, send_checked_text,
+    TranslateMode, TranslationProvider, append_path_segment, build_http_client_for_url,
+    ensure_non_empty_translations, normalize_base_url, normalize_source_lang, push_form_component,
+    send_checked_text,
 };
+use crate::store::BoxFuture;
 
 /// Default base URL for Google Translate.
-pub const DEFAULT_BASE_URL: &str = "https://translate.googleapis.com";
+pub(crate) const DEFAULT_BASE_URL: &str = "https://translate.googleapis.com";
 
 /// Fallback base URL (`dict-chrome-ex`) used when `gtx` and `at` hit CAPTCHA/429.
-pub const DEFAULT_FALLBACK_BASE_URL: &str = "https://clients5.google.com";
+const DEFAULT_FALLBACK_BASE_URL: &str = "https://clients5.google.com";
 
 const ANDROID_TRANSLATE_UA: &str =
     "AndroidTranslate/5.3.0.RC02.130475354-53000263 5.1 phone TRANSLATE_OPM5_TEST_1";
@@ -41,8 +42,8 @@ pub struct GoogleProvider {
 impl GoogleProvider {
     /// Construct a new [`GoogleProvider`] targeting `{base_url}/translate_a/single`.
     ///
-    /// When `base_url` matches [`DEFAULT_BASE_URL`], automatic fallbacks to
-    /// `POST /translate_a/single?client=at&dt=t&dj=1` and
+    /// When `base_url` matches the default `https://translate.googleapis.com`, automatic
+    /// fallbacks to `POST /translate_a/single?client=at&dt=t&dj=1` and
     /// `https://clients5.google.com/translate_a/t?client=dict-chrome-ex` are enabled
     /// in case the primary `gtx` endpoint returns a CAPTCHA or 429 on shared/proxy IPs.
     pub fn new(
@@ -209,49 +210,40 @@ impl GoogleProvider {
         let src = normalize_source_lang(source_lang);
         let tgt = target_lang.trim();
 
-        let route_straight_to_at =
-            self.at_fallback == AtFallback::Enabled && percent_encoded_len(text) > 1800;
+        let is_oversized_get = percent_encoded_len(text) > 1800;
+        if self.at_fallback == AtFallback::Enabled && is_oversized_get {
+            return self.translate_via_at(text, src, tgt, cancel).await;
+        }
 
-        let mut best_err = if route_straight_to_at {
+        let gtx_err = match self.translate_via_gtx(text, src, tgt, cancel).await {
+            Ok(translated) => return Ok(translated),
+            Err(
+                err @ (EngineError::CaptchaDetected
+                | EngineError::RateLimited429 { .. }
+                | EngineError::QuotaForbidden403
+                | EngineError::HttpStatus { status: 414, .. }),
+            ) => err,
+            Err(err) => return Err(err),
+        };
+        let gtx_was_414 = matches!(gtx_err, EngineError::HttpStatus { status: 414, .. });
+
+        let mut best_err = if self.at_fallback == AtFallback::Enabled {
+            tracing::debug!(
+                provider = %self.id,
+                error = %gtx_err,
+                "google gtx blocked; trying client=at POST fallback"
+            );
             match self.translate_via_at(text, src, tgt, cancel).await {
                 Ok(translated) => return Ok(translated),
-                Err(
-                    err @ (EngineError::CaptchaDetected
-                    | EngineError::RateLimited429 { .. }
-                    | EngineError::QuotaForbidden403
-                    | EngineError::HttpStatus { status: 414, .. }),
-                ) => err,
-                Err(err) => return Err(err),
+                Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+                Err(at_err) => merge_fallback_error(gtx_err, at_err),
             }
         } else {
-            let gtx_err = match self.translate_via_gtx(text, src, tgt, cancel).await {
-                Ok(translated) => return Ok(translated),
-                Err(
-                    err @ (EngineError::CaptchaDetected
-                    | EngineError::RateLimited429 { .. }
-                    | EngineError::QuotaForbidden403
-                    | EngineError::HttpStatus { status: 414, .. }),
-                ) => err,
-                Err(err) => return Err(err),
-            };
-            if self.at_fallback == AtFallback::Enabled {
-                tracing::debug!(
-                    provider = %self.id,
-                    error = %gtx_err,
-                    "google gtx blocked; trying client=at POST fallback"
-                );
-                match self.translate_via_at(text, src, tgt, cancel).await {
-                    Ok(translated) => return Ok(translated),
-                    Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
-                    Err(at_err) => merge_fallback_error(gtx_err, at_err),
-                }
-            } else {
-                gtx_err
-            }
+            gtx_err
         };
 
-        if !route_straight_to_at
-            && !matches!(best_err, EngineError::HttpStatus { status: 414, .. })
+        if !is_oversized_get
+            && !gtx_was_414
             && let Some(fallback_url) = self.fallback_endpoint.as_deref()
         {
             tracing::debug!(
@@ -320,7 +312,7 @@ impl TranslationProvider for GoogleProvider {
         _glossary_prompt: Option<&'a str>,
         _mode: TranslateMode,
         cancel: CancellationToken,
-    ) -> ProviderFuture<'a, Result<Vec<String>, EngineError>> {
+    ) -> BoxFuture<'a, Result<Vec<String>, EngineError>> {
         Box::pin(async move {
             let mut results = Vec::with_capacity(items.len());
             for item in items {

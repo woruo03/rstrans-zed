@@ -130,8 +130,8 @@ rstrans-lsp check-config
 
 | 优先级 | 文件路径 | 配置位置 | 适用范围 |
 | :--- | :--- | :--- | :--- |
-| **1** | `<project_root>/.zed/rstrans.json` | 根 JSON 对象 | 项目级独立配置，优先级最高 |
-| **2** | `<project_root>/.zed/settings.json` | `lsp.rstrans.settings` | 项目级 Zed 配置 |
+| **1** | `<project_root>/.zed/rstrans.json` | 根 JSON 对象 | 项目级独立配置，优先级最高（存在时完全覆盖低优先级配置） |
+| **2** | `<project_root>/.zed/settings.json` | `lsp.rstrans.settings` | 项目级 Zed 配置（深度合并覆盖第 3 级） |
 | **3** | `$XDG_CONFIG_HOME/zed/settings.json`（`~/.config/zed/settings.json`） | `lsp.rstrans.settings` | 全局 Zed 配置 |
 | **4** | 内置默认值 | — | Google 免费源，`auto` → `zh-CN` |
 
@@ -223,22 +223,22 @@ rstrans-lsp check-config
 
 ## 完整配置项参考
 
-以下为 `ZedConfig` 支持的全部字段，所有字段均为可选，未填写时使用默认值。
+以下为 `ZedConfig` 支持的全部字段；顶层字段均为可选，未填写时使用默认值（在显式配置的 `providers[]` 条目内，`id` 和 `type` 为必填项）。
 
 ### 1. `providers[]`（翻译源列表）
 
-未配置或为空数组时，默认创建一个 `id: "google-free"`、`type: "google"` 的免费源。
+未配置或为空数组时，默认创建一个 `id: "google-free"`、`type: "google"` 的免费源；显式配置条目时，`id` 与 `type` 为必填项。
 
 | 字段 | 类型 | 可选值 / 格式 | 默认值 | 作用 |
 | :--- | :--- | :--- | :--- | :--- |
-| `id` | `string` | 非空唯一字符串 | `"google-free"` | 翻译源标识，用于日志、缓存键和错误提示 |
-| `type` | `string` | `"google"` \| `"google2"` \| `"bing"` \| `"openaiCompatible"` | `"google"` | 指定翻译后端协议：`google` 为 Google 免费 v1 接口（带 `at` 与 `clients5` 自动回退）；`google2` 为 `translateHtml` v2 接口（**必须配置 `apiKey` 或 `apiKeyEnv`**）；`bing` 为微软免费翻译；`openaiCompatible` 为任意 OpenAI Chat Completions 兼容接口 |
+| `id` | `string` | 非空唯一字符串 | **必填** | 翻译源标识，用于日志、缓存键和错误提示 |
+| `type` | `string` | `"google"` \| `"google2"` \| `"bing"` \| `"openaiCompatible"` | **必填** | 指定翻译后端协议：`google` 为 Google 免费 v1 接口（带 `at` 与 `clients5` 自动回退）；`google2` 为 `translateHtml` v2 接口（**必须配置 `apiKey` 或 `apiKeyEnv`**）；`bing` 为微软免费翻译；`openaiCompatible` 为任意 OpenAI Chat Completions 兼容接口 |
 | `enabled` | `bool` | `true` \| `false` | `true` | 是否参与路由；设为 `false` 可保留配置但临时停用 |
 | `mirror` | `string \| null` | 域名或 URL | `null` | 网页翻译源的自定义镜像地址，留空使用官方域名 |
 | `baseUrl` | `string \| null` | HTTP(S) URL | `null` | `openaiCompatible` 或自定义接口的基础地址（例如 `https://api.deepseek.com/v1`） |
 | `model` | `string \| null` | 模型名 | `null` | `openaiCompatible` 请求时传入的模型名称（例如 `deepseek-chat`） |
-| `apiKeyEnv` | `string \| null` | 环境变量名 | `null` | 从指定环境变量读取 API Key（推荐，避免在配置文件里明文存密钥） |
-| `apiKey` | `string \| null` | 密钥字符串 | `null` | 直接填写的 API Key，仅在未通过 `apiKeyEnv` 读取或显式指定时使用，日志会自动脱敏 |
+| `apiKeyEnv` | `string \| null` | 环境变量名 | `null` | 从指定环境变量读取 API Key（推荐，避免在配置文件里明文存密钥；当 `apiKey` 未配置或为空白时生效） |
+| `apiKey` | `string \| null` | 密钥字符串 | `null` | 直接填写的 API Key（日志会自动脱敏；非空时优先于 `apiKeyEnv`） |
 | `timeoutMs` | `u64 \| null` | 正整数（毫秒，`> 0`） | `null`（继承 `network.timeoutMs`） | 覆盖单个翻译源的 HTTP 请求超时时间 |
 | `rateLimit` | `object \| null` | 见下表 | 各源内置默认 | 覆盖单个翻译源的令牌桶限流参数 |
 | `batch` | `object \| null` | 见下表 | 各源内置默认 | 覆盖单个翻译源的批量打包上限 |
@@ -332,9 +332,9 @@ rstrans-lsp check-config
 
 | 字段 | 类型 | 可选值 | 默认值 | 作用 |
 | :--- | :--- | :--- | :--- | :--- |
-| `failureThreshold` | `u32` | 正整数 | `3` | 连续失败达到此次数后打开熔断器 |
-| `baseCooldownSecs` | `u64` | 秒 | `30` | 普通网络/服务端错误熔断的基础冷却时间（指数退避起点） |
-| `captchaBaseCooldownSecs` | `u64` | 秒 | `60` | 遇到验证码或 HTML 质询页时的基础冷却时间 |
+| `failureThreshold` | `u32` | 正整数（`>= 1`） | `3` | 连续失败达到此次数后打开熔断器 |
+| `baseCooldownSecs` | `u64` | 秒（`>= 1`） | `30` | 普通网络/服务端错误熔断的基础冷却时间（指数退避起点） |
+| `captchaBaseCooldownSecs` | `u64` | 秒（`>= 1`） | `60` | 遇到验证码或 HTML 质询页时的基础冷却时间 |
 | `maxCooldownSecs` | `u64` | 秒（`>= max(baseCooldownSecs, captchaBaseCooldownSecs)`） | `300` | 单次熔断冷却时间的上限 |
 | `jitterRatio` | `f64` | `0.0` ~ `0.5` | `0.1` | 冷却时间叠加的随机抖动比例，防止多请求同时重试 |
 
@@ -362,11 +362,12 @@ rstrans-zed/
 ## 开发与测试
 
 ```bash
-# 全工作区格式化与严格静态检查
+# 全工作区格式化、默认特性编译检查与严格静态检查
 cargo fmt --check
+cargo check --workspace
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-# 运行全工作区单元测试、CLI 测试与端到端测试（417 项）
+# 运行全工作区单元测试、CLI 测试与端到端测试（449 项）
 cargo test --workspace
 
 # 生成全工作区文档（无警告）

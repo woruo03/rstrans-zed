@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::EngineError;
 
 /// Fixed-size BLAKE3 digest key used by [`SingleFlight`].
-pub type FlightKey = [u8; 32];
+pub(crate) type FlightKey = [u8; 32];
 
 struct Flight<V> {
     tx: watch::Sender<Option<Result<V, EngineError>>>,
@@ -122,7 +122,7 @@ impl<V: Clone + Send + Sync + 'static> SingleFlight<V> {
     /// the token passed to `work` is cancelled.
     pub async fn execute<F, Fut>(
         &self,
-        key: FlightKey,
+        key: [u8; 32],
         cancel: &CancellationToken,
         work: F,
     ) -> Result<V, EngineError>

@@ -19,7 +19,7 @@ struct OpenDoc {
 /// `reextract_all`) are serialized by the LSP event loop, while [`Self::snapshot`] is safe
 /// for concurrent background readers.
 #[derive(Debug, Default)]
-pub struct DocumentManager {
+pub(crate) struct DocumentManager {
     buffers: DashMap<String, OpenDoc>,
     store: DocStore,
 }
@@ -31,12 +31,12 @@ const _: fn() = || {
 
 impl DocumentManager {
     /// Create a new empty document manager.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// Open a document and synchronize it into [`DocStore`].
-    pub fn open(
+    pub(crate) fn open(
         &self,
         uri: String,
         version: i32,
@@ -72,7 +72,7 @@ impl DocumentManager {
     }
 
     /// Apply LSP full or incremental edits and re-synchronize into [`DocStore`].
-    pub fn apply_changes(
+    pub(crate) fn apply_changes(
         &self,
         uri: &str,
         version: i32,
@@ -122,24 +122,24 @@ impl DocumentManager {
     }
 
     /// Evict a closed document from memory.
-    pub fn close(&self, uri: &str) {
+    pub(crate) fn close(&self, uri: &str) {
         self.buffers.remove(uri);
         self.store.close(uri);
     }
 
     /// Retrieve the latest extracted [`DocumentSnapshot`] for `uri`.
-    pub fn snapshot(&self, uri: &str) -> Option<DocumentSnapshot> {
+    pub(crate) fn snapshot(&self, uri: &str) -> Option<DocumentSnapshot> {
         self.store.get_snapshot(uri).ok()
     }
 
     /// Re-extract all open documents when `merge_adjacent_line_comments` changes on config reload.
-    pub fn reextract_all(&self, merge_line_comments: MergeLineComments) {
+    pub(crate) fn reextract_all(&self, merge_line_comments: MergeLineComments) {
         self.store.reextract_all(merge_line_comments);
     }
 
     /// Reconcile indexed documents against an updated `max_file_size_bytes` limit without
     /// holding `DashMap` guards across `DocStore` calls.
-    pub fn reconcile_max_file_size(
+    pub(crate) fn reconcile_max_file_size(
         &self,
         max_file_size_bytes: usize,
         merge_line_comments: MergeLineComments,

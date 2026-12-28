@@ -1,5 +1,7 @@
 //! `textDocument/hover` handler for comments and meaningful string literals.
 
+use std::borrow::Cow;
+
 use lsp_types::{Hover, HoverContents, HoverParams, MarkupContent, MarkupKind};
 use rstrans_engine::TranslationEngine;
 use rstrans_extract::is_meaningful_content;
@@ -10,7 +12,7 @@ use crate::config::ZedConfig;
 use crate::doc::{DocumentManager, to_lsp_range, to_rstrans_pos};
 use crate::features::{
     LineSplitMode, build_line_specs, collect_block_translation, format_hover_markdown,
-    format_markdown_hard_breaks, standard_batch_request, unwrap_comment_soft_newlines,
+    format_markdown_hard_breaks, prepare_comment_block, standard_batch_request,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,14 +25,14 @@ enum HoverTarget {
 ///
 /// Returns `None` on ordinary code symbols so native language servers (`rust-analyzer`,
 /// `clangd`, `gopls`) remain completely unobstructed.
-pub async fn handle_hover(
+pub(crate) async fn handle_hover(
     params: &HoverParams,
     docs: &DocumentManager,
     engine: &TranslationEngine,
     config: &ZedConfig,
     cancel: CancellationToken,
 ) -> Option<Hover> {
-    if !config.hover.enabled {
+    if !config.hover.enabled || cancel.is_cancelled() {
         return None;
     }
 
@@ -63,25 +65,22 @@ pub async fn handle_hover(
         return None;
     };
 
-    if source_text.trim().is_empty() {
-        return None;
-    }
-
-    let (normalized, split_mode) = match target {
-        HoverTarget::Comment => (
-            unwrap_comment_soft_newlines(source_text),
-            LineSplitMode::PerLine,
-        ),
-        HoverTarget::StringLiteral => (
-            std::borrow::Cow::Borrowed(source_text),
-            LineSplitMode::VerbatimLines,
-        ),
-    };
     let mut texts = Vec::new();
-    let specs = build_line_specs(&normalized, split_mode, &mut texts);
-    if texts.is_empty() {
-        return None;
-    }
+    let (normalized, specs) = match target {
+        HoverTarget::Comment => {
+            prepare_comment_block(source_text, LineSplitMode::PerLine, &mut texts)?
+        }
+        HoverTarget::StringLiteral => {
+            if source_text.trim().is_empty() {
+                return None;
+            }
+            let specs = build_line_specs(source_text, LineSplitMode::VerbatimLines, &mut texts);
+            if texts.is_empty() {
+                return None;
+            }
+            (Cow::Borrowed(source_text), specs)
+        }
+    };
     let req = standard_batch_request(texts, config);
     let batch = match engine.translate_batch(req, cancel).await {
         Ok(batch) => batch,
@@ -121,11 +120,6 @@ mod tests {
     use super::*;
     use crate::test_support::make_test_engine;
 
-    fn make_engine(base_url: String) -> (TranslationEngine, ZedConfig) {
-        let (cfg, engine) = make_test_engine(base_url);
-        (engine, cfg)
-    }
-
     fn hover_params(uri: &str, line: u32, character: u32) -> HoverParams {
         HoverParams {
             text_document_position_params: TextDocumentPositionParams {
@@ -149,7 +143,7 @@ mod tests {
             .mount(&mock)
             .await;
 
-        let (engine, mut cfg) = make_engine(format!("{}/v1", mock.uri()));
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
         let docs = DocumentManager::new();
         let uri = "file:///tmp/hover.rs";
         docs.open(
@@ -259,7 +253,7 @@ mod tests {
             .mount(&mock)
             .await;
 
-        let (engine, mut cfg) = make_engine(format!("{}/v1", mock.uri()));
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
         let docs = DocumentManager::new();
         let uri = "file:///tmp/trivial.rs";
         docs.open(
@@ -314,7 +308,7 @@ mod tests {
             .mount(&mock)
             .await;
 
-        let (engine, mut cfg) = make_engine(format!("{}/v1", mock.uri()));
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
         cfg.hover.enabled = true;
         cfg.hover.content_mode = HoverDisplayMode::Replace;
         let docs = DocumentManager::new();
@@ -367,7 +361,7 @@ mod tests {
             .mount(&mock)
             .await;
 
-        let (engine, mut cfg) = make_engine(format!("{}/v1", mock.uri()));
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
         cfg.hover.enabled = true;
         cfg.hover.content_mode = HoverDisplayMode::Replace;
         let docs = DocumentManager::new();
@@ -411,7 +405,7 @@ mod tests {
             .mount(&mock)
             .await;
 
-        let (engine, mut cfg) = make_engine(format!("{}/v1", mock.uri()));
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
         cfg.hover.enabled = true;
         cfg.hover.content_mode = HoverDisplayMode::Replace;
         let docs = DocumentManager::new();
@@ -454,7 +448,7 @@ mod tests {
             .mount(&mock)
             .await;
 
-        let (engine, mut cfg) = make_engine(format!("{}/v1", mock.uri()));
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
         cfg.hover.enabled = true;
         let docs = DocumentManager::new();
         let uri = "file:///tmp/hover_modes.rs";

@@ -11,9 +11,8 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{CodeLensLayout, CodeLensPosition, ZedConfig};
 use crate::doc::{DocumentManager, to_lsp_range};
 use crate::features::{
-    LineSpec, LineSplitMode, build_line_specs, collect_block_translation,
-    translate_batch_partial_items, truncate_single_line, unwrap_comment_soft_newlines,
-    wrap_to_lines_full,
+    LineSpec, LineSplitMode, collect_block_translation, prepare_comment_block,
+    translate_batch_partial_items, truncate_single_line, wrap_to_lines_full,
 };
 
 /// LSP `workspace/executeCommand` name triggered when clicking a translated `CodeLens` in Zed.
@@ -21,14 +20,14 @@ pub const SHOW_TRANSLATION_COMMAND: &str = "rstrans.showTranslation";
 
 /// Batch-translate eligible comment blocks and emit ready-to-display `CodeLenses` bound to
 /// `rstrans.showTranslation`.
-pub async fn handle_code_lens(
+pub(crate) async fn handle_code_lens(
     params: &CodeLensParams,
     docs: &DocumentManager,
     engine: &TranslationEngine,
     config: &ZedConfig,
     cancel: CancellationToken,
 ) -> Vec<CodeLens> {
-    if !config.browse.mode.code_lens_enabled() {
+    if !config.browse.mode.code_lens_enabled() || cancel.is_cancelled() {
         return Vec::new();
     }
 
@@ -42,24 +41,19 @@ pub async fn handle_code_lens(
     let mut entries: Vec<PendingLensEntry<'_>> = Vec::with_capacity(comments.len());
     let mut texts = Vec::with_capacity(comments.len());
     for block in comments {
-        let clean = block.clean_text.trim();
-        if clean.is_empty() {
-            continue;
-        }
         // Skip trailing inline comments (`let x = 1; // note`) unless explicitly enabled.
         if !config.browse.inline_comment_lens
             && snapshot.has_code_before(block.range.start.line, block.range.start.character)
         {
             continue;
         }
-        let orig = unwrap_comment_soft_newlines(clean);
         let split_mode = match config.browse.code_lens_layout {
             CodeLensLayout::PerLine => LineSplitMode::PerLine,
             CodeLensLayout::Block => LineSplitMode::DoxygenOnly,
         };
-        let texts_before = texts.len();
-        let specs = build_line_specs(&orig, split_mode, &mut texts);
-        if texts.len() > texts_before && !specs.is_empty() {
+        if let Some((orig, specs)) =
+            prepare_comment_block(&block.clean_text, split_mode, &mut texts)
+        {
             entries.push(PendingLensEntry {
                 block_range: to_lsp_range(block.range),
                 block,
@@ -162,7 +156,6 @@ fn push_block_lenses(
                     .unwrap_or(block_range.end.line);
                 let can_shift_below = config.browse.code_lens_position == CodeLensPosition::Below
                     && last_target.saturating_add(1) < total_lines;
-                let emit_len = wrapped_len.min(target_lines.len());
                 let mut args = Some(vec![Value::String(orig), Value::String(cleaned)]);
                 for (offset, (title, raw_line)) in wrapped
                     .into_iter()
@@ -174,7 +167,7 @@ fn push_block_lenses(
                     } else {
                         raw_line.min(total_lines.saturating_sub(1))
                     };
-                    let arguments = if offset + 1 == emit_len {
+                    let arguments = if offset + 1 == wrapped_len {
                         args.take()
                     } else {
                         args.clone()
@@ -1189,34 +1182,12 @@ int x = 0;
         let metas = vec![
             CommentLineMeta {
                 line: 0,
-                indent: String::new(),
                 prefix: "//".to_owned(),
-                range: rstrans_protocol::types::Range {
-                    start: rstrans_protocol::types::Position {
-                        line: 0,
-                        character: 0,
-                    },
-                    end: rstrans_protocol::types::Position {
-                        line: 0,
-                        character: 6,
-                    },
-                },
                 role: CommentLineRole::Content,
             },
             CommentLineMeta {
                 line: 1,
-                indent: String::new(),
                 prefix: "//".to_owned(),
-                range: rstrans_protocol::types::Range {
-                    start: rstrans_protocol::types::Position {
-                        line: 1,
-                        character: 0,
-                    },
-                    end: rstrans_protocol::types::Position {
-                        line: 1,
-                        character: 14,
-                    },
-                },
                 role: CommentLineRole::Content,
             },
         ];

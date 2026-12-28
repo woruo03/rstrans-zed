@@ -9,7 +9,7 @@ pub use blake3::Hash as CacheHash;
 pub use cache::{CacheBackend, CachePutOwned, TranslationCache};
 pub use error::CacheError;
 #[cfg(test)]
-pub use key::CacheKey;
+pub(crate) use key::CacheKey;
 pub use key::CacheKeyRef;
 pub use rstrans_protocol::config::CacheConfig;
 pub use rstrans_protocol::types::CacheStatsResponse;

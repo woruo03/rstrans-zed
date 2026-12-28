@@ -10,7 +10,7 @@ use rstrans_protocol::config::GlossaryConfig;
 use crate::store::update_len_prefixed;
 
 /// Default technical terms preserved verbatim when `use_builtin_tech_terms` is enabled.
-pub const BUILTIN_TECH_DNT: &[&str] = &[
+const BUILTIN_TECH_DNT: &[&str] = &[
     "borrow checker",
     "VS Code",
     "Node.js",
@@ -132,11 +132,6 @@ impl Glossary {
     pub fn from_config(config: &GlossaryConfig) -> Self {
         let mut hasher = blake3::Hasher::new();
         hasher.update(if config.enabled { b"1" } else { b"0" });
-        hasher.update(if config.use_builtin_tech_terms {
-            b"1"
-        } else {
-            b"0"
-        });
 
         if !config.enabled {
             return Self {
@@ -153,6 +148,12 @@ impl Glossary {
                 }),
             };
         }
+
+        hasher.update(if config.use_builtin_tech_terms {
+            b"1"
+        } else {
+            b"0"
+        });
 
         let mut dnt_set = BTreeSet::new();
         if config.use_builtin_tech_terms {
@@ -508,17 +509,13 @@ fn build_alternation_regex<'a>(entries: impl IntoIterator<Item = &'a str>) -> Op
         if count > 0 {
             pattern.push('|');
         }
-        if entry.is_ascii() {
-            let bytes = entry.as_bytes();
-            if is_word_byte(bytes[0]) {
-                pattern.push_str(r"(?-u:\b)");
-            }
-            pattern.push_str(&regex::escape(entry));
-            if is_word_byte(bytes[bytes.len() - 1]) {
-                pattern.push_str(r"(?-u:\b)");
-            }
-        } else {
-            pattern.push_str(&regex::escape(entry));
+        let bytes = entry.as_bytes();
+        if is_word_byte(bytes[0]) {
+            pattern.push_str(r"(?-u:\b)");
+        }
+        pattern.push_str(&regex::escape(entry));
+        if is_word_byte(bytes[bytes.len() - 1]) {
+            pattern.push_str(r"(?-u:\b)");
         }
         count += 1;
     }
@@ -662,6 +659,62 @@ mod tests {
             find_unicode_case_insensitive("éİ", "éi"),
             None,
             "partial multi-char lowercase expansion must not return truncated prefix match"
+        );
+    }
+
+    #[test]
+    fn disabled_glossary_hash_and_eq_ignore_builtin_tech_terms_flag() {
+        let mut cfg_on = sample_config();
+        cfg_on.enabled = false;
+        cfg_on.use_builtin_tech_terms = true;
+
+        let mut cfg_off = sample_config();
+        cfg_off.enabled = false;
+        cfg_off.use_builtin_tech_terms = false;
+
+        let g_on = Glossary::from_config(&cfg_on);
+        let g_off = Glossary::from_config(&cfg_off);
+
+        assert_eq!(
+            g_on.hash(),
+            g_off.hash(),
+            "disabled glossary hash must not depend on use_builtin_tech_terms"
+        );
+        assert_eq!(
+            g_on, g_off,
+            "disabled glossaries differing only in use_builtin_tech_terms must compare equal"
+        );
+    }
+
+    #[test]
+    fn non_ascii_terms_enforce_ascii_word_boundaries_on_ascii_edges() {
+        let mut terms = BTreeMap::new();
+        terms.insert("Café".to_owned(), "咖啡馆".to_owned());
+        terms.insert("über".to_owned(), "超级".to_owned());
+        terms.insert("naïve".to_owned(), "朴素".to_owned());
+        terms.insert("守护进程".to_owned(), "daemon".to_owned());
+
+        let glossary = Glossary::from_config(&GlossaryConfig {
+            enabled: true,
+            use_builtin_tech_terms: false,
+            do_not_translate: Vec::new(),
+            terms,
+        });
+
+        assert_eq!(
+            glossary.match_terms("McCafé übers unnaïve naïves"),
+            Vec::<(&str, &str)>::new(),
+            "accented terms with ASCII word edges must not match inside larger ASCII words"
+        );
+        assert_eq!(
+            glossary.match_terms("Visit Café and über naïve!"),
+            vec![("naïve", "朴素"), ("Café", "咖啡馆"), ("über", "超级")],
+            "standalone accented terms must still match"
+        );
+        assert_eq!(
+            glossary.match_terms("启动Café服务与守护进程测试"),
+            vec![("守护进程", "daemon"), ("Café", "咖啡馆")],
+            "CJK substring matching and CJK-adjacent accented terms must still match"
         );
     }
 }

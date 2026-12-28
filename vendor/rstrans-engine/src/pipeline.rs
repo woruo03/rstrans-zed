@@ -7,7 +7,8 @@ use std::sync::{Arc, RwLock};
 use rstrans_protocol::config::{
     BatchConfig, ProviderConfig, ProviderType, RateLimitConfig, RuntimeConfig,
 };
-use rstrans_protocol::types::{CircuitBreakerStateKind, ProviderStatus, StatusNotification};
+#[cfg(feature = "test-util")]
+use rstrans_protocol::types::CircuitBreakerStateKind;
 use tokio_util::sync::CancellationToken;
 
 use crate::circuit::{CircuitBreaker, Clock, ProviderEnabled, SystemClock};
@@ -71,7 +72,7 @@ struct ChunkExecContext<'a> {
     cancel: &'a CancellationToken,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum FlightOutput {
     Complete(Vec<(String, Arc<str>)>),
     RateLimited {
@@ -154,7 +155,6 @@ pub enum PartialBatchOutcome {
 #[derive(Debug, Clone)]
 struct ProviderSlot {
     id: Arc<str>,
-    provider_type: ProviderType,
     enabled: ProviderEnabled,
     fingerprint: Arc<str>,
     provider: Option<Arc<dyn TranslationProvider>>,
@@ -162,20 +162,6 @@ struct ProviderSlot {
     batch: BatchConfig,
     circuit: CircuitBreaker,
     limiter: RateLimiter,
-}
-
-impl ProviderSlot {
-    fn status(&self) -> ProviderStatus {
-        let mut st = self
-            .circuit
-            .status(&self.id, self.provider_type, self.enabled);
-        if st.last_error.is_none()
-            && let Some(err) = &self.init_error
-        {
-            st.last_error = Some(err.clone());
-        }
-        st
-    }
 }
 
 #[derive(Debug)]
@@ -243,28 +229,15 @@ impl TranslationEngine {
         })
     }
 
-    /// Return the current health snapshot for all configured providers (enabled and disabled).
-    pub fn provider_statuses(&self) -> Vec<ProviderStatus> {
+    /// Return `(state_kind, retry_after_secs)` for each configured provider slot.
+    #[cfg(feature = "test-util")]
+    pub fn provider_circuit_states(&self) -> Vec<(CircuitBreakerStateKind, Option<u64>)> {
         let state = read_state(&self.inner.state);
-        state.slots.iter().map(ProviderSlot::status).collect()
-    }
-
-    /// Build a complete [`StatusNotification`] reflecting current breaker states.
-    pub fn status_snapshot(&self) -> StatusNotification {
-        let state = read_state(&self.inner.state);
-        let pairs: Vec<(ProviderStatus, SlotAvailability)> = state
+        state
             .slots
             .iter()
-            .map(|slot| {
-                let avail = if slot.provider.is_some() {
-                    SlotAvailability::Runnable
-                } else {
-                    SlotAvailability::InitFailed
-                };
-                (slot.status(), avail)
-            })
-            .collect();
-        build_status_notification(pairs)
+            .map(|slot| (slot.circuit.state_kind(), slot.circuit.retry_after_secs()))
+            .collect()
     }
 
     /// Hot-reload runtime configuration, preserving breaker, HTTP client, and rate-limiter
@@ -289,32 +262,6 @@ impl TranslationEngine {
             reset_ids
         };
         Ok(reset_ids)
-    }
-
-    /// Translate a single string using the configured provider order and cache.
-    pub async fn translate_single(
-        &self,
-        text: &str,
-        source_lang: Option<&str>,
-        target_lang: Option<&str>,
-        skip_target_lang: SkipTargetLang,
-        cancel: CancellationToken,
-    ) -> Result<BatchTranslateItem, EngineError> {
-        let mut res = self
-            .translate_batch(
-                BatchTranslateRequest {
-                    items: vec![text.to_owned()],
-                    source_lang: source_lang.map(str::to_owned),
-                    target_lang: target_lang.map(str::to_owned),
-                    skip_target_lang,
-                    mode: TranslateMode::Standard,
-                },
-                cancel,
-            )
-            .await?;
-        res.items
-            .pop()
-            .ok_or_else(|| EngineError::InvalidResponse("empty batch result".to_owned()))
     }
 
     /// Translate a batch of items, returning any Layer-2 cache hits if all providers are cooling down.
@@ -392,43 +339,38 @@ impl TranslationEngine {
             .translate_misses(enabled_slots, miss_texts, ctx, &cancel)
             .await?;
 
-        let is_rate_limited = matches!(&*flight_out, FlightOutput::RateLimited { .. });
-        if is_rate_limited {
-            let (next_retry_after_secs, mut completed_slots) = match Arc::try_unwrap(flight_out) {
-                Ok(FlightOutput::RateLimited {
-                    next_retry_after_secs,
-                    completed,
-                }) => (next_retry_after_secs, completed),
-                Ok(FlightOutput::Complete(_)) => unreachable!("checked RateLimited variant"),
-                Err(shared) => match &*shared {
-                    FlightOutput::RateLimited {
-                        next_retry_after_secs,
-                        completed,
-                    } => (*next_retry_after_secs, completed.clone()),
-                    FlightOutput::Complete(_) => unreachable!("checked RateLimited variant"),
-                },
-            };
-            scatter_partial_slots(
-                &mut completed_slots,
-                &miss_slots,
-                &mut unique_counts,
-                &mut results,
-            );
-            Ok(PartialBatchOutcome::RateLimited {
+        match into_owned_flight_output(flight_out) {
+            FlightOutput::RateLimited {
                 next_retry_after_secs,
-                items: results,
-                cache_hits,
-                skipped_count,
-            })
-        } else {
-            let network_translated =
-                scatter_flight_output(flight_out, &miss_slots, &mut unique_counts, &mut results);
-            Ok(complete_batch_outcome(
-                results,
-                cache_hits,
-                network_translated,
-                skipped_count,
-            ))
+                mut completed,
+            } => {
+                scatter_partial_slots(
+                    &mut completed,
+                    &miss_slots,
+                    &mut unique_counts,
+                    &mut results,
+                );
+                Ok(PartialBatchOutcome::RateLimited {
+                    next_retry_after_secs,
+                    items: results,
+                    cache_hits,
+                    skipped_count,
+                })
+            }
+            FlightOutput::Complete(mut completed) => {
+                let network_translated = scatter_complete_slots(
+                    &mut completed,
+                    &miss_slots,
+                    &mut unique_counts,
+                    &mut results,
+                );
+                Ok(complete_batch_outcome(
+                    results,
+                    cache_hits,
+                    network_translated,
+                    skipped_count,
+                ))
+            }
         }
     }
 
@@ -953,28 +895,33 @@ fn scatter_partial_slots(
     }
 }
 
-fn scatter_flight_output(
-    flight_out: Arc<FlightOutput>,
+fn into_owned_flight_output(out: Arc<FlightOutput>) -> FlightOutput {
+    Arc::try_unwrap(out).unwrap_or_else(|shared| (*shared).clone())
+}
+
+fn scatter_complete_slots(
+    translated: &mut [(String, Arc<str>)],
     miss_slots: &[(usize, usize, usize)],
     unique_counts: &mut [usize],
     results: &mut [Option<BatchTranslateItem>],
 ) -> usize {
-    let mut translated_slots: Vec<Option<(String, Arc<str>)>> = match Arc::try_unwrap(flight_out) {
-        Ok(FlightOutput::Complete(items)) => items.into_iter().map(Some).collect(),
-        Ok(FlightOutput::RateLimited { completed, .. }) => completed,
-        Err(shared) => match &*shared {
-            FlightOutput::Complete(items) => items.iter().cloned().map(Some).collect(),
-            FlightOutput::RateLimited { completed, .. } => completed.clone(),
-        },
-    };
-    scatter_partial_slots(&mut translated_slots, miss_slots, unique_counts, results);
+    for &(orig_idx, m_idx, u_idx) in miss_slots {
+        let rem = &mut unique_counts[u_idx];
+        *rem = rem.saturating_sub(1);
+        let (text_ref, provider_id) = &mut translated[m_idx];
+        let text = if *rem == 0 {
+            std::mem::take(text_ref)
+        } else {
+            text_ref.clone()
+        };
+        results[orig_idx] = Some(BatchTranslateItem {
+            text,
+            provider_id: provider_id.to_string(),
+            from_cache: false,
+            skipped: false,
+        });
+    }
     miss_slots.len()
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SlotAvailability {
-    Runnable,
-    InitFailed,
 }
 
 fn resolve_slot_limits(
@@ -1045,7 +992,6 @@ fn build_slots(
 
         slots.push(ProviderSlot {
             id: Arc::from(prov_cfg.id.as_str()),
-            provider_type: prov_cfg.r#type,
             enabled: ProviderEnabled::from(prov_cfg.enabled),
             fingerprint: Arc::from(fingerprint),
             provider,
@@ -1160,57 +1106,6 @@ fn chunk_indices(item_costs: &[usize], batch: &BatchConfig) -> Vec<Vec<usize>> {
         chunks.push(current);
     }
     chunks
-}
-
-fn build_status_notification(items: Vec<(ProviderStatus, SlotAvailability)>) -> StatusNotification {
-    let enabled: Vec<(&ProviderStatus, SlotAvailability)> = items
-        .iter()
-        .filter(|(p, _)| p.enabled)
-        .map(|(p, avail)| (p, *avail))
-        .collect();
-    let runnable_enabled: Vec<&ProviderStatus> = enabled
-        .iter()
-        .filter(|(_, avail)| *avail == SlotAvailability::Runnable)
-        .map(|(p, _)| *p)
-        .collect();
-    let all_cooling = !runnable_enabled.is_empty()
-        && runnable_enabled.iter().all(|p| {
-            p.state == CircuitBreakerStateKind::Open && p.retry_after_secs.is_some_and(|s| s > 0)
-        });
-    let next_retry_after_secs = if all_cooling {
-        runnable_enabled
-            .iter()
-            .filter_map(|p| p.retry_after_secs)
-            .min()
-    } else {
-        None
-    };
-    // Skip providers that failed to initialize (e.g. missing API key) when reporting active provider.
-    let active_provider_id = runnable_enabled
-        .iter()
-        .find(|p| p.state != CircuitBreakerStateKind::Open)
-        .map(|p| p.id.clone());
-
-    let summary = if enabled.is_empty() {
-        Some("No enabled translation providers".to_owned())
-    } else if all_cooling {
-        let secs = next_retry_after_secs.unwrap_or(DEFAULT_COOLDOWN_FALLBACK_SECS);
-        Some(format!("All providers cooling down ({secs}s)"))
-    } else if let Some(id) = &active_provider_id {
-        Some(format!("Active provider: {id}"))
-    } else {
-        Some("No runnable translation providers".to_owned())
-    };
-
-    let providers = items.into_iter().map(|(p, _)| p).collect();
-
-    StatusNotification {
-        providers,
-        all_cooling,
-        next_retry_after_secs,
-        active_provider_id,
-        summary,
-    }
 }
 
 fn empty_batch_outcome() -> PartialBatchOutcome {

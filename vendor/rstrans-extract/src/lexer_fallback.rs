@@ -1,7 +1,9 @@
 //! Quote-aware state-machine fallback lexer for languages without tree-sitter grammars.
 
 use crate::line_index::LineIndex;
-use crate::merge::{CommentKind, RawComment, StringSpan};
+use crate::merge::{
+    CommentKind, RawComment, StringSpan, format_long_bracket_close, match_long_bracket_open,
+};
 use crate::ts_parser::ExtractedSpans;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,7 +129,7 @@ impl LexerProfile {
 
     fn for_language(language_id: &str) -> Self {
         let mut buf = [0_u8; 32];
-        let Some(id) = crate::ts_parser::ascii_lower_stack(language_id, &mut buf) else {
+        let Some(id) = crate::ascii_lower_stack(language_id, &mut buf) else {
             return Self::C_STYLE;
         };
         if let Some(profile) = Self::markup_or_data_profile(id) {
@@ -180,13 +182,13 @@ impl LexerProfile {
     }
 
     fn code_profile(id: &str) -> Self {
-        if let Some(profile) = Self::hash_or_paren_profile(id) {
+        if let Some(profile) = Self::hash_semicolon_percent_profile(id) {
             return profile;
         }
         Self::slash_or_dash_profile(id)
     }
 
-    fn hash_or_paren_profile(id: &str) -> Option<Self> {
+    fn hash_semicolon_percent_profile(id: &str) -> Option<Self> {
         let profile = match id {
             "python" | "py" => Self {
                 line_markers: &["#"],
@@ -250,7 +252,8 @@ impl LexerProfile {
             "makefile" | "dockerfile" => Self {
                 line_markers: &["#"],
                 double_quote: DoubleQuoteMode::Backslash,
-                single_quote: SingleQuoteMode::Backslash,
+                single_quote: SingleQuoteMode::Literal,
+                single_quote_boundary: SingleQuoteBoundary::NotAfterWordChar,
                 ..Self::BASE
             },
             "ruby" | "rb" | "perl" | "pl" | "r" | "nix" | "graphql" => Self {
@@ -354,7 +357,7 @@ impl LexerProfile {
 }
 
 /// Extract comments and string literals using a quote-aware fallback state machine.
-pub fn extract_with_fallback(
+pub(crate) fn extract_with_fallback(
     language_id: &str,
     text: &str,
     line_index: &LineIndex,
@@ -402,7 +405,7 @@ pub fn extract_with_fallback(
         }
 
         // 3. Quoted strings (must win over comment markers so "https://..." stays a string).
-        if let Some(end) = try_scan_string(bytes, pos, &profile) {
+        if let Some(end) = try_scan_string(text, pos, &profile) {
             push_string(&mut strings, pos..end, text, language_id, line_index);
             pos = end;
             continue;
@@ -436,7 +439,6 @@ pub fn extract_with_fallback(
             while end < len && !matches!(bytes[end], b'\n' | b'\r') {
                 end += 1;
             }
-            let raw = &text[pos..end];
             let line = line_index.offset_to_position(pos).line;
             comments.push(RawComment {
                 byte_range: pos..end,
@@ -445,7 +447,6 @@ pub fn extract_with_fallback(
                 kind: CommentKind::Line {
                     prefix: marker.to_owned(),
                 },
-                text: raw.to_owned(),
             });
             pos = if bytes.get(end..end + 2) == Some(b"\r\n") {
                 end + 2
@@ -485,13 +486,13 @@ fn try_scan_extra_syntax(
     let len = text.len();
     match profile.extra {
         ExtraSyntax::LuaLongBrackets => {
-            if let Some((open_len, eq_count)) = match_long_bracket(text, pos) {
+            if let Some((open_len, eq_count)) = match_long_bracket_open(&text[pos..]) {
                 let end = scan_long_bracket_end(text, pos + open_len, eq_count).unwrap_or(len);
                 push_string(strings, pos..end, text, language_id, line_index);
                 return Some(end);
             }
-            if text[pos..].starts_with("--")
-                && let Some((open_len, eq_count)) = match_long_bracket(text, pos + 2)
+            if let Some(rest) = text[pos..].strip_prefix("--")
+                && let Some((open_len, eq_count)) = match_long_bracket_open(rest)
             {
                 let full_open_len = 2 + open_len;
                 let end = scan_long_bracket_end(text, pos + full_open_len, eq_count).unwrap_or(len);
@@ -509,25 +510,38 @@ fn try_scan_extra_syntax(
             }
             None
         }
-        ExtraSyntax::CmakeBrackets
-            if text.as_bytes()[pos] == b'#'
-                && let Some((open_len, eq_count)) = match_long_bracket(text, pos + 1) =>
-        {
-            let full_open_len = 1 + open_len;
-            let end = scan_long_bracket_end(text, pos + full_open_len, eq_count).unwrap_or(len);
-            let close = format_long_bracket_close(eq_count);
-            push_block_comment(
-                comments,
-                pos,
-                end,
-                &text[pos..pos + full_open_len],
-                &close,
-                text,
-                line_index,
-            );
-            Some(end)
+        ExtraSyntax::CmakeBrackets => {
+            if let Some(rest) = text[pos..].strip_prefix('#')
+                && let Some((open_len, eq_count)) = match_long_bracket_open(rest)
+            {
+                let full_open_len = 1 + open_len;
+                let end = scan_long_bracket_end(text, pos + full_open_len, eq_count).unwrap_or(len);
+                let close = format_long_bracket_close(eq_count);
+                push_block_comment(
+                    comments,
+                    pos,
+                    end,
+                    &text[pos..pos + full_open_len],
+                    &close,
+                    text,
+                    line_index,
+                );
+                return Some(end);
+            }
+            if (pos == 0
+                || matches!(
+                    text.as_bytes()[pos - 1],
+                    b' ' | b'\t' | b'\n' | b'\r' | b'('
+                ))
+                && let Some((open_len, eq_count)) = match_long_bracket_open(&text[pos..])
+                && let Some(end) = scan_long_bracket_end(text, pos + open_len, eq_count)
+            {
+                push_string(strings, pos..end, text, language_id, line_index);
+                return Some(end);
+            }
+            None
         }
-        ExtraSyntax::CSharpVerbatim | ExtraSyntax::CmakeBrackets | ExtraSyntax::None => None,
+        ExtraSyntax::CSharpVerbatim | ExtraSyntax::None => None,
     }
 }
 
@@ -553,17 +567,7 @@ fn push_block_comment(
             open: open.to_owned(),
             close: close.to_owned(),
         },
-        text: raw.to_owned(),
     });
-}
-
-fn match_long_bracket(text: &str, pos: usize) -> Option<(usize, usize)> {
-    let rest = text[pos..].strip_prefix('[')?;
-    let eq_count = rest.bytes().take_while(|&b| b == b'=').count();
-    rest.as_bytes()
-        .get(eq_count)
-        .filter(|&&b| b == b'[')
-        .map(|_| (1 + eq_count + 1, eq_count))
 }
 
 fn scan_long_bracket_end(text: &str, content_start: usize, eq_count: usize) -> Option<usize> {
@@ -581,8 +585,6 @@ fn scan_long_bracket_end(text: &str, content_start: usize, eq_count: usize) -> O
     }
     None
 }
-
-use crate::merge::format_long_bracket_close;
 
 fn scan_block_comment_end(
     text: &str,
@@ -657,7 +659,8 @@ fn scan_triple_quote(text: &str, start: usize, delim: &str, escape: TripleEscape
     None
 }
 
-fn try_scan_string(bytes: &[u8], pos: usize, profile: &LexerProfile) -> Option<usize> {
+fn try_scan_string(text: &str, pos: usize, profile: &LexerProfile) -> Option<usize> {
+    let bytes = text.as_bytes();
     let ch = bytes[pos];
     if ch == b'"' {
         let escape = match profile.double_quote {
@@ -675,8 +678,10 @@ fn try_scan_string(bytes: &[u8], pos: usize, profile: &LexerProfile) -> Option<u
     }
     if ch == b'\'' {
         if profile.single_quote_boundary == SingleQuoteBoundary::NotAfterWordChar
-            && pos > 0
-            && (bytes[pos - 1].is_ascii_alphanumeric() || matches!(bytes[pos - 1], b'_' | b'\''))
+            && text[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '\''))
         {
             return None;
         }
@@ -806,6 +811,10 @@ fn next_char_boundary(text: &str, pos: usize) -> usize {
 mod tests {
     use super::*;
 
+    fn raw_text<'a>(src: &'a str, comment: &RawComment) -> &'a str {
+        &src[comment.byte_range.clone()]
+    }
+
     #[test]
     fn handles_csharp_jsonc_and_strings_with_comment_markers() {
         let src = "// C# comment\nvar url = \"https://example.com /* not comment */\";\n/* real block */\n";
@@ -813,7 +822,9 @@ mod tests {
         let cs = extract_with_fallback("csharp", src, &idx);
         assert_eq!(cs.comments.len(), 2, "only 2 real C# comments");
         assert!(
-            cs.comments.iter().all(|c| !c.text.contains("example.com")),
+            cs.comments
+                .iter()
+                .all(|c| !raw_text(src, c).contains("example.com")),
             "URL string ignored"
         );
 
@@ -821,7 +832,11 @@ mod tests {
         let j_idx = LineIndex::new(jsonc);
         let j = extract_with_fallback("jsonc", jsonc, &j_idx);
         assert_eq!(j.comments.len(), 1, "only trailing jsonc comment");
-        assert_eq!(j.comments[0].text, "// real comment", "exact comment text");
+        assert_eq!(
+            raw_text(jsonc, &j.comments[0]),
+            "// real comment",
+            "exact comment text"
+        );
     }
 
     #[test]
@@ -835,7 +850,8 @@ mod tests {
             "expected -- and /* */ comments"
         );
         assert_eq!(
-            extracted.comments[0].text, "-- real sql comment",
+            raw_text(src, &extracted.comments[0]),
+            "-- real sql comment",
             "escaped SQL quote did not break lexer"
         );
     }
@@ -854,7 +870,11 @@ mod tests {
             },
             "lua block comment delimiter"
         );
-        assert_eq!(extracted.comments[1].text, "-- single", "lua line comment");
+        assert_eq!(
+            raw_text(src, &extracted.comments[1]),
+            "-- single",
+            "lua line comment"
+        );
     }
 
     #[test]
@@ -864,7 +884,8 @@ mod tests {
         let y = extract_with_fallback("yaml", yaml, &y_idx);
         assert_eq!(y.comments.len(), 1, "only real yaml comment");
         assert_eq!(
-            y.comments[0].text, "# real yaml comment",
+            raw_text(yaml, &y.comments[0]),
+            "# real yaml comment",
             "yaml comment text"
         );
 
@@ -878,7 +899,8 @@ mod tests {
         let h = extract_with_fallback("html", html, &h_idx);
         assert_eq!(h.comments.len(), 1, "only real html comment");
         assert_eq!(
-            h.comments[0].text, "<!-- real html comment -->",
+            raw_text(html, &h.comments[0]),
+            "<!-- real html comment -->",
             "html apostrophe and stray quote did not swallow comment"
         );
 
@@ -891,7 +913,8 @@ mod tests {
             "apostrophe must not swallow yaml comment"
         );
         assert_eq!(
-            apos_extracted.comments[0].text, "# apostrophe yaml comment",
+            raw_text(yaml_apos, &apos_extracted.comments[0]),
+            "# apostrophe yaml comment",
             "yaml comment after apostrophe preserved"
         );
     }
@@ -909,11 +932,13 @@ mod tests {
                 extracted.comments
             );
             assert_eq!(
-                extracted.comments[0].text, "/**/",
+                raw_text(src, &extracted.comments[0]),
+                "/**/",
                 "{lang}: empty /**/ closed immediately"
             );
             assert_eq!(
-                extracted.comments[1].text, "// real comment",
+                raw_text(src, &extracted.comments[1]),
+                "// real comment",
                 "{lang}: trailing comment preserved"
             );
         }
@@ -961,7 +986,8 @@ mod tests {
         let hs_ext = extract_with_fallback("haskell", hs, &hs_idx);
         assert_eq!(hs_ext.comments.len(), 2, "haskell nested block + line");
         assert_eq!(
-            hs_ext.comments[0].text, "{- outer {- inner -} still -}",
+            raw_text(hs, &hs_ext.comments[0]),
+            "{- outer {- inner -} still -}",
             "haskell nested block closes at outer delimiter"
         );
 
@@ -970,7 +996,8 @@ mod tests {
         let l_ext = extract_with_fallback("lisp", lisp, &l_idx);
         assert_eq!(l_ext.comments.len(), 2, "lisp nested block + line");
         assert_eq!(
-            l_ext.comments[0].text, "#| outer #| inner |# still |#",
+            raw_text(lisp, &l_ext.comments[0]),
+            "#| outer #| inner |# still |#",
             "lisp nested block closes at outer delimiter"
         );
 
@@ -980,7 +1007,8 @@ mod tests {
         let crlf_ext = extract_with_fallback("csharp", crlf_src, &crlf_idx);
         assert_eq!(crlf_ext.comments.len(), 1, "CRLF continuation respected");
         assert_eq!(
-            crlf_ext.comments[0].text, "// real",
+            raw_text(crlf_src, &crlf_ext.comments[0]),
+            "// real",
             "real trailing comment"
         );
 
@@ -1009,7 +1037,11 @@ mod tests {
             "only real C# comment: {:?}",
             cs_out.comments
         );
-        assert_eq!(cs_out.comments[0].text, "// real", "exact C# comment");
+        assert_eq!(
+            raw_text(cs, &cs_out.comments[0]),
+            "// real",
+            "exact C# comment"
+        );
 
         // PowerShell block comment <# #>, backtick escape in double quotes, doubled single quotes.
         let ps = "<# block\ncomment #>\n$s = \"say `\"hi`\" # not comment\"\n$q = 'it''s # fine'\n# real ps\n";
@@ -1021,7 +1053,11 @@ mod tests {
             "ps block + line comment: {:?}",
             ps_out.comments
         );
-        assert_eq!(ps_out.comments[1].text, "# real ps", "ps line comment");
+        assert_eq!(
+            raw_text(ps, &ps_out.comments[1]),
+            "# real ps",
+            "ps line comment"
+        );
 
         // Terraform/HCL supports #, //, and /* */.
         let tf = "# hash\n// slash\n/* block */\n";
@@ -1034,7 +1070,11 @@ mod tests {
         let clj_idx = LineIndex::new(clj);
         let clj_out = extract_with_fallback("clojure", clj, &clj_idx);
         assert_eq!(clj_out.comments.len(), 1, "clojure ignores #| |#");
-        assert_eq!(clj_out.comments[0].text, ";; real", "clojure line comment");
+        assert_eq!(
+            raw_text(clj, &clj_out.comments[0]),
+            ";; real",
+            "clojure line comment"
+        );
     }
 
     #[test]
@@ -1049,10 +1089,15 @@ mod tests {
             extracted.comments
         );
         assert_eq!(
-            extracted.comments[0].text, "/** Outer doc /* inner nested */ still outer doc */",
+            raw_text(src, &extracted.comments[0]),
+            "/** Outer doc /* inner nested */ still outer doc */",
             "full nested swift doc comment kept"
         );
-        assert_eq!(extracted.comments[1].text, "// trailing", "trailing line");
+        assert_eq!(
+            raw_text(src, &extracted.comments[1]),
+            "// trailing",
+            "trailing line"
+        );
     }
 
     #[test]
@@ -1061,7 +1106,11 @@ mod tests {
         let t_idx = LineIndex::new(toml);
         let t = extract_with_fallback("toml", toml, &t_idx);
         assert_eq!(t.comments.len(), 1, "toml inline hash without space");
-        assert_eq!(t.comments[0].text, "#comment", "exact toml comment text");
+        assert_eq!(
+            raw_text(toml, &t.comments[0]),
+            "#comment",
+            "exact toml comment text"
+        );
 
         let four_quote = "s = \"\"\"hello\"\"\"\"\n# real after four quotes\n";
         let fq_idx = LineIndex::new(four_quote);
@@ -1073,7 +1122,8 @@ mod tests {
             fq.comments
         );
         assert_eq!(
-            fq.comments[0].text, "# real after four quotes",
+            raw_text(four_quote, &fq.comments[0]),
+            "# real after four quotes",
             "comment after 4-quote closing preserved"
         );
 
@@ -1081,9 +1131,13 @@ mod tests {
         let cr_idx = LineIndex::new(cr);
         let cr_ext = extract_with_fallback("python", cr, &cr_idx);
         assert_eq!(cr_ext.comments.len(), 3, "CR/CRLF/EOF comments extracted");
-        assert_eq!(cr_ext.comments[0].text, "# first", "CR line 0");
-        assert_eq!(cr_ext.comments[1].text, "# second", "CRLF line 1");
-        assert_eq!(cr_ext.comments[2].text, "# third", "EOF without newline");
+        assert_eq!(raw_text(cr, &cr_ext.comments[0]), "# first", "CR line 0");
+        assert_eq!(raw_text(cr, &cr_ext.comments[1]), "# second", "CRLF line 1");
+        assert_eq!(
+            raw_text(cr, &cr_ext.comments[2]),
+            "# third",
+            "EOF without newline"
+        );
         assert_eq!(cr_ext.comments[0].start_line, 0, "line 0 index");
         assert_eq!(cr_ext.comments[1].start_line, 1, "line 1 index");
         assert_eq!(cr_ext.comments[2].start_line, 2, "line 2 index");
@@ -1117,7 +1171,11 @@ mod tests {
             },
             "leveled lua block delimiters preserved"
         );
-        assert_eq!(l_ext.comments[1].text, "-- tail", "trailing lua comment");
+        assert_eq!(
+            raw_text(lua, &l_ext.comments[1]),
+            "-- tail",
+            "trailing lua comment"
+        );
 
         for lang in ["kotlin", "scala"] {
             let src = "/* outer /* inner */ still outer */\n// trailing\n";
@@ -1130,7 +1188,8 @@ mod tests {
                 ext.comments
             );
             assert_eq!(
-                ext.comments[0].text, "/* outer /* inner */ still outer */",
+                raw_text(src, &ext.comments[0]),
+                "/* outer /* inner */ still outer */",
                 "{lang}: nested block kept intact"
             );
         }
@@ -1145,7 +1204,8 @@ mod tests {
             cs_ext.comments
         );
         assert_eq!(
-            cs_ext.comments[0].text, "// real after verbatim",
+            raw_text(cs, &cs_ext.comments[0]),
+            "// real after verbatim",
             "comment after C# verbatim string extracted"
         );
     }
@@ -1165,7 +1225,11 @@ mod tests {
         let sh = "echo ${#arr} # sh comment\n";
         let sh_ext = extract_with_fallback("bash", sh, &LineIndex::new(sh));
         assert_eq!(sh_ext.comments.len(), 1, "bash ${{#arr}} is not a comment");
-        assert_eq!(sh_ext.comments[0].text, "# sh comment", "bash comment");
+        assert_eq!(
+            raw_text(sh, &sh_ext.comments[0]),
+            "# sh comment",
+            "bash comment"
+        );
 
         let cmake = "#[[ bracket\ncomment ]]\nmessage(don't break `here)\n# real cmake\n";
         let c_idx = LineIndex::new(cmake);
@@ -1184,12 +1248,20 @@ mod tests {
             },
             "cmake bracket comment delimiter"
         );
-        assert_eq!(c_ext.comments[1].text, "# real cmake", "cmake line comment");
+        assert_eq!(
+            raw_text(cmake, &c_ext.comments[1]),
+            "# real cmake",
+            "cmake line comment"
+        );
 
         let unclosed = "/* unclosed without newline";
         let u_ext = extract_with_fallback("css", unclosed, &LineIndex::new(unclosed));
         assert_eq!(u_ext.comments.len(), 1, "unclosed block comment emitted");
-        assert_eq!(u_ext.comments[0].text, unclosed, "unclosed text intact");
+        assert_eq!(
+            raw_text(unclosed, &u_ext.comments[0]),
+            unclosed,
+            "unclosed text intact"
+        );
     }
 
     #[test]
@@ -1202,10 +1274,10 @@ mod tests {
             "expected two real comments around @$/$@ verbatim strings: {:?}",
             cs_ext.comments
         );
-        assert_eq!(cs_ext.comments[0].text, "// after at-dollar");
-        assert_eq!(cs_ext.comments[1].text, "// real");
-        assert_eq!(cs_ext.strings[0].raw_text, "@$\"C:\\dir\\\"");
-        assert!(cs_ext.strings[1].raw_text.starts_with("$@\"line1"));
+        assert_eq!(raw_text(cs, &cs_ext.comments[0]), "// after at-dollar");
+        assert_eq!(raw_text(cs, &cs_ext.comments[1]), "// real");
+        assert_eq!(cs_ext.strings[0].content, "C:\\dir\\");
+        assert!(cs_ext.strings[1].content.starts_with("line1"));
 
         let yaml = "note: don't # comment isn't lost\n";
         let yaml_ext = extract_with_fallback("yaml", yaml, &LineIndex::new(yaml));
@@ -1214,7 +1286,10 @@ mod tests {
             1,
             "YAML apostrophes must not swallow comment"
         );
-        assert_eq!(yaml_ext.comments[0].text, "# comment isn't lost");
+        assert_eq!(
+            raw_text(yaml, &yaml_ext.comments[0]),
+            "# comment isn't lost"
+        );
     }
 
     #[test]
@@ -1222,7 +1297,7 @@ mod tests {
         let bom_yaml = "\u{FEFF}# header comment\nkey: value\n";
         let y_ext = extract_with_fallback("yaml", bom_yaml, &LineIndex::new(bom_yaml));
         assert_eq!(y_ext.comments.len(), 1, "BOM line-0 hash comment extracted");
-        assert_eq!(y_ext.comments[0].text, "# header comment");
+        assert_eq!(raw_text(bom_yaml, &y_ext.comments[0]), "# header comment");
 
         let hs = "let x'' = ' ' -- comment 'z'\n";
         let h_ext = extract_with_fallback("haskell", hs, &LineIndex::new(hs));
@@ -1231,7 +1306,7 @@ mod tests {
             1,
             "multi-prime identifier must not swallow comment"
         );
-        assert_eq!(h_ext.comments[0].text, "-- comment 'z'");
+        assert_eq!(raw_text(hs, &h_ext.comments[0]), "-- comment 'z'");
 
         let banner = "/*** banner\n * body\n */\n";
         let b_ext = extract_with_fallback("kotlin", banner, &LineIndex::new(banner));
@@ -1242,6 +1317,108 @@ mod tests {
                 close: "*/".to_owned(),
             },
             "/*** banner classified as plain /* matching merge.rs"
+        );
+    }
+
+    #[test]
+    fn handles_makefile_and_dockerfile_literal_single_quotes_and_apostrophes() {
+        let dockerfile = concat!(
+            "RUN echo 'C:\\' # don't remove\n",
+            "RUN echo it's ready # keep this\n",
+            "RUN echo '# not a comment' # real comment\n",
+        );
+        let d_ext = extract_with_fallback("dockerfile", dockerfile, &LineIndex::new(dockerfile));
+        let d_comments: Vec<&str> = d_ext
+            .comments
+            .iter()
+            .map(|c| raw_text(dockerfile, c))
+            .collect();
+        assert_eq!(
+            d_comments,
+            vec!["# don't remove", "# keep this", "# real comment"],
+            "Dockerfile literal single quotes and apostrophes must preserve comments"
+        );
+
+        let makefile = concat!(
+            "all:\n",
+            "\tprintf 'dir\\' # don't change\n",
+            "\t$(info it's ready) # don't fail\n",
+            "\techo '# inside' # outside\n",
+        );
+        let m_ext = extract_with_fallback("makefile", makefile, &LineIndex::new(makefile));
+        let m_comments: Vec<&str> = m_ext
+            .comments
+            .iter()
+            .map(|c| raw_text(makefile, c))
+            .collect();
+        assert_eq!(
+            m_comments,
+            vec!["# don't change", "# don't fail", "# outside"],
+            "Makefile literal single quotes and apostrophes must preserve comments"
+        );
+    }
+
+    #[test]
+    fn handles_unicode_apostrophes_in_yaml_and_haskell() {
+        let yaml = "note: café's menu # don't edit\n";
+        let y_ext = extract_with_fallback("yaml", yaml, &LineIndex::new(yaml));
+        assert_eq!(
+            y_ext.comments.len(),
+            1,
+            "non-ASCII word apostrophe must not swallow YAML comment: {:?}",
+            y_ext.comments
+        );
+        assert_eq!(raw_text(yaml, &y_ext.comments[0]), "# don't edit");
+
+        let hs = "let α' = 'a' -- don't drop\n";
+        let h_ext = extract_with_fallback("haskell", hs, &LineIndex::new(hs));
+        assert_eq!(
+            h_ext.comments.len(),
+            1,
+            "non-ASCII prime identifier must not swallow Haskell comment: {:?}",
+            h_ext.comments
+        );
+        assert_eq!(raw_text(hs, &h_ext.comments[0]), "-- don't drop");
+    }
+
+    #[test]
+    fn handles_cmake_raw_bracket_arguments_without_false_comments() {
+        let cmake = concat!(
+            "set(SCRIPT [=[ \n # embedded script comment \n ]=])\n",
+            "message([[ # not a comment ]])\n",
+            "#[=[ leveled bracket comment ]=]\n",
+            "# real cmake comment\n",
+        );
+        let c_ext = extract_with_fallback("cmake", cmake, &LineIndex::new(cmake));
+        let comments: Vec<&str> = c_ext.comments.iter().map(|c| raw_text(cmake, c)).collect();
+        assert_eq!(
+            comments,
+            vec!["#[=[ leveled bracket comment ]=]", "# real cmake comment"],
+            "CMake bracket arguments must not emit embedded '#' lines as comments"
+        );
+        assert_eq!(
+            c_ext.comments[0].kind,
+            CommentKind::Block {
+                open: "#[=[".to_owned(),
+                close: "]=]".to_owned(),
+            },
+            "leveled CMake bracket comment delimiter preserved"
+        );
+        assert_eq!(
+            c_ext.strings.len(),
+            2,
+            "both CMake raw bracket arguments extracted as strings"
+        );
+        assert!(
+            c_ext.strings[0]
+                .content
+                .contains("# embedded script comment"),
+            "leveled bracket argument quotes stripped cleanly: {:?}",
+            c_ext.strings[0]
+        );
+        assert_eq!(
+            c_ext.strings[1].content, " # not a comment ",
+            "double-bracket argument quotes stripped cleanly"
         );
     }
 }

@@ -21,25 +21,29 @@ static PATH_RE: LazyLock<Regex> =
 static IDENT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_.:/\-]*$").expect("valid"));
 
-static TEMPLATE_INTERP_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:\$\{[^}]+\}|\{\{[^}]+\}\}|[%#]\{[^}]+\})$").expect("valid"));
+static TEMPLATE_INTERP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\$\{[^}]+\}|\{\{[^}]+\}\}|[%#]\{[^}]+\}|\{[A-Za-z0-9_.:?<>^+#\-]+\})$")
+        .expect("valid")
+});
 
 /// Strip outer string literal delimiters (quotes, backticks, triple quotes, and
 /// language prefixes such as Rust `r#"..."#`, C++ `R"(...)"`, or Python `f"""..."""`).
-pub fn strip_string_quotes(raw: &str) -> &str {
+#[cfg(test)]
+fn strip_string_quotes(raw: &str) -> &str {
     strip_string_quotes_for_language(raw, "")
 }
 
 /// Strip outer string literal delimiters using `language_id` so Python uppercase raw
 /// strings (`R"(...)"`, `R"""(...)"""`) are never misinterpreted as C++ raw strings.
-pub fn strip_string_quotes_for_language<'a>(raw: &'a str, language_id: &str) -> &'a str {
+pub(crate) fn strip_string_quotes_for_language<'a>(raw: &'a str, language_id: &str) -> &'a str {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "";
     }
 
-    if language_id.trim().eq_ignore_ascii_case("lua")
-        && let Some(content) = strip_lua_long_brackets(trimmed)
+    let lang = language_id.trim();
+    if (lang.eq_ignore_ascii_case("lua") || lang.eq_ignore_ascii_case("cmake"))
+        && let Some(content) = strip_long_brackets(trimmed)
     {
         return content;
     }
@@ -71,13 +75,9 @@ pub fn strip_string_quotes_for_language<'a>(raw: &'a str, language_id: &str) -> 
     trimmed
 }
 
-fn strip_lua_long_brackets(trimmed: &str) -> Option<&str> {
-    let after_open_bracket = trimmed.strip_prefix('[')?;
-    let eq_count = after_open_bracket
-        .bytes()
-        .take_while(|&b| b == b'=')
-        .count();
-    let after_open = after_open_bracket.get(eq_count..)?.strip_prefix('[')?;
+fn strip_long_brackets(trimmed: &str) -> Option<&str> {
+    let (open_len, eq_count) = crate::merge::match_long_bracket_open(trimmed)?;
+    let after_open = trimmed.get(open_len..)?;
     let close = crate::merge::format_long_bracket_close(eq_count);
     after_open.strip_suffix(close.as_str())
 }
@@ -523,5 +523,44 @@ mod tests {
             !is_meaningful_content("文档\\说明\\readme"),
             "backslash-separated CJK path must be rejected"
         );
+    }
+
+    #[test]
+    fn strips_cmake_long_brackets_and_filters_single_brace_format_placeholders() {
+        assert_eq!(
+            strip_string_quotes_for_language("[=[hello world]=]", "cmake"),
+            "hello world",
+            "cmake leveled long-bracket stripped"
+        );
+        assert_eq!(
+            strip_string_quotes_for_language("[[plain_ident]]", "cmake"),
+            "plain_ident",
+            "cmake double-bracket stripped"
+        );
+        assert!(
+            !is_meaningful_content(strip_string_quotes_for_language("[[plain_ident]]", "cmake")),
+            "cmake long-bracket identifier rejected after delimiter stripping"
+        );
+
+        for placeholder in [
+            "{name}",
+            "{err:?}",
+            "{0:.2f}",
+            "{count:>4}",
+            "{val:#x}",
+            "{user.name}",
+        ] {
+            assert!(
+                !is_meaningful_content(placeholder),
+                "standalone format placeholder {placeholder:?} should be filtered out"
+            );
+        }
+
+        for prose in ["{hello world}", "{你好}", "Hello {name}!"] {
+            assert!(
+                is_meaningful_content(prose),
+                "natural-language brace text {prose:?} should be preserved"
+            );
+        }
     }
 }

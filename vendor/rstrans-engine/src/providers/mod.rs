@@ -6,8 +6,6 @@ pub mod google2;
 pub mod openai;
 
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,10 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::circuit::parse_retry_after;
 use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
-use crate::store::update_len_prefixed;
-
-/// Boxed `Send` future returned by [`TranslationProvider::translate_batch`].
-pub type ProviderFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+use crate::store::{BoxFuture, update_len_prefixed};
 
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -84,7 +79,7 @@ pub trait TranslationProvider: Send + Sync + fmt::Debug {
         glossary_prompt: Option<&'a str>,
         mode: TranslateMode,
         cancel: CancellationToken,
-    ) -> ProviderFuture<'a, Result<Vec<String>, EngineError>>;
+    ) -> BoxFuture<'a, Result<Vec<String>, EngineError>>;
 }
 
 #[derive(Clone, Copy)]
@@ -486,10 +481,14 @@ pub(crate) async fn send_checked_text_with_url(
     Ok((url, body))
 }
 
-/// Normalize `source_lang`, defaulting blank strings to `"auto"`.
+/// Normalize `source_lang`, defaulting blank or ASCII case-insensitive `"auto"` to `"auto"`.
 pub(crate) fn normalize_source_lang(source_lang: &str) -> &str {
     let trimmed = source_lang.trim();
-    if trimmed.is_empty() { "auto" } else { trimmed }
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        "auto"
+    } else {
+        trimmed
+    }
 }
 
 /// Reject empty or whitespace-only translations returned for non-blank inputs.
@@ -600,9 +599,26 @@ pub(crate) fn truncate_body(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        append_path_segment, push_form_component, resolve_optional_endpoint, truncate_body,
+        append_path_segment, normalize_source_lang, push_form_component, resolve_optional_endpoint,
+        truncate_body,
     };
     use rstrans_protocol::config::ProviderConfig;
+
+    #[test]
+    fn normalize_source_lang_handles_blank_and_case_insensitive_auto() {
+        for raw in ["", "   ", "auto", "AUTO", "  Auto  "] {
+            assert_eq!(
+                normalize_source_lang(raw),
+                "auto",
+                "expected {raw:?} to normalize to \"auto\""
+            );
+        }
+        assert_eq!(
+            normalize_source_lang("  en-US  "),
+            "en-US",
+            "explicit non-auto language tag should only be trimmed"
+        );
+    }
 
     #[test]
     fn push_form_component_appends_and_encodes_utf8_and_spaces() {

@@ -10,15 +10,23 @@ mod ts_parser;
 
 pub use doc_store::{DocStore, DocumentSnapshot, SyncOutcome};
 pub use error::ExtractError;
-pub use filter::{is_meaningful_content, strip_string_quotes, strip_string_quotes_for_language};
-pub use lexer_fallback::extract_with_fallback;
+pub use filter::is_meaningful_content;
 pub use line_index::LineIndex;
 pub use merge::{
-    CommentBlock, CommentKind, CommentLineMeta, CommentLineRole, MergeLineComments, RawComment,
-    StringSpan, block_comment_delimiters, line_comment_prefix, merge_comments,
-    merge_comments_with_options, split_lines_all_eols,
+    CommentBlock, CommentLineMeta, CommentLineRole, MergeLineComments, StringSpan,
+    split_lines_all_eols,
 };
-pub use ts_parser::{ExtractedSpans, TsLanguage, extract_with_tree_sitter};
+
+pub(crate) fn ascii_lower_stack<'a>(input: &str, buf: &'a mut [u8; 32]) -> Option<&'a str> {
+    let trimmed = input.trim();
+    if trimmed.len() > buf.len() {
+        return None;
+    }
+    for (dst, src) in buf.iter_mut().zip(trimmed.bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..trimmed.len()]).ok()
+}
 
 // Compile-time guarantee that DocStore and DocumentSnapshot can be shared across threads.
 const _: () = {

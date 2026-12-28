@@ -1,8 +1,8 @@
 //! Standalone LSP feature handlers (`hover`, `inlayHint`, `codeLens`).
 
 pub mod code_lens;
-pub mod hover;
-pub mod inlay_hint;
+pub(crate) mod hover;
+pub(crate) mod inlay_hint;
 
 use std::borrow::Cow;
 use std::ops::Range as ByteRange;
@@ -75,7 +75,7 @@ pub(crate) fn has_backslash_hard_break(s: &str) -> bool {
 }
 
 /// Format a translated hover body relative to the original text according to `mode`.
-pub fn format_hover_markdown(
+pub(crate) fn format_hover_markdown(
     original: &str,
     translated: Cow<'_, str>,
     mode: HoverDisplayMode,
@@ -87,27 +87,8 @@ pub fn format_hover_markdown(
     }
 }
 
-/// Returns `true` for zero-width extending characters (combining marks, variation selectors,
-/// emoji skin-tone modifiers, ZWJ) that must not be split from their preceding base scalar.
-const fn is_grapheme_extend_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{200D}'
-            | '\u{FE0E}'
-            | '\u{FE0F}'
-            | '\u{1F3FB}'..='\u{1F3FF}'
-            | '\u{0300}'..='\u{036F}'
-            | '\u{1AB0}'..='\u{1AFF}'
-            | '\u{1DC0}'..='\u{1DFF}'
-            | '\u{20D0}'..='\u{20FF}'
-            | '\u{FE20}'..='\u{FE2F}'
-    )
-}
-
 fn char_display_width(ch: char) -> usize {
-    if ch == '\t' {
-        1
-    } else if matches!(ch, '\u{1F3FB}'..='\u{1F3FF}') {
+    if matches!(ch, '\u{1F3FB}'..='\u{1F3FF}') {
         0
     } else {
         UnicodeWidthChar::width(ch).unwrap_or(0)
@@ -118,7 +99,7 @@ fn char_display_width(ch: char) -> usize {
 /// (CJK characters count as 2 columns), appending `…` only when the text exceeds `max_cols`.
 ///
 /// Normalizes `\t` to a single space and avoids splitting combining marks or ZWJ sequences.
-pub fn truncate_single_line(text: &str, max_cols: usize) -> String {
+pub(crate) fn truncate_single_line(text: &str, max_cols: usize) -> String {
     let unlimited = max_cols == 0;
     let effective_max = if unlimited {
         usize::MAX
@@ -142,7 +123,7 @@ pub fn truncate_single_line(text: &str, max_cols: usize) -> String {
         .filter(|l| !l.is_empty())
     {
         if need_space {
-            if !unlimited && width + 1 > effective_max {
+            if !unlimited && width.saturating_add(1) > effective_max {
                 out.truncate(last_ellipsis_end);
                 trim_trailing_whitespace(&mut out);
                 out.push('…');
@@ -157,7 +138,6 @@ pub fn truncate_single_line(text: &str, max_cols: usize) -> String {
         }
         for ch in line.chars() {
             let normalized_ch = if ch == '\t' { ' ' } else { ch };
-            let extends = prev_was_zwj || is_grapheme_extend_char(normalized_ch);
             let ch_width = if prev_was_zwj {
                 // ZWJ-joined emoji sequence shares the base glyph width in terminals.
                 0
@@ -165,7 +145,7 @@ pub fn truncate_single_line(text: &str, max_cols: usize) -> String {
                 char_display_width(normalized_ch)
             };
 
-            if !unlimited && !extends && width + ch_width > effective_max {
+            if !unlimited && width.saturating_add(ch_width) > effective_max {
                 out.truncate(last_ellipsis_end);
                 trim_trailing_whitespace(&mut out);
                 out.push('…');
@@ -190,9 +170,9 @@ fn trim_trailing_whitespace(buf: &mut String) {
 }
 
 /// Wrap translated text into at most `max_lines` lines using `max_cols` as the wrap width
-/// (defaulting to `80` when `max_cols == 0`), keeping the complete remaining text on the final
-/// line without appending `…`.
-pub fn wrap_to_lines_full(text: &str, max_cols: usize, max_lines: usize) -> Vec<String> {
+/// (`0` disables column wrapping and only splits on explicit newlines), keeping the complete
+/// remaining text on the final line without appending `…`.
+pub(crate) fn wrap_to_lines_full(text: &str, max_cols: usize, max_lines: usize) -> Vec<String> {
     if max_lines == 0 {
         return Vec::new();
     }
@@ -205,7 +185,11 @@ pub fn wrap_to_lines_full(text: &str, max_cols: usize, max_lines: usize) -> Vec<
         };
     }
 
-    let wrap_width = if max_cols == 0 { 80 } else { max_cols.max(12) };
+    let wrap_width = if max_cols == 0 {
+        usize::MAX
+    } else {
+        max_cols.max(12)
+    };
     let mut lines: Vec<String> = Vec::with_capacity(max_lines.min(64));
     let mut current = String::new();
     let mut current_width = 0_usize;
@@ -244,12 +228,10 @@ pub fn wrap_to_lines_full(text: &str, max_cols: usize, max_lines: usize) -> Vec<
             } else {
                 char_display_width(normalized_ch)
             };
-            let extends = prev_zwj || is_grapheme_extend_char(normalized_ch);
 
             if !overflow_started
-                && !extends
                 && current_width > 0
-                && current_width + ch_width > wrap_width
+                && current_width.saturating_add(ch_width) > wrap_width
             {
                 trim_trailing_whitespace(&mut current);
                 lines.push(std::mem::take(&mut current));
@@ -271,6 +253,103 @@ pub fn wrap_to_lines_full(text: &str, max_cols: usize, max_lines: usize) -> Vec<
         lines.push(current);
     }
     lines
+}
+
+/// Strip up to `max_depth` `CommonMark` §5.1 blockquote markers from `line`, allowing `0..=3`
+/// leading spaces before each `>` and an optional single space after `>`.
+///
+/// Returns `(prefix, rest, depth)` where `prefix` and `rest` partition `line`.
+pub(crate) fn strip_blockquote_markers(line: &str, max_depth: usize) -> (&str, &str, usize) {
+    let bytes = line.as_bytes();
+    let mut i = 0_usize;
+    let mut depth = 0_usize;
+    while i < bytes.len() && depth < max_depth {
+        let mut j = i;
+        let mut spaces = 0_usize;
+        while j < bytes.len() && bytes[j] == b' ' && spaces < 3 {
+            j += 1;
+            spaces += 1;
+        }
+        if bytes.get(j) == Some(&b'>') {
+            depth += 1;
+            i = j + 1;
+            if bytes.get(i) == Some(&b' ') {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    (&line[..i], &line[i..], depth)
+}
+
+fn strip_n_blockquote_markers(line: &str, required_depth: usize) -> Option<&str> {
+    let (_, rest, depth) = strip_blockquote_markers(line, required_depth);
+    (depth == required_depth).then_some(rest)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FenceScope {
+    TopLevel,
+    Blockquote(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FenceStep {
+    Outside,
+    Opened,
+    Inside,
+    Closed,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FenceState {
+    active: Option<(char, usize, FenceScope)>,
+}
+
+fn opening_fence_with_scope(line: &str) -> Option<(char, usize, FenceScope)> {
+    if let Some((fc, len)) = opening_fence(line) {
+        return Some((fc, len, FenceScope::TopLevel));
+    }
+    let (_, rest, depth) = strip_blockquote_markers(line, usize::MAX);
+    if depth > 0
+        && let Some((fc, len)) = opening_fence(rest)
+    {
+        return Some((fc, len, FenceScope::Blockquote(depth)));
+    }
+    None
+}
+
+impl FenceState {
+    fn step(&mut self, line: &str) -> FenceStep {
+        if let Some((fc, min_len, scope)) = self.active {
+            match scope {
+                FenceScope::TopLevel => {
+                    if is_closing_fence(line, fc, min_len) {
+                        self.active = None;
+                        return FenceStep::Closed;
+                    }
+                    return FenceStep::Inside;
+                }
+                FenceScope::Blockquote(depth) => {
+                    if let Some(inner) = strip_n_blockquote_markers(line, depth) {
+                        if is_closing_fence(inner, fc, min_len) {
+                            self.active = None;
+                            return FenceStep::Closed;
+                        }
+                        return FenceStep::Inside;
+                    }
+                    self.active = None;
+                }
+            }
+        }
+        if let Some(opened) = opening_fence_with_scope(line) {
+            self.active = Some(opened);
+            FenceStep::Opened
+        } else {
+            FenceStep::Outside
+        }
+    }
 }
 
 /// Parse a `CommonMark` §4.5 opening code fence (0..=3 leading spaces, 3+ `` ` `` or `~`).
@@ -334,10 +413,14 @@ fn ends_with_abbrev(tail: &str, abbrev: &str) -> bool {
     })
 }
 
-/// Returns `true` when `trimmed` ends with sentence/clause-terminating punctuation
-/// (excluding common Latin abbreviations like `e.g.`, `i.e.`, `etc.`, `vs.`), indicating
-/// an intentional hard line break rather than an 80-column soft wrap.
+/// Returns `true` when `trimmed` ends with a `CommonMark` backslash hard break or
+/// sentence/clause-terminating punctuation (excluding common Latin abbreviations like `e.g.`,
+/// `i.e.`, `etc.`, `vs.`), indicating an intentional hard line break rather than an 80-column
+/// soft wrap.
 fn ends_with_hard_line_break(trimmed: &str) -> bool {
+    if has_backslash_hard_break(trimmed) {
+        return true;
+    }
     let lower_tail = trimmed.trim_end_matches(['"', '\'', ')', ']', '”', '’', '）', '》', '」']);
     if ["e.g.", "i.e.", "etc.", "vs.", "E.g.", "I.e."]
         .iter()
@@ -353,41 +436,44 @@ fn ends_with_hard_line_break(trimmed: &str) -> bool {
     })
 }
 
+fn push_line_sep(out: &mut String) {
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+}
+
 /// Unwrap soft single newlines inside 80-column wrapped comment paragraphs while preserving
 /// blank-line paragraph breaks, sentence-ending hard breaks, headings, list items, blockquotes,
-/// and fenced code blocks.
-pub(crate) fn unwrap_comment_soft_newlines(text: &str) -> Cow<'_, str> {
+/// and top-level or blockquote-scoped fenced code blocks.
+fn unwrap_comment_soft_newlines(text: &str) -> Cow<'_, str> {
     if !text.contains(['\n', '\r']) {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
-    let mut fence: Option<(char, usize)> = None;
+    let mut fence = FenceState::default();
     let mut in_para = false;
     let mut prev_hard_break = false;
 
     for line in split_lines_all_eols(text) {
-        let trimmed = line.trim();
-
-        if let Some((fc, min_len)) = fence {
-            out.push('\n');
-            out.push_str(line);
-            if is_closing_fence(line, fc, min_len) {
-                fence = None;
+        match fence.step(line) {
+            FenceStep::Opened => {
+                push_line_sep(&mut out);
+                out.push_str(line);
                 in_para = false;
                 prev_hard_break = false;
+                continue;
             }
-            continue;
-        }
-        if let Some((fc, min_len)) = opening_fence(line) {
-            fence = Some((fc, min_len));
-            if !out.is_empty() && !out.ends_with('\n') {
+            FenceStep::Inside | FenceStep::Closed => {
                 out.push('\n');
+                out.push_str(line);
+                in_para = false;
+                prev_hard_break = false;
+                continue;
             }
-            out.push_str(line);
-            in_para = false;
-            prev_hard_break = false;
-            continue;
+            FenceStep::Outside => {}
         }
+
+        let trimmed = line.trim();
         if trimmed.is_empty() {
             if !out.is_empty() && !out.ends_with("\n\n") {
                 if out.ends_with('\n') {
@@ -401,18 +487,14 @@ pub(crate) fn unwrap_comment_soft_newlines(text: &str) -> Cow<'_, str> {
             continue;
         }
         if split_heading_prefix(trimmed).is_some() {
-            if !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
-            }
+            push_line_sep(&mut out);
             out.push_str(trimmed);
             in_para = false;
             prev_hard_break = false;
             continue;
         }
         if trimmed == ">" {
-            if !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
-            }
+            push_line_sep(&mut out);
             out.push('>');
             in_para = false;
             prev_hard_break = false;
@@ -425,9 +507,7 @@ pub(crate) fn unwrap_comment_soft_newlines(text: &str) -> Cow<'_, str> {
             || ordered_list_prefix_len(trimmed).is_some()
             || split_doxygen_tag_prefix(trimmed).is_some();
         if starts_block {
-            if !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
-            }
+            push_line_sep(&mut out);
             out.push_str(trimmed);
             in_para = true;
             prev_hard_break = ends_with_hard_line_break(trimmed);
@@ -437,9 +517,7 @@ pub(crate) fn unwrap_comment_soft_newlines(text: &str) -> Cow<'_, str> {
             out.push(' ');
             out.push_str(trimmed);
         } else {
-            if !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
-            }
+            push_line_sep(&mut out);
             out.push_str(trimmed);
             in_para = true;
         }
@@ -608,32 +686,23 @@ fn subslice_range(base: &str, sub: &str) -> ByteRange<usize> {
 }
 
 /// Convert single `\n` line breaks into `CommonMark` hard line breaks (`  \n`) while preserving
-/// blank paragraph breaks and leaving fenced code blocks untouched.
+/// blank paragraph breaks and leaving top-level or blockquote-scoped fenced code blocks untouched.
 pub(crate) fn format_markdown_hard_breaks(text: &str) -> Cow<'_, str> {
     if !text.contains(['\n', '\r']) {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len() + 16);
-    let mut fence: Option<(char, usize)> = None;
+    let mut fence = FenceState::default();
     let mut lines = split_lines_all_eols(text).peekable();
     while let Some(line) = lines.next() {
         let next = lines.peek().copied();
-        let in_fence = if let Some((fc, min_len)) = fence {
-            if is_closing_fence(line, fc, min_len) {
-                fence = None;
-            }
-            true
-        } else if let Some((fc, min_len)) = opening_fence(line) {
-            fence = Some((fc, min_len));
-            true
-        } else {
-            false
-        };
+        let in_fence = fence.step(line) != FenceStep::Outside;
         out.push_str(line);
         if let Some(next_line) = next {
             let has_backslash_break = has_backslash_hard_break(line);
             if !in_fence
                 && !has_backslash_break
+                && !line.ends_with("  ")
                 && !line.trim().is_empty()
                 && !next_line.trim().is_empty()
             {
@@ -646,9 +715,29 @@ pub(crate) fn format_markdown_hard_breaks(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Trim, soft-unwrap, and split a comment block into [`LineSpec`] descriptors, pushing any
+/// translatable payloads onto `texts`.
+///
+/// Returns `None` when the block is empty or produces no translatable batch items.
+pub(crate) fn prepare_comment_block<'a>(
+    clean_text: &'a str,
+    mode: LineSplitMode,
+    texts: &mut Vec<String>,
+) -> Option<(Cow<'a, str>, Vec<LineSpec>)> {
+    let clean = clean_text.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let orig = unwrap_comment_soft_newlines(clean);
+    let texts_before = texts.len();
+    let specs = build_line_specs(&orig, mode, texts);
+    (texts.len() > texts_before).then_some((orig, specs))
+}
+
 /// Split `normalized` into zero-allocation [`LineSpec`] descriptors and append translatable
 /// payloads into `texts`, keeping Doxygen tag prefixes (`@brief `, `@param width `,
-/// `@throws std::invalid_argument `, etc.) verbatim and out of the translation payload.
+/// `@throws std::invalid_argument `, etc.) and fenced code blocks verbatim and out of the
+/// translation payload.
 pub(crate) fn build_line_specs(
     normalized: &str,
     mode: LineSplitMode,
@@ -656,37 +745,37 @@ pub(crate) fn build_line_specs(
 ) -> Vec<LineSpec> {
     let parse_doxygen = mode != LineSplitMode::VerbatimLines;
     let has_eol = normalized.contains(['\n', '\r']);
-    let has_structured = parse_doxygen
-        && split_lines_all_eols(normalized).any(|line| {
-            opening_fence(line).is_some() || split_doxygen_tag_prefix(line.trim()).is_some()
-        });
-    if (matches!(mode, LineSplitMode::PerLine | LineSplitMode::VerbatimLines) && has_eol)
-        || has_structured
-    {
+    let should_split = (matches!(mode, LineSplitMode::PerLine | LineSplitMode::VerbatimLines)
+        && has_eol)
+        || (parse_doxygen
+            && split_lines_all_eols(normalized).any(|line| {
+                opening_fence_with_scope(line).is_some()
+                    || split_doxygen_tag_prefix(line.trim()).is_some()
+            }));
+    if should_split {
         let mut specs = Vec::new();
-        let mut fence: Option<(char, usize)> = None;
+        let mut fence = FenceState::default();
         let mut pending_blank = false;
         for line in split_lines_all_eols(normalized) {
             if parse_doxygen {
-                if let Some((fc, min_len)) = fence {
-                    if is_closing_fence(line, fc, min_len) {
-                        fence = None;
-                    }
-                    if line.is_empty() {
-                        specs.push(LineSpec::VerbatimBlank);
-                    } else {
+                match fence.step(line) {
+                    FenceStep::Opened => {
+                        if pending_blank {
+                            specs.push(LineSpec::VerbatimBlank);
+                            pending_blank = false;
+                        }
                         specs.push(LineSpec::Verbatim(subslice_range(normalized, line)));
+                        continue;
                     }
-                    continue;
-                }
-                if let Some(f) = opening_fence(line) {
-                    if pending_blank {
-                        specs.push(LineSpec::VerbatimBlank);
-                        pending_blank = false;
+                    FenceStep::Inside | FenceStep::Closed => {
+                        if line.is_empty() {
+                            specs.push(LineSpec::VerbatimBlank);
+                        } else {
+                            specs.push(LineSpec::Verbatim(subslice_range(normalized, line)));
+                        }
+                        continue;
                     }
-                    fence = Some(f);
-                    specs.push(LineSpec::Verbatim(subslice_range(normalized, line)));
-                    continue;
+                    FenceStep::Outside => {}
                 }
             }
             let trimmed = line.trim();
@@ -746,12 +835,18 @@ pub(crate) fn collect_block_translation(
     for spec in specs {
         match spec {
             LineSpec::VerbatimBlank => {
+                if any_missing {
+                    continue;
+                }
                 if has_emitted {
                     merged.push('\n');
                 }
                 has_emitted = true;
             }
             LineSpec::Verbatim(range) => {
+                if any_missing {
+                    continue;
+                }
                 if has_emitted {
                     merged.push('\n');
                 }
@@ -820,7 +915,10 @@ pub(crate) fn ordered_list_prefix_len(trimmed: &str) -> Option<usize> {
             .as_bytes()
             .get(digits)
             .is_some_and(|&b| b == b'.' || b == b')')
-        && trimmed.as_bytes().get(digits + 1) == Some(&b' '))
+        && trimmed
+            .as_bytes()
+            .get(digits + 1)
+            .is_some_and(|&b| b == b' ' || b == b'\t'))
     .then_some(digits + 2)
 }
 
@@ -856,9 +954,13 @@ pub(crate) fn skip_markdown_link_dest(bytes: &[u8], pos: usize) -> Option<usize>
     let mut j = pos + 2;
     while j < bytes.len() && depth > 0 {
         match bytes[j] {
+            b'\\' if bytes.get(j + 1).is_some_and(u8::is_ascii_punctuation) => {
+                j += 2;
+                continue;
+            }
             b'(' => depth += 1,
             b')' => depth -= 1,
-            b'\n' => return None,
+            b'\n' | b'\r' => return None,
             _ => {}
         }
         j += 1;
@@ -1013,14 +1115,22 @@ fn fix_cjk_bold_delimiters(text: &str) -> Cow<'_, str> {
     match out {
         Some(mut buf) => {
             buf.push_str(&text[copied_up_to..]);
-            if buf == text {
-                Cow::Borrowed(text)
-            } else {
-                Cow::Owned(buf)
-            }
+            Cow::Owned(buf)
         }
         None => Cow::Borrowed(text),
     }
+}
+
+fn is_blank_line_break(bytes: &[u8], i: usize) -> bool {
+    let mut j = match bytes.get(i) {
+        Some(b'\r') if bytes.get(i + 1) == Some(&b'\n') => i + 2,
+        Some(b'\n' | b'\r') => i + 1,
+        _ => return false,
+    };
+    while matches!(bytes.get(j), Some(b' ' | b'\t')) {
+        j += 1;
+    }
+    matches!(bytes.get(j), Some(b'\n' | b'\r'))
 }
 
 fn scan_double_stars_before_blank(after: &str) -> (usize, bool, bool) {
@@ -1032,10 +1142,10 @@ fn scan_double_stars_before_blank(after: &str) -> (usize, bool, bool) {
     let mut first_closing_preceded_by_ws = false;
 
     while i < bytes.len() {
-        let rest = &after[i..];
-        if rest.starts_with("\n\n") || rest.starts_with("\r\n\r\n") {
+        if is_blank_line_break(bytes, i) {
             break;
         }
+        let rest = &after[i..];
         if bytes[i] == b'`' {
             i = skip_backtick_run_or_span(bytes, i);
             saw_non_ws = true;
@@ -1164,6 +1274,10 @@ fn has_adjacent_cjk_punct_space(text: &str) -> bool {
     false
 }
 
+fn is_nonempty_inline_ws(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b == b' ' || b == b'\t')
+}
+
 /// Check if the current output line ends with a Markdown structural prefix (ATX heading,
 /// nested blockquote, list marker, or whitespace-only indent) so we never eat structural spaces
 /// before CJK punctuation.
@@ -1173,18 +1287,24 @@ fn ends_with_markdown_line_prefix(out: &str) -> bool {
     if rest.is_empty() {
         return true;
     }
-    while let Some(after) = rest.strip_prefix("> ") {
+    while let Some(after) = rest.strip_prefix('>') {
         rest = after.trim_start_matches([' ', '\t']);
         if rest.is_empty() {
             return true;
         }
     }
     let hashes = rest.bytes().take_while(|&b| b == b'#').count();
-    if (1..=6).contains(&hashes) && &rest[hashes..] == " " {
+    if (1..=6).contains(&hashes) && is_nonempty_inline_ws(&rest[hashes..]) {
         return true;
     }
-    matches!(rest, "- " | "* " | "+ ")
-        || ordered_list_prefix_len(rest).is_some_and(|n| n == rest.len())
+    if rest
+        .strip_prefix(['-', '*', '+'])
+        .is_some_and(is_nonempty_inline_ws)
+    {
+        return true;
+    }
+    ordered_list_prefix_len(rest)
+        .is_some_and(|n| rest[n..].bytes().all(|b| b == b' ' || b == b'\t'))
 }
 
 /// Strip spurious ASCII spaces injected by MT around `<span class="notranslate">` next to CJK
@@ -1258,6 +1378,10 @@ fn skip_code_or_link_span(text: &str, pos: usize) -> Option<usize> {
         let mut j = pos + 1;
         let mut bracket_depth = 1_usize;
         while j < bytes.len() {
+            if bytes[j] == b'\\' && bytes.get(j + 1).is_some_and(u8::is_ascii_punctuation) {
+                j += 2;
+                continue;
+            }
             if bytes[j] == b'`' {
                 j = skip_backtick_run_or_span(bytes, j);
                 continue;
@@ -1279,7 +1403,13 @@ fn skip_code_or_link_span(text: &str, pos: usize) -> Option<usize> {
                 // Full reference link `[foo][bar]`.
                 if bytes.get(j + 1) == Some(&b'[') {
                     let mut k = j + 2;
-                    while k < bytes.len() && bytes[k] != b']' && bytes[k] != b'\n' {
+                    while k < bytes.len() && !matches!(bytes[k], b']' | b'\n' | b'\r') {
+                        if bytes[k] == b'\\'
+                            && bytes.get(k + 1).is_some_and(u8::is_ascii_punctuation)
+                        {
+                            k += 2;
+                            continue;
+                        }
                         k += 1;
                     }
                     if bytes.get(k) == Some(&b']') {
@@ -1288,7 +1418,7 @@ fn skip_code_or_link_span(text: &str, pos: usize) -> Option<usize> {
                 }
                 return Some(j + 1);
             }
-            if bytes[j] == b'\n' {
+            if matches!(bytes[j], b'\n' | b'\r') {
                 return None;
             }
             j += 1;
@@ -1359,7 +1489,7 @@ fn repair_unclosed_cjk_open_paren(text: &str) -> Option<String> {
             sep_start += 1;
         }
         let tail = &text[sep_start..];
-        let sep_len = ["、", "，", "以及", "及", "或", "和", ", ", ","]
+        let sep_len = ["、", "，", "以及", "及", "或", "和", ","]
             .iter()
             .find_map(|sep| tail.starts_with(sep).then_some(sep.len()));
         let Some(sep) = sep_len else {
@@ -2017,6 +2147,253 @@ mod tests {
             collect_block_translation("**示例：** 使用", &specs, &mut iter),
             None,
             "translation that normalizes back to original must not emit duplicate"
+        );
+    }
+
+    #[test]
+    fn strip_blockquote_markers_enforces_commonmark_indent_and_max_depth() {
+        assert_eq!(
+            strip_blockquote_markers("> hello", usize::MAX),
+            ("> ", "hello", 1)
+        );
+        assert_eq!(
+            strip_blockquote_markers("   > hello", usize::MAX),
+            ("   > ", "hello", 1),
+            "up to 3 leading spaces are valid blockquote indent"
+        );
+        assert_eq!(
+            strip_blockquote_markers("    > code", usize::MAX),
+            ("", "    > code", 0),
+            "4 leading spaces start an indented code block, not a blockquote"
+        );
+        assert_eq!(
+            strip_blockquote_markers("\t> code", usize::MAX),
+            ("", "\t> code", 0),
+            "leading tab equals 4-space indent, not a blockquote"
+        );
+        assert_eq!(
+            strip_blockquote_markers("> > > deep", 2),
+            ("> > ", "> deep", 2),
+            "max_depth must cap stripped markers"
+        );
+        assert_eq!(
+            strip_blockquote_markers(">    > nested", usize::MAX),
+            (">    > ", "nested", 2),
+            "optional space + 3 indent spaces before nested > is valid"
+        );
+        assert_eq!(
+            strip_blockquote_markers(">     > code", usize::MAX),
+            ("> ", "    > code", 1),
+            "optional space + 4 indent spaces inside outer > is indented code"
+        );
+    }
+
+    #[test]
+    fn bold_fixer_stops_at_whitespace_blank_lines_and_cr_cr_breaks() {
+        assert_eq!(
+            fix_cjk_markdown_emphasis("foo **bar\n \n**示例：**使用"),
+            "foo **bar\n \n**示例：** 使用",
+            "whitespace-only blank line must separate unmatched ** from later bold"
+        );
+        assert_eq!(
+            fix_cjk_markdown_emphasis("foo **bar\n\t  \r\n**示例：**使用"),
+            "foo **bar\n\t  \r\n**示例：** 使用",
+            "mixed whitespace + CRLF blank line must separate unmatched **"
+        );
+        assert_eq!(
+            fix_cjk_markdown_emphasis("foo **bar\r\r**示例：**使用"),
+            "foo **bar\r\r**示例：** 使用",
+            "standalone CR-CR blank line must separate unmatched **"
+        );
+    }
+
+    #[test]
+    fn normalize_cjk_punctuation_preserves_multi_space_prefixes_and_tab_blockquotes() {
+        let input = "##  ”标题”\n-  ”保留”\n*   ”保留”\n+  ”保留”\n1.  ”条目”\n1.\t ”条目”\n>\t ”引用”\n>\t -  ”嵌套”\n> 普通 ”文本”";
+        let expected = "##  ”标题”\n-  ”保留”\n*   ”保留”\n+  ”保留”\n1.  ”条目”\n1.\t ”条目”\n>\t ”引用”\n>\t -  ”嵌套”\n> 普通”文本”";
+        assert_eq!(
+            normalize_cjk_translation_punctuation(input),
+            expected,
+            "multi-space headings, lists, and tab blockquotes must keep structural whitespace"
+        );
+    }
+
+    #[test]
+    fn blockquote_fences_are_protected_across_unwrap_specs_and_hard_breaks() {
+        let bq_fence = "Intro\n> ```rust\n>let x = 1;\n> @decorator\n>\n> let y = 2;\n> ```\nOutro";
+        assert_eq!(
+            unwrap_comment_soft_newlines(bq_fence),
+            bq_fence,
+            "unwrap must keep spaceless and blank lines inside blockquote fence verbatim"
+        );
+        assert_eq!(
+            format_markdown_hard_breaks(bq_fence),
+            "Intro  \n> ```rust\n>let x = 1;\n> @decorator\n>\n> let y = 2;\n> ```\nOutro",
+            "hard breaks must not append trailing spaces inside blockquote fence"
+        );
+
+        for mode in [LineSplitMode::PerLine, LineSplitMode::DoxygenOnly] {
+            let mut texts = Vec::new();
+            let specs = build_line_specs(bq_fence, mode, &mut texts);
+            assert_eq!(
+                texts,
+                vec!["Intro", "Outro"],
+                "mode must exclude blockquote-fenced code and @decorator from MT payload"
+            );
+            assert!(
+                specs.iter().any(|s| matches!(s, LineSpec::Verbatim(_))),
+                "blockquote-fenced lines must be marked Verbatim"
+            );
+        }
+
+        let unclosed = "> > ```rust\n> > let inner = 1;\n> outer quote\ncontinues here.";
+        assert_eq!(
+            unwrap_comment_soft_newlines(unclosed),
+            "> > ```rust\n> > let inner = 1;\n> outer quote continues here.",
+            "exiting nested blockquote depth terminates unclosed fence before outer quote"
+        );
+        let mut u_texts = Vec::new();
+        let _ = build_line_specs(unclosed, LineSplitMode::PerLine, &mut u_texts);
+        assert_eq!(
+            u_texts,
+            vec!["> outer quote", "continues here."],
+            "outer quote after exited nested blockquote fence remains translatable"
+        );
+    }
+
+    #[test]
+    fn link_dest_and_span_skip_escaped_parens_and_stop_at_cr() {
+        let escaped_close = "[fn](https://example.com/a\\)b) ：说明";
+        assert_eq!(
+            normalize_cjk_translation_punctuation(escaped_close),
+            "[fn](https://example.com/a\\)b)：说明",
+            "escaped ) inside link destination must stay part of the link"
+        );
+        let escaped_open = "[fn](https://example.com/a\\(b) ：说明";
+        assert_eq!(
+            normalize_cjk_translation_punctuation(escaped_open),
+            "[fn](https://example.com/a\\(b)：说明",
+            "escaped ( inside link destination must not unbalance paren depth"
+        );
+        let escaped_backslash = "[fn](https://example.com/a\\\\) ：说明";
+        assert_eq!(
+            normalize_cjk_translation_punctuation(escaped_backslash),
+            "[fn](https://example.com/a\\\\)：说明",
+            "escaped backslash before ) must still close link destination"
+        );
+        assert_eq!(
+            repair_unclosed_cjk_open_paren("（如 [fn](https://example.com/a\\)b)进行初始化")
+                .as_deref(),
+            Some("（如 [fn](https://example.com/a\\)b)）进行初始化"),
+            "repair_unclosed_cjk_open_paren must skip link destinations containing escaped parens"
+        );
+        assert_eq!(
+            skip_markdown_link_dest(b"](https://example.com/a\rb)", 0),
+            None,
+            "standalone CR must terminate link destination scanning"
+        );
+        assert_eq!(
+            skip_code_or_link_span("[foo\rbar](https://example.com)", 0),
+            None,
+            "standalone CR must terminate link label scanning"
+        );
+        assert_eq!(
+            skip_code_or_link_span("[foo][bar\rbaz]", 0),
+            Some(5),
+            "standalone CR in reference label must not consume across line break"
+        );
+    }
+
+    #[test]
+    fn unwrap_preserves_backslash_hard_breaks_and_hard_breaks_does_not_double_spaces() {
+        assert_eq!(
+            unwrap_comment_soft_newlines("First line\\\nSecond line"),
+            "First line\\\nSecond line",
+            "CommonMark odd trailing backslash must preserve hard break"
+        );
+        assert_eq!(
+            unwrap_comment_soft_newlines("First line\\\\\nSecond line"),
+            "First line\\\\ Second line",
+            "even trailing backslashes are escaped literal backslashes, not a hard break"
+        );
+        assert_eq!(
+            unwrap_comment_soft_newlines("First line\\\\\\\nSecond line"),
+            "First line\\\\\\\nSecond line",
+            "3 trailing backslashes end in a hard break"
+        );
+        assert_eq!(
+            format_markdown_hard_breaks("Line one  \nLine two").as_ref(),
+            "Line one  \nLine two",
+            "existing two-space hard break must not be doubled to four spaces"
+        );
+    }
+
+    #[test]
+    fn wrap_zero_width_is_unlimited_and_unassigned_codepoints_respect_width_cap() {
+        let wide_line = "a".repeat(120);
+        let multi = format!("{wide_line}\nsecond line");
+        assert_eq!(
+            wrap_to_lines_full(&multi, 0, 4),
+            vec![wide_line.clone(), "second line".to_owned()],
+            "max_cols == 0 must disable column wrapping and only split on explicit newlines"
+        );
+        assert_eq!(
+            wrap_to_lines_full(&wide_line, 0, 4),
+            vec![wide_line],
+            "single >80-column line with max_cols == 0 must remain on one line"
+        );
+
+        assert_eq!(
+            char_display_width('\u{1AFF}'),
+            1,
+            "U+1AFF is unassigned width-1 in unicode-width"
+        );
+        assert_eq!(
+            char_display_width('\u{20FF}'),
+            1,
+            "U+20FF is unassigned width-1 in unicode-width"
+        );
+        let unassigned_trunc = truncate_single_line("12345678\u{1AFF}\u{20FF}\u{1AFF}", 8);
+        assert_eq!(
+            unassigned_trunc, "1234567…",
+            "width-1 unassigned codepoints must not bypass max_cols truncation"
+        );
+        let unassigned_wrap =
+            wrap_to_lines_full(&format!("{}\u{1AFF}\u{20FF}", "a".repeat(12)), 12, 3);
+        assert_eq!(
+            unassigned_wrap,
+            vec!["aaaaaaaaaaaa".to_owned(), "\u{1AFF}\u{20FF}".to_owned()],
+            "width-1 unassigned codepoints must wrap cleanly at max_cols"
+        );
+    }
+
+    #[test]
+    fn collect_block_translation_skips_verbatim_after_missing_and_consumes_slots() {
+        let block = "First line\n```rust\nlet x = 1;\n```\n\nSecond line";
+        let mut texts = Vec::new();
+        let specs = build_line_specs(block, LineSplitMode::PerLine, &mut texts);
+        assert_eq!(texts, vec!["First line", "Second line"]);
+        let mut iter = vec![
+            None,
+            Some(BatchTranslateItem {
+                text: "第二行".to_owned(),
+                provider_id: "mock".to_owned(),
+                from_cache: false,
+                skipped: false,
+            }),
+            Some(BatchTranslateItem {
+                text: "下一个块".to_owned(),
+                provider_id: "mock".to_owned(),
+                from_cache: false,
+                skipped: false,
+            }),
+        ]
+        .into_iter();
+        assert_eq!(collect_block_translation(block, &specs, &mut iter), None);
+        assert_eq!(
+            iter.next().flatten().map(|i| i.text),
+            Some("下一个块".to_owned()),
+            "must still consume all batch slots when Verbatim/VerbatimBlank follow a missing item"
         );
     }
 }

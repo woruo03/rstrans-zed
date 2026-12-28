@@ -1,4 +1,4 @@
-//! Fast local script/language detection and bidirectional target selection.
+//! Fast local script/language detection.
 
 use crate::protect::{advance_eol, find_fenced_code_block_end, try_skip_inline_code_span};
 
@@ -348,7 +348,7 @@ pub fn detect_language(text: &str) -> &'static str {
 }
 
 /// Return the lowercase base language subtag (e.g. `"zh-CN"` -> `"zh"`).
-pub fn base_lang(code: &str) -> String {
+fn base_lang(code: &str) -> String {
     let first = code.trim().split(['-', '_']).next().unwrap_or_default();
     first.to_ascii_lowercase()
 }
@@ -390,31 +390,18 @@ pub fn is_target_language(text: &str, target: &str) -> bool {
                 && counts.hebrew == 0
                 && counts.latin > 0
         }
-        _ => detect_language_from_counts(&counts) == target_base,
-    }
-}
-
-/// Choose the target language for bidirectional replacement.
-///
-/// When `text` is already written in `target`, returns `secondary`; otherwise returns `target`.
-pub fn resolve_bidirectional_target(text: &str, target: &str, secondary: &str) -> String {
-    if is_target_language(text, target) {
-        secondary.to_owned()
-    } else {
-        target.to_owned()
+        _ => false,
     }
 }
 
 /// Return `true` when `text` contains no alphabetic letters to translate.
-pub fn is_noise_text(text: &str) -> bool {
+pub(crate) fn is_noise_text(text: &str) -> bool {
     !text.chars().any(char::is_alphabetic)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        base_lang, detect_language, is_noise_text, is_target_language, resolve_bidirectional_target,
-    };
+    use super::{base_lang, detect_language, is_noise_text, is_target_language};
 
     #[test]
     fn base_lang_normalizes_case_and_delimiters() {
@@ -543,16 +530,20 @@ mod tests {
     }
 
     #[test]
-    fn bidirectional_target_flips_when_already_in_target() {
+    fn commonmark_smaller_indent_closing_fence_does_not_swallow_trailing_cjk() {
+        let comment = "  ```rust\n  let x = 1;\n```\n这是代码块之后的中文说明。";
         assert_eq!(
-            resolve_bidirectional_target("@brief 获取物品数量", "zh-CN", "en"),
-            "en",
-            "Chinese comment flips to secondary language"
+            detect_language(comment),
+            "zh",
+            "trailing CJK prose after smaller-indent closing fence must be detected as zh"
         );
-        assert_eq!(
-            resolve_bidirectional_target("@brief Get item count", "zh-CN", "en"),
-            "zh-CN",
-            "English comment flips to primary target language"
+        assert!(
+            is_target_language(comment, "zh-CN"),
+            "trailing CJK prose after smaller-indent closing fence must match zh-CN"
+        );
+        assert!(
+            !is_target_language("Bonjour le monde", "fr"),
+            "unsupported target language code must return false"
         );
     }
 }

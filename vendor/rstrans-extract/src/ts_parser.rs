@@ -12,7 +12,7 @@ use crate::merge::{
 
 /// Languages backed by a bundled `tree-sitter` grammar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TsLanguage {
+pub(crate) enum TsLanguage {
     /// Rust (`tree-sitter-rust`).
     Rust,
     /// TypeScript (`tree-sitter-typescript::LANGUAGE_TYPESCRIPT`).
@@ -35,22 +35,11 @@ pub enum TsLanguage {
     Bash,
 }
 
-pub(crate) fn ascii_lower_stack<'a>(input: &str, buf: &'a mut [u8; 32]) -> Option<&'a str> {
-    let trimmed = input.trim();
-    if trimmed.len() > buf.len() {
-        return None;
-    }
-    for (dst, src) in buf.iter_mut().zip(trimmed.bytes()) {
-        *dst = src.to_ascii_lowercase();
-    }
-    std::str::from_utf8(&buf[..trimmed.len()]).ok()
-}
-
 impl TsLanguage {
     /// Map a VS Code or common editor `language_id` to a bundled grammar.
-    pub fn from_language_id(language_id: &str) -> Option<Self> {
+    pub(crate) fn from_language_id(language_id: &str) -> Option<Self> {
         let mut buf = [0_u8; 32];
-        match ascii_lower_stack(language_id, &mut buf)? {
+        match crate::ascii_lower_stack(language_id, &mut buf)? {
             "rust" | "rs" => Some(Self::Rust),
             "typescript" | "ts" => Some(Self::TypeScript),
             "typescriptreact" | "tsx" => Some(Self::Tsx),
@@ -68,7 +57,7 @@ impl TsLanguage {
     }
 
     /// Return the human-readable identifier for this grammar.
-    pub fn name(self) -> &'static str {
+    fn name(self) -> &'static str {
         match self {
             Self::Rust => "rust",
             Self::TypeScript => "typescript",
@@ -84,7 +73,7 @@ impl TsLanguage {
     }
 
     /// Build the `tree-sitter` [`Language`] handle for this grammar.
-    pub(crate) fn to_tree_sitter_language(self) -> Language {
+    fn to_tree_sitter_language(self) -> Language {
         match self {
             Self::Rust => Language::new(tree_sitter_rust::LANGUAGE),
             Self::TypeScript => Language::new(tree_sitter_typescript::LANGUAGE_TYPESCRIPT),
@@ -102,11 +91,11 @@ impl TsLanguage {
 
 /// Raw comments and string literals extracted from a single syntax tree pass.
 #[derive(Debug, Clone, Default)]
-pub struct ExtractedSpans {
+pub(crate) struct ExtractedSpans {
     /// Raw comments in document order.
-    pub comments: Vec<RawComment>,
+    pub(crate) comments: Vec<RawComment>,
     /// Extracted string literals in document order.
-    pub strings: Vec<StringSpan>,
+    pub(crate) strings: Vec<StringSpan>,
 }
 
 struct CachedParser {
@@ -151,7 +140,7 @@ thread_local! {
 
 /// Parse `text` with `language` and extract all comments and string literals
 /// using an iterative DFS cursor (safe against deeply nested syntax trees).
-pub fn extract_with_tree_sitter(
+pub(crate) fn extract_with_tree_sitter(
     language: TsLanguage,
     text: &str,
     line_index: &LineIndex,
@@ -295,9 +284,12 @@ fn build_raw_comment(
         let (open, close) = block_comment_delimiters(trimmed);
         CommentKind::Block { open, close }
     } else {
-        CommentKind::Line {
-            prefix: line_comment_prefix(trimmed),
-        }
+        let prefix = if node_kind == "html_comment" && trimmed.starts_with("-->") {
+            "-->".to_owned()
+        } else {
+            line_comment_prefix(trimmed)
+        };
+        CommentKind::Line { prefix }
     };
 
     let start_line = line_index.offset_to_position(byte_range.start).line;
@@ -308,7 +300,6 @@ fn build_raw_comment(
         start_line,
         end_line,
         kind,
-        text: trimmed.to_owned(),
     })
 }
 
@@ -329,6 +320,10 @@ fn build_string_span(
 mod tests {
     use super::*;
 
+    fn raw_text<'a>(src: &'a str, comment: &RawComment) -> &'a str {
+        &src[comment.byte_range.clone()]
+    }
+
     fn assert_language_extracts_comments_not_strings(language_id: &str, src: &str) {
         let lang = TsLanguage::from_language_id(language_id)
             .unwrap_or_else(|| panic!("expected TsLanguage for {language_id}"));
@@ -344,7 +339,7 @@ mod tests {
             extracted
                 .comments
                 .iter()
-                .all(|c| !c.text.contains("https://foo.com")),
+                .all(|c| !raw_text(src, c).contains("https://foo.com")),
             "{language_id}: URL inside string must NOT be extracted as comment: {:?}",
             extracted.comments
         );
@@ -352,7 +347,7 @@ mod tests {
             extracted
                 .comments
                 .iter()
-                .all(|c| !c.text.contains("not comment")),
+                .all(|c| !raw_text(src, c).contains("not comment")),
             "{language_id}: fake block comment inside string must NOT be extracted: {:?}",
             extracted.comments
         );
@@ -360,7 +355,7 @@ mod tests {
             extracted
                 .strings
                 .iter()
-                .any(|s| s.raw_text.contains("https://foo.com")),
+                .any(|s| s.content.contains("https://foo.com")),
             "{language_id}: expected URL string literal to be extracted: {:?}",
             extracted.strings
         );
@@ -475,7 +470,7 @@ mod tests {
         let idx = LineIndex::new(broken);
         let extracted = extract_with_tree_sitter(TsLanguage::JavaScript, broken, &idx).unwrap();
         assert!(
-            extracted.strings.iter().all(|s| !s.raw_text.is_empty()),
+            extracted.strings.iter().all(|s| !s.content.is_empty()),
             "missing/empty string nodes must be skipped"
         );
 
@@ -529,7 +524,7 @@ mod tests {
             ts_ext
                 .comments
                 .iter()
-                .any(|c| c.text.contains("inner ts comment")),
+                .any(|c| raw_text(ts, c).contains("inner ts comment")),
             "comment inside TS template_string collected: {:?}",
             ts_ext.comments
         );
@@ -548,7 +543,7 @@ mod tests {
             py_ext
                 .comments
                 .iter()
-                .any(|c| c.text.contains("inner py comment")),
+                .any(|c| raw_text(py, c).contains("inner py comment")),
             "comment inside Python f-string interpolation collected: {:?}",
             py_ext.comments
         );
@@ -567,7 +562,7 @@ mod tests {
             sh_ext
                 .comments
                 .iter()
-                .any(|c| c.text.contains("inner bash comment")),
+                .any(|c| raw_text(sh, c).contains("inner bash comment")),
             "comment inside Bash command substitution collected: {:?}",
             sh_ext.comments
         );
@@ -579,7 +574,7 @@ mod tests {
             sh_tr_ext
                 .comments
                 .iter()
-                .any(|c| c.text.contains("translated inner comment")),
+                .any(|c| raw_text(sh_tr, c).contains("translated inner comment")),
             "comment inside Bash translated_string command substitution collected: {:?}",
             sh_tr_ext.comments
         );
@@ -620,5 +615,38 @@ mod tests {
                 extracted.strings
             );
         }
+    }
+
+    #[test]
+    fn js_annex_b_html_comments_strip_closing_arrow_and_empty_overlapping_delimiters() {
+        let src = "--> JS Annex B comment\n<!-- open html comment\n<!-->\nconst x = 1;\n";
+        let idx = LineIndex::new(src);
+        let extracted =
+            extract_with_tree_sitter(TsLanguage::JavaScript, src, &idx).expect("parse js");
+        assert_eq!(
+            extracted.comments.len(),
+            3,
+            "expected all three Annex B html_comment nodes: {:?}",
+            extracted.comments
+        );
+        assert_eq!(
+            extracted.comments[0].kind,
+            CommentKind::Line {
+                prefix: "-->".to_owned(),
+            },
+            "--> Annex B comment must strip full --> prefix"
+        );
+        let merged = crate::merge::merge_comments_with_options(
+            extracted.comments,
+            src,
+            &idx,
+            crate::merge::MergeLineComments::Enabled,
+        );
+        let texts: Vec<&str> = merged.iter().map(|b| b.clean_text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["JS Annex B comment", "open html comment"],
+            "Annex B --> should not leak leading '>' and <!--> should be skipped"
+        );
     }
 }

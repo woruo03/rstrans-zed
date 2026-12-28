@@ -7,38 +7,28 @@ use lsp_types::{
     Position,
 };
 use rstrans_engine::TranslationEngine;
-use rstrans_protocol::types::{Position as RsPosition, Range as RsRange};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ZedConfig;
 use crate::doc::{DocumentManager, to_lsp_pos, to_rstrans_range};
 use crate::features::{
-    LineSpec, LineSplitMode, build_line_specs, collect_block_translation,
-    format_markdown_hard_breaks, translate_batch_partial_items, truncate_single_line,
-    unwrap_comment_soft_newlines,
+    LineSpec, LineSplitMode, collect_block_translation, format_markdown_hard_breaks,
+    prepare_comment_block, translate_batch_partial_items, truncate_single_line,
 };
-
-const fn pos_le(a: RsPosition, b: RsPosition) -> bool {
-    a.line < b.line || (a.line == b.line && a.character <= b.character)
-}
-
-const fn pos_within_inclusive(pos: RsPosition, range: RsRange) -> bool {
-    pos_le(range.start, pos) && pos_le(pos, range.end)
-}
 
 /// Batch-translate comments inside the visible `params.range` and return ready-to-render
 /// read-only end-of-line inlay hints.
 ///
 /// Zed renders `label` directly from `textDocument/inlayHint`, so visible-range comments are
 /// batch-translated here and cached in SQLite/L1 for instant subsequent scrolls.
-pub async fn handle_inlay_hint(
+pub(crate) async fn handle_inlay_hint(
     params: &InlayHintParams,
     docs: &DocumentManager,
     engine: &TranslationEngine,
     config: &ZedConfig,
     cancel: CancellationToken,
 ) -> Vec<InlayHint> {
-    if !config.browse.mode.inlay_hint_enabled() {
+    if !config.browse.mode.inlay_hint_enabled() || cancel.is_cancelled() {
         return Vec::new();
     }
 
@@ -54,17 +44,12 @@ pub async fn handle_inlay_hint(
         Vec::with_capacity(blocks.len());
     let mut texts = Vec::with_capacity(blocks.len());
     for block in blocks {
-        if !pos_within_inclusive(block.range.end, visible) {
+        if !(visible.start..=visible.end).contains(&block.range.end) {
             continue;
         }
-        let clean = block.clean_text.trim();
-        if clean.is_empty() {
-            continue;
-        }
-        let orig = unwrap_comment_soft_newlines(clean);
-        let texts_before = texts.len();
-        let specs = build_line_specs(&orig, LineSplitMode::DoxygenOnly, &mut texts);
-        if texts.len() > texts_before && !specs.is_empty() {
+        if let Some((orig, specs)) =
+            prepare_comment_block(&block.clean_text, LineSplitMode::DoxygenOnly, &mut texts)
+        {
             entries.push((to_lsp_pos(block.range.end), orig, specs));
         }
     }
@@ -399,5 +384,45 @@ mod tests {
             InlayHintLabel::String(s) => assert_eq!(s, "已缓存提示"),
             InlayHintLabel::LabelParts(_) => panic!("expected string inlay hint label"),
         }
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_inlay_hint_returns_empty_without_calling_upstream() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "不应调用" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::InlayHint;
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/hint_cancelled.rs";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "// Comment\nfn a() {}\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        let params = InlayHintParams {
+            text_document: TextDocumentIdentifier {
+                uri: Uri::from_str(uri).expect("uri"),
+            },
+            range: Range::new(Position::new(0, 0), Position::new(2, 0)),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        };
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let hints = handle_inlay_hint(&params, &docs, &engine, &cfg, cancel).await;
+        assert!(hints.is_empty(), "pre-cancelled token must emit no hints");
+        assert!(
+            mock.received_requests().await.expect("requests").is_empty(),
+            "pre-cancelled inlay hint must not hit upstream"
+        );
     }
 }

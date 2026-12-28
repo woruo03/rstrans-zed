@@ -189,6 +189,9 @@ fn init_schema(conn: &mut Connection) -> Result<(), CacheError> {
     if version == SCHEMA_VERSION {
         return Ok(());
     }
+    if !(0..=SCHEMA_VERSION).contains(&version) {
+        return Err(CacheError::UnsupportedSchemaVersion(version));
+    }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Re-read inside IMMEDIATE so concurrent first-openers never re-run migrations
@@ -351,7 +354,7 @@ impl DbWorker {
         // Because `unique_keys` is deduplicated and `cache_key` is a PRIMARY KEY,
         // each key is returned at most once across all chunks.
         let mut to_touch: Vec<&str> = Vec::new();
-        let mut expired_rows: Vec<(String, i64)> = Vec::new();
+        let mut expired_rows: Vec<(&str, i64)> = Vec::new();
 
         for chunk in unique_keys.chunks(GET_BATCH_CHUNK_SIZE) {
             let mut cached_stmt;
@@ -381,12 +384,13 @@ impl DbWorker {
                         Box::new(err),
                     )
                 })?;
+                let Some((&borrowed_key, indices)) = indices_by_key.get_key_value(cache_key) else {
+                    continue;
+                };
                 let created_at: i64 = row.get(2)?;
                 if is_expired(created_at, now_secs, ttl_days) {
-                    expired_rows.push((cache_key.to_owned(), created_at));
-                } else if let Some((&borrowed_key, indices)) =
-                    indices_by_key.get_key_value(cache_key)
-                {
+                    expired_rows.push((borrowed_key, created_at));
+                } else {
                     let translated: String = row.get(1)?;
                     let last_accessed: i64 = row.get(3)?;
                     if now_secs.saturating_sub(last_accessed) >= LAST_ACCESSED_TOUCH_INTERVAL_SECS {
@@ -432,7 +436,7 @@ impl DbWorker {
     fn apply_read_maintenance(
         &mut self,
         to_touch: &[&str],
-        expired_rows: &[(String, i64)],
+        expired_rows: &[(&str, i64)],
         now_secs: i64,
     ) -> Result<(), CacheError> {
         // Use IMMEDIATE for writes so WAL contention waits on `busy_timeout`
@@ -452,7 +456,7 @@ impl DbWorker {
             let mut del_stmt = tx.prepare_cached(
                 "DELETE FROM translations WHERE cache_key = ?1 AND created_at = ?2",
             )?;
-            for (key, created_at) in expired_rows {
+            for &(key, created_at) in expired_rows {
                 del_stmt.execute(params![key, created_at])?;
             }
         }
@@ -524,7 +528,7 @@ impl DbWorker {
     }
 
     fn stats(&self) -> Result<DiskStats, CacheError> {
-        let disk_entries = query_count(&self.conn, "SELECT COUNT(*) FROM translations")?;
+        let disk_entries = count_translations(&self.conn)?;
         let db_size_bytes = match &self.backend {
             CacheBackend::Persistent(path) => persistent_db_size(path),
             CacheBackend::InMemory => in_memory_db_size(&self.conn),
@@ -570,7 +574,7 @@ fn build_placeholders(count: usize) -> String {
 }
 
 fn evict_excess_translations(conn: &Connection, max_disk_entries: usize) -> Result<(), CacheError> {
-    let count = query_count_cached(conn, "SELECT COUNT(*) FROM translations")?;
+    let count = count_translations(conn)?;
     if max_disk_entries == 0 {
         if count > 0 {
             let mut stmt = conn.prepare_cached("DELETE FROM translations")?;
@@ -594,17 +598,11 @@ fn evict_excess_translations(conn: &Connection, max_disk_entries: usize) -> Resu
     Ok(())
 }
 
-fn query_count_cached(conn: &Connection, sql: &str) -> Result<usize, CacheError> {
-    let mut stmt = conn.prepare_cached(sql)?;
+fn count_translations(conn: &Connection) -> Result<usize, CacheError> {
+    let mut stmt = conn.prepare_cached("SELECT COUNT(*) FROM translations")?;
     let count: i64 = stmt.query_row([], |row| row.get(0))?;
     usize::try_from(count)
-        .map_err(|_| CacheError::InvalidData(format!("negative row count: {count}")))
-}
-
-fn query_count(conn: &Connection, sql: &str) -> Result<usize, CacheError> {
-    let count: i64 = conn.query_row(sql, [], |row| row.get(0))?;
-    usize::try_from(count)
-        .map_err(|_| CacheError::InvalidData(format!("negative row count: {count}")))
+        .map_err(|_| CacheError::InvalidData(format!("row count out of range: {count}")))
 }
 
 fn persistent_db_size(path: &Path) -> u64 {
@@ -633,4 +631,82 @@ fn in_memory_db_size(conn: &Connection) -> u64 {
     let count = u64::try_from(page_count).unwrap_or(0);
     let size = u64::try_from(page_size).unwrap_or(0);
     count.saturating_mul(size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempSqliteFile(PathBuf);
+
+    impl TempSqliteFile {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let pid = std::process::id();
+            let dir =
+                std::env::temp_dir().join(format!("rstrans-worker-test-{label}-{pid}-{nanos}"));
+            std::fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir.join("cache.sqlite"))
+        }
+    }
+
+    impl Drop for TempSqliteFile {
+        fn drop(&mut self) {
+            if let Some(parent) = self.0.parent() {
+                let _ = std::fs::remove_dir_all(parent);
+            }
+        }
+    }
+
+    #[test]
+    fn init_schema_rejects_unsupported_version_on_read_only_connection() {
+        let temp = TempSqliteFile::new("ro-schema-version");
+
+        for unsupported in [SCHEMA_VERSION + 1, 99, -1] {
+            {
+                let rw = Connection::open(&temp.0).expect("open rw sqlite");
+                rw.execute_batch(&format!("PRAGMA user_version = {unsupported};"))
+                    .expect("set user_version");
+            }
+            let mut ro =
+                Connection::open_with_flags(&temp.0, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .expect("open read-only sqlite");
+            let err = init_schema(&mut ro).expect_err("unsupported version must fail");
+            assert!(
+                matches!(err, CacheError::UnsupportedSchemaVersion(v) if v == unsupported),
+                "read-only DB with user_version={unsupported} must report UnsupportedSchemaVersion, got {err:?}"
+            );
+        }
+
+        // Confirm v0 on read-only genuinely fails with Sqlite (cannot acquire write lock)
+        // while current SCHEMA_VERSION succeeds without write lock.
+        {
+            let rw = Connection::open(&temp.0).expect("open rw sqlite");
+            rw.execute_batch("PRAGMA user_version = 0;")
+                .expect("reset user_version");
+        }
+        let mut ro_v0 =
+            Connection::open_with_flags(&temp.0, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("open read-only v0 sqlite");
+        assert!(
+            matches!(init_schema(&mut ro_v0), Err(CacheError::Sqlite(_))),
+            "migrating v0 on read-only connection must fail with Sqlite error"
+        );
+        drop(ro_v0);
+
+        {
+            let mut rw = Connection::open(&temp.0).expect("open rw sqlite");
+            init_schema(&mut rw).expect("migrate to current schema");
+        }
+        let mut ro_current =
+            Connection::open_with_flags(&temp.0, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("open read-only current sqlite");
+        assert!(
+            init_schema(&mut ro_current).is_ok(),
+            "current schema version must succeed on read-only connection"
+        );
+    }
 }

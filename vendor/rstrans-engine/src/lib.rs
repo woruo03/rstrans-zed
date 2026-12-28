@@ -18,10 +18,8 @@ pub use circuit::{
 };
 pub use dedup::SingleFlight;
 pub use error::EngineError;
-pub use glossary::{BUILTIN_TECH_DNT, Glossary};
-pub use lang::{
-    base_lang, detect_language, is_noise_text, is_target_language, resolve_bidirectional_target,
-};
+pub use glossary::Glossary;
+pub use lang::{detect_language, is_target_language};
 pub use pipeline::{
     BatchTranslateItem, BatchTranslateRequest, BatchTranslateResult, PartialBatchOutcome,
     SkipTargetLang, TranslationEngine,

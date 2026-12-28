@@ -95,13 +95,14 @@ pub(crate) fn open_shared_cache(db_path: &Path, cfg: CacheConfig) -> OpenedCache
 /// Remove the SQLite cache database and its sidecar files (`""`, `"-wal"`, `"-shm"`, `"-journal"`).
 ///
 /// Returns the number of files actually removed. Missing files are ignored. If `db_path` has no
-/// file name component (e.g. `""` or `"/"`) or ends with a trailing `'/'`, returns `Ok(0)`
-/// without touching the filesystem.
+/// file name component (e.g. `""`, `"/"`, or `".."`) or ends with a directory suffix (`"/"`,
+/// `"/."`, or `"."`), returns `Ok(0)` without touching the filesystem.
 ///
 /// # Errors
 /// Returns the first non-`NotFound` I/O error encountered after attempting all four files.
 pub fn clear_disk_cache_files(db_path: &Path) -> std::io::Result<usize> {
-    if db_path.as_os_str().as_encoded_bytes().ends_with(b"/") {
+    let bytes = db_path.as_os_str().as_encoded_bytes();
+    if bytes.ends_with(b"/") || bytes.ends_with(b"/.") || bytes == b"." {
         return Ok(0);
     }
     let Some(file_name) = db_path.file_name() else {
@@ -288,6 +289,50 @@ mod tests {
         );
         assert!(sidecar.exists(), "sibling -wal file must not be removed");
         let _ = std::fs::remove_file(sidecar);
+    }
+
+    #[test]
+    fn clear_disk_cache_files_ignores_curdir_directory_paths() {
+        assert_eq!(
+            clear_disk_cache_files(Path::new(".")).expect("curdir path"),
+            0,
+            "bare '.' directory path must return 0"
+        );
+        assert_eq!(
+            clear_disk_cache_files(Path::new("/.")).expect("root curdir path"),
+            0,
+            "'/.' directory path must return 0"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent = dir.path().parent().expect("parent");
+        let dir_name = dir.path().file_name().expect("dir name").to_string_lossy();
+        let sidecars = ["-wal", "-shm", "-journal"].map(|suffix| {
+            let path = parent.join(format!("{dir_name}{suffix}"));
+            std::fs::write(&path, b"keep").expect("write sibling sidecar");
+            path
+        });
+
+        let dot_path = format!("{}/.", dir.path().display());
+        assert_eq!(
+            clear_disk_cache_files(Path::new(&dot_path)).expect("trailing /. path"),
+            0,
+            "path ending with '/.' must return 0 without touching sibling sidecars"
+        );
+        let nested_dot_path = format!("{}/./.", dir.path().display());
+        assert_eq!(
+            clear_disk_cache_files(Path::new(&nested_dot_path)).expect("trailing /./. path"),
+            0,
+            "path ending with '/./.' must return 0 without touching sibling sidecars"
+        );
+        for sidecar in sidecars {
+            assert!(
+                sidecar.exists(),
+                "sibling sidecar {} must not be removed",
+                sidecar.display()
+            );
+            let _ = std::fs::remove_file(sidecar);
+        }
     }
 
     #[tokio::test]

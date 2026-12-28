@@ -21,6 +21,7 @@ use crate::features::{
     normalize_cjk_translation_punctuation, opening_fence, ordered_list_prefix_len,
     skip_backtick_run_or_span, skip_inline_code_span, skip_markdown_link_dest,
     split_doxygen_tag_prefix, split_heading_prefix, split_lines_all_eols, standard_batch_request,
+    strip_blockquote_markers,
 };
 
 /// Maximum number of document URIs tracked concurrently for diagnostic restoration/cancellation.
@@ -31,7 +32,7 @@ const MAX_PENDING_HOVERS: usize = 256;
 /// Compact typed key for JSON-RPC `id` (`number` or `string`), avoiding heap allocation
 /// for the common numeric ID case.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum RpcId {
+pub(super) enum RpcId {
     /// Signed 64-bit JSON-RPC numeric ID.
     Num(i64),
     /// String JSON-RPC ID.
@@ -40,7 +41,7 @@ pub(crate) enum RpcId {
 
 impl RpcId {
     /// Parse a JSON-RPC `id` value into an [`RpcId`].
-    pub(crate) fn from_json(id: &Value) -> Option<Self> {
+    pub(super) fn from_json(id: &Value) -> Option<Self> {
         match id {
             Value::Number(n) => n.as_i64().map(Self::Num),
             Value::String(s) => Some(Self::Str(s.clone())),
@@ -51,35 +52,51 @@ impl RpcId {
 
 /// Span + message mapping stored per document URI for zero-allocation Quick Fix restoration.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DiagRestoreEntry {
+pub(super) struct DiagRestoreEntry {
     /// Zero-based LSP range tuple `(start_line, start_char, end_line, end_char)`.
-    pub(crate) range: (u32, u32, u32, u32),
+    pub(super) range: (u32, u32, u32, u32),
     /// Bilingual diagnostic message emitted to the editor in phase 2.
-    pub(crate) translated_message: String,
+    pub(super) translated_message: String,
     /// Original backend diagnostic message restored on `textDocument/codeAction`.
-    pub(crate) original_message: String,
+    pub(super) original_message: String,
 }
 
 /// Bounded per-URI diagnostic state combining generation counter, cancellation token, LRU sequence,
 /// and Quick Fix restore entries in a single map entry.
 #[derive(Debug)]
-pub(crate) struct DiagUriState {
-    pub(crate) generation: u64,
-    pub(crate) seq: u64,
-    pub(crate) cancel: CancellationToken,
-    pub(crate) originals: Vec<DiagRestoreEntry>,
+pub(super) struct DiagUriState {
+    pub(super) generation: u64,
+    pub(super) seq: u64,
+    pub(super) cancel: CancellationToken,
+    pub(super) originals: Vec<DiagRestoreEntry>,
+}
+
+impl DiagUriState {
+    /// Bump generation, update LRU sequence, clear restore entries, and replace the
+    /// cancellation token in place, returning `(new_generation, previous_cancel)`.
+    fn advance(&mut self, seq: u64, cancel: CancellationToken) -> (u64, CancellationToken) {
+        self.generation = self.generation.saturating_add(1);
+        self.seq = seq;
+        self.originals.clear();
+        let old_cancel = std::mem::replace(&mut self.cancel, cancel);
+        (self.generation, old_cancel)
+    }
 }
 
 /// Controls whether `clangd` signature headings (`### function ...`) are kept verbatim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClangdHeadingMode {
-    Preserve,
-    Strip,
+    Translate,
+    KeepVerbatim,
 }
 
 impl From<bool> for ClangdHeadingMode {
-    fn from(strip: bool) -> Self {
-        if strip { Self::Strip } else { Self::Preserve }
+    fn from(keep_verbatim: bool) -> Self {
+        if keep_verbatim {
+            Self::KeepVerbatim
+        } else {
+            Self::Translate
+        }
     }
 }
 
@@ -145,10 +162,10 @@ pub struct ProxyInterceptor {
     shutdown: RwLock<CancellationToken>,
     hover_seq: AtomicU64,
     diag_seq: AtomicU64,
-    pub(crate) initialized_seen: AtomicBool,
-    pub(crate) hover_cancels: DashMap<RpcId, (u64, CancellationToken)>,
-    pub(crate) diag_states: DashMap<String, DiagUriState>,
-    pub(crate) diag_commit_lock: AsyncMutex<()>,
+    pub(super) initialized_seen: AtomicBool,
+    pub(super) hover_cancels: DashMap<RpcId, (u64, CancellationToken)>,
+    pub(super) diag_states: DashMap<String, DiagUriState>,
+    pub(super) diag_commit_lock: AsyncMutex<()>,
 }
 
 impl fmt::Debug for ProxyInterceptor {
@@ -194,7 +211,7 @@ impl ProxyInterceptor {
 
     /// Create an interceptor bound to explicit `ConfigPaths` for event-driven hot-reload on
     /// `initialize` and `workspace/didChangeConfiguration`.
-    pub fn with_config_paths(
+    pub(super) fn with_config_paths(
         engine: TranslationEngine,
         config: ZedConfig,
         paths: ConfigPaths,
@@ -202,15 +219,28 @@ impl ProxyInterceptor {
         Self::init(engine, config, Some(paths))
     }
 
+    /// Build an interceptor for unit tests using an in-memory cache and optional `ConfigPaths`.
+    #[cfg(test)]
+    pub(super) fn test_with_config(cfg: ZedConfig, paths: Option<ConfigPaths>) -> Self {
+        let rt_cfg = cfg.to_runtime_config().expect("rt cfg");
+        let cache = crate::test_support::make_test_cache(rt_cfg.cache.clone());
+        let engine = TranslationEngine::new(
+            rt_cfg,
+            Arc::new(crate::store::CacheStoreAdapter::new(cache)),
+        )
+        .expect("eng");
+        Self::init(engine, cfg, paths)
+    }
+
     /// Attach the shared [`TranslationCache`] so hot-reloads immediately update cache limits/TTL.
     #[must_use]
-    pub fn with_cache(mut self, cache: TranslationCache) -> Self {
+    pub(super) fn with_cache(mut self, cache: TranslationCache) -> Self {
         self.cache = Some(cache);
         self
     }
 
     /// Install a fresh proxy-wide shutdown token for a `run_proxy_io` session.
-    pub(crate) fn set_shutdown_token(&self, token: CancellationToken) {
+    pub(super) fn set_shutdown_token(&self, token: CancellationToken) {
         *self.shutdown.write().expect("shutdown token lock poisoned") = token;
     }
 
@@ -223,7 +253,7 @@ impl ProxyInterceptor {
     }
 
     /// Register a tracked hover request ID with a fresh sequence number and cancellation token.
-    pub(crate) fn register_hover(&self, id: RpcId) {
+    pub(super) fn register_hover(&self, id: RpcId) {
         if self.hover_cancels.len() >= MAX_PENDING_HOVERS && !self.hover_cancels.contains_key(&id) {
             let oldest = self
                 .hover_cancels
@@ -244,14 +274,14 @@ impl ProxyInterceptor {
     }
 
     /// Cancel and remove a tracked hover request ID.
-    pub(crate) fn cancel_hover(&self, id: &RpcId) {
+    pub(super) fn cancel_hover(&self, id: &RpcId) {
         if let Some((_, (_, token))) = self.hover_cancels.remove(id) {
             token.cancel();
         }
     }
 
     /// Remove a tracked hover request ID only if its sequence matches `seq`.
-    pub(crate) fn remove_hover_if_seq(&self, id: &RpcId, seq: u64) {
+    pub(super) fn remove_hover_if_seq(&self, id: &RpcId, seq: u64) {
         self.hover_cancels.remove_if(id, |_, (s, _)| *s == seq);
     }
 
@@ -263,13 +293,13 @@ impl ProxyInterceptor {
     }
 
     /// Serialize `textDocument/didClose` diagnostic cleanup under `diag_commit_lock`.
-    pub(crate) async fn handle_did_close(&self, uri: &str) {
+    pub(super) async fn handle_did_close(&self, uri: &str) {
         let _commit_guard = self.diag_commit_lock.lock().await;
         self.clear_diagnostics_for_uri(uri);
     }
 
     /// Cancel the proxy shutdown token plus every in-flight hover and diagnostic task token.
-    pub(crate) fn cancel_all_in_flight(&self) {
+    pub(super) fn cancel_all_in_flight(&self) {
         self.shutdown
             .read()
             .expect("shutdown token lock poisoned")
@@ -308,28 +338,67 @@ impl ProxyInterceptor {
     ///
     /// # Panics
     /// Panics if the internal config lock is poisoned.
-    pub fn current_config(&self) -> Arc<ZedConfig> {
+    pub(super) fn current_config(&self) -> Arc<ZedConfig> {
         Arc::clone(&self.config.read().expect("proxy config lock poisoned"))
+    }
+
+    fn apply_loaded_config(
+        &self,
+        cfg: ZedConfig,
+        runtime_cfg: rstrans_protocol::config::RuntimeConfig,
+    ) -> bool {
+        let cache_cfg = runtime_cfg.cache.clone();
+        if let Err(err) = self.engine.update_config(runtime_cfg) {
+            tracing::warn!(error = %err, "proxy hot-reload rejected by engine; keeping previous config");
+            return false;
+        }
+        if let Some(cache) = &self.cache {
+            cache.update_config_now(cache_cfg);
+        }
+        let diag_disabled = !cfg.proxy.translate_diagnostics;
+        *self.config.write().expect("proxy config lock poisoned") = Arc::new(cfg);
+        if diag_disabled {
+            for entry in &self.diag_states {
+                entry.value().cancel.cancel();
+            }
+        }
+        true
     }
 
     /// Bind the workspace root discovered from LSP `initialize` and reload project-level config.
     ///
     /// # Panics
     /// Panics if the internal config paths lock is poisoned.
-    pub fn set_workspace_root(&self, root: &Path) {
+    pub(super) fn set_workspace_root(&self, root: &Path) {
         let mut guard = self
             .config_paths
             .write()
             .expect("proxy config_paths lock poisoned");
         let mut next = ConfigPaths::discover(Some(root));
-        if let Some(existing) = guard.as_ref()
-            && existing.global_zed_settings.is_none()
+        if guard
+            .as_ref()
+            .is_none_or(|existing| existing.global_zed_settings.is_none())
         {
             next.global_zed_settings = None;
         }
+        let switched_workspace = guard.as_ref().is_some_and(|existing| {
+            (existing.project_standalone.is_some() || existing.project_zed_settings.is_some())
+                && (existing.project_standalone != next.project_standalone
+                    || existing.project_zed_settings != next.project_zed_settings)
+        });
         *guard = Some(next);
         drop(guard);
-        self.reload_config();
+        if !self.reload_config() && switched_workspace {
+            let default_cfg = ZedConfig::default();
+            if let Ok(default_rt) = default_cfg.to_runtime_config()
+                && self.apply_loaded_config(default_cfg, default_rt)
+            {
+                tracing::warn!(
+                    workspace = %root.display(),
+                    "proxy workspace switch encountered invalid config; reset to defaults"
+                );
+            }
+        }
     }
 
     /// Reload configuration from the active `ConfigPaths` in place without restarting the
@@ -337,7 +406,7 @@ impl ProxyInterceptor {
     ///
     /// # Panics
     /// Panics if an internal config lock is poisoned.
-    pub fn reload_config(&self) -> bool {
+    pub(super) fn reload_config(&self) -> bool {
         let Some(paths) = self
             .config_paths
             .read()
@@ -351,23 +420,12 @@ impl ProxyInterceptor {
             .and_then(|(cfg, source)| Ok((cfg.to_runtime_config()?, cfg, source)))
         {
             Ok((runtime_cfg, cfg, source)) => {
-                let cache_cfg = runtime_cfg.cache.clone();
-                if let Err(err) = self.engine.update_config(runtime_cfg) {
-                    tracing::warn!(error = %err, "proxy hot-reload rejected by engine; keeping previous config");
-                    return false;
+                if self.apply_loaded_config(cfg, runtime_cfg) {
+                    tracing::info!(?source, "proxy configuration reloaded");
+                    true
+                } else {
+                    false
                 }
-                if let Some(cache) = &self.cache {
-                    cache.update_config_now(cache_cfg);
-                }
-                let diag_disabled = !cfg.proxy.translate_diagnostics;
-                *self.config.write().expect("proxy config lock poisoned") = Arc::new(cfg);
-                if diag_disabled {
-                    for entry in &self.diag_states {
-                        entry.value().cancel.cancel();
-                    }
-                }
-                tracing::info!(?source, "proxy configuration reloaded");
-                true
             }
             Err(err) => {
                 tracing::warn!(error = %err, "proxy reload ignored invalid config file");
@@ -383,7 +441,7 @@ impl ProxyInterceptor {
     /// Enforces `proxy.hover_timeout_ms`: on timeout, returns `None` immediately so the caller
     /// forwards the original bytes, while continuing the batch translation in the background to
     /// warm the shared SQLite/L1 cache for the next hover.
-    pub async fn translate_hover_response(
+    pub(super) async fn translate_hover_response(
         self: &Arc<Self>,
         cancel: CancellationToken,
         mut response: Value,
@@ -472,7 +530,7 @@ impl ProxyInterceptor {
     /// Serialize phase-1 diagnostic passthrough with generation/cancel preparation and phase-2
     /// commits so an older generation can never enqueue stale diagnostics after a newer publish
     /// (including empty clears) or after `didClose`.
-    pub(crate) async fn handle_publish_diagnostics(
+    pub(super) async fn handle_publish_diagnostics(
         self: &Arc<Self>,
         raw: Vec<u8>,
         notification: Value,
@@ -500,11 +558,7 @@ impl ProxyInterceptor {
             // without allocating dead entries for untracked URIs while disabled.
             if let Some(mut existing) = self.diag_states.get_mut(uri_str) {
                 let seq = self.diag_seq.fetch_add(1, Ordering::Relaxed);
-                let uri_cancel = self.child_shutdown_token();
-                existing.generation = existing.generation.saturating_add(1);
-                existing.seq = seq;
-                existing.originals.clear();
-                let old_cancel = std::mem::replace(&mut existing.cancel, uri_cancel);
+                let (_, old_cancel) = existing.advance(seq, self.child_shutdown_token());
                 drop(existing);
                 old_cancel.cancel();
             }
@@ -518,12 +572,8 @@ impl ProxyInterceptor {
         let uri_cancel = self.child_shutdown_token();
         let (generation, old_cancel) = match self.diag_states.entry(uri_str.to_owned()) {
             dashmap::Entry::Occupied(mut occ) => {
-                let entry = occ.get_mut();
-                entry.generation = entry.generation.saturating_add(1);
-                entry.seq = seq;
-                entry.originals.clear();
-                let old = std::mem::replace(&mut entry.cancel, uri_cancel.clone());
-                (entry.generation, Some(old))
+                let (generation, old) = occ.get_mut().advance(seq, uri_cancel.clone());
+                (generation, Some(old))
             }
             dashmap::Entry::Vacant(vac) => {
                 vac.insert(DiagUriState {
@@ -673,7 +723,7 @@ impl ProxyInterceptor {
 
     /// Restore original English diagnostic messages in an uplink `textDocument/codeAction` request
     /// so backend Quick Fixes (`clangd`, `gopls`, `rust-analyzer`) never fail due to translated text.
-    pub fn restore_code_action_diagnostics(&self, req: &mut Value) -> bool {
+    pub(super) fn restore_code_action_diagnostics(&self, req: &mut Value) -> bool {
         let Some(params) = req.get_mut("params").and_then(Value::as_object_mut) else {
             return false;
         };
@@ -856,12 +906,18 @@ impl<'a> HoverSplitter<'a> {
             return;
         }
 
-        let starts_pipeless_table = !trimmed.starts_with('>')
+        let starts_block_interrupt = trimmed.starts_with('>')
+            || is_list_item(trimmed)
+            || split_heading_prefix(trimmed).is_some()
+            || is_horizontal_rule(trimmed);
+        let starts_pipeless_table = !starts_block_interrupt
             && line.contains('|')
             && next_line.is_some_and(|n| is_gfm_table_separator(n.trim()));
         if is_table_row(trimmed)
             || starts_pipeless_table
-            || (self.in_table && (line.contains('|') || is_gfm_table_separator(trimmed)))
+            || (self.in_table
+                && !starts_block_interrupt
+                && (line.contains('|') || is_gfm_table_separator(trimmed)))
         {
             if !self.in_table {
                 self.flush_verbatim();
@@ -883,7 +939,7 @@ impl<'a> HoverSplitter<'a> {
 
         if is_horizontal_rule(trimmed)
             || is_ref_link_def(trimmed)
-            || (self.heading_mode == ClangdHeadingMode::Strip
+            || (self.heading_mode == ClangdHeadingMode::KeepVerbatim
                 && is_clangd_signature_heading(trimmed))
         {
             self.flush_prose();
@@ -922,13 +978,7 @@ impl<'a> HoverSplitter<'a> {
     }
 
     fn push_plain_prose_line(&mut self, line: &'a str, trimmed: &'a str) {
-        let trailing_bs = has_backslash_hard_break(trimmed);
-        let has_hard_break = line.ends_with("  ") || trailing_bs;
-        let clean_trimmed = if trailing_bs {
-            trimmed.strip_suffix('\\').unwrap_or(trimmed).trim_end()
-        } else {
-            trimmed
-        };
+        let (clean_trimmed, has_hard_break) = strip_hard_break(line, trimmed);
         if !clean_trimmed.is_empty() {
             self.prose_lines.push(clean_trimmed);
         }
@@ -941,17 +991,12 @@ impl<'a> HoverSplitter<'a> {
     fn try_push_prefixed_prose(&mut self, line: &'a str) -> bool {
         if let Some((list_prefix, body)) = split_list_prefix(line) {
             self.flush_prose();
-            let trailing_bs = has_backslash_hard_break(body);
-            let clean_body = if trailing_bs {
-                body.strip_suffix('\\').unwrap_or(body).trim_end()
-            } else {
-                body
-            };
+            let (clean_body, has_hard_break) = strip_hard_break(line, body);
             self.prose_prefix = list_prefix;
             if !clean_body.is_empty() {
                 self.prose_lines.push(clean_body);
             }
-            if line.ends_with("  ") || trailing_bs {
+            if has_hard_break {
                 self.flush_prose();
             }
             self.prev_blank = false;
@@ -959,18 +1004,13 @@ impl<'a> HoverSplitter<'a> {
         }
         if let Some((tag_prefix, body)) = split_doxygen_tag_prefix(line) {
             self.flush_prose();
-            let trailing_bs = has_backslash_hard_break(body);
-            let clean_body = if trailing_bs {
-                body.strip_suffix('\\').unwrap_or(body).trim_end()
-            } else {
-                body
-            };
+            let (clean_body, has_hard_break) = strip_hard_break(line, body);
             if clean_body.is_empty() {
                 self.segments.push(HoverSegment::Verbatim(line.to_owned()));
             } else {
                 self.prose_prefix = tag_prefix;
                 self.prose_lines.push(clean_body);
-                if line.ends_with("  ") || trailing_bs {
+                if has_hard_break {
                     self.flush_prose();
                 }
             }
@@ -999,12 +1039,41 @@ impl<'a> HoverSplitter<'a> {
             self.prev_blank = false;
             return;
         }
+        if is_horizontal_rule(q_trimmed) {
+            self.flush_prose();
+            self.segments.push(HoverSegment::Verbatim(line.to_owned()));
+            self.prev_blank = false;
+            return;
+        }
+        if let Some((_, heading_body)) = split_heading_prefix(q_trimmed) {
+            self.flush_prose();
+            if heading_body.is_empty() {
+                self.segments.push(HoverSegment::Verbatim(line.to_owned()));
+            } else {
+                let body_leading_ws = q_body.len() - q_body.trim_start().len();
+                let heading_prefix_len = q_trimmed.len() - heading_body.len();
+                let combined_len = q_prefix.len() + body_leading_ws + heading_prefix_len;
+                let (masked_text, link_targets) =
+                    mask_markdown_links_with_refs(heading_body, &self.ref_defs);
+                self.segments.push(HoverSegment::Prose {
+                    prefix: line[..combined_len].to_owned(),
+                    sentences: vec![masked_text.into_owned()],
+                    link_targets,
+                });
+            }
+            self.prev_blank = false;
+            return;
+        }
         if let Some((item_prefix, item_body)) = split_list_prefix(q_body) {
             self.flush_prose();
+            let (clean_body, has_hard_break) = strip_hard_break(line, item_body);
             let combined_len = q_prefix.len() + item_prefix.len();
             self.prose_prefix = &line[..combined_len];
-            if !item_body.is_empty() {
-                self.prose_lines.push(item_body);
+            if !clean_body.is_empty() {
+                self.prose_lines.push(clean_body);
+            }
+            if has_hard_break {
+                self.flush_prose();
             }
             self.prev_blank = false;
             return;
@@ -1014,7 +1083,13 @@ impl<'a> HoverSplitter<'a> {
             self.flush_prose();
             self.prose_prefix = q_prefix;
         }
-        self.prose_lines.push(q_trimmed);
+        let (clean_trimmed, has_hard_break) = strip_hard_break(line, q_trimmed);
+        if !clean_trimmed.is_empty() {
+            self.prose_lines.push(clean_trimmed);
+        }
+        if has_hard_break {
+            self.flush_prose();
+        }
         self.prev_blank = false;
     }
 
@@ -1026,6 +1101,16 @@ impl<'a> HoverSplitter<'a> {
         self.flush_prose();
         self.segments
     }
+}
+
+fn strip_hard_break<'a>(line: &'a str, body: &'a str) -> (&'a str, bool) {
+    let trailing_bs = has_backslash_hard_break(body);
+    let clean = if trailing_bs {
+        body.strip_suffix('\\').unwrap_or(body).trim_end()
+    } else {
+        body
+    };
+    (clean, line.ends_with("  ") || trailing_bs)
 }
 
 fn flush_verbatim(lines: &mut Vec<&str>, out: &mut Vec<HoverSegment>) {
@@ -1114,7 +1199,6 @@ fn reassemble_hover_markdown(
                                 && !item.text.trim().is_empty()
                                 && item.text.trim() != sentence.trim() =>
                         {
-                            any_changed = true;
                             (item.text.as_str(), true)
                         }
                         _ => (sentence.as_str(), false),
@@ -1135,6 +1219,12 @@ fn reassemble_hover_markdown(
                     let piece = restored.trim();
                     if piece.is_empty() {
                         continue;
+                    }
+                    if is_translated
+                        && !any_changed
+                        && piece != restore_markdown_links(sentence, link_targets).trim()
+                    {
+                        any_changed = true;
                     }
                     if !para.is_empty() && needs_sentence_join_space(&para, piece) {
                         para.push(' ');
@@ -1272,13 +1362,7 @@ fn split_sentences(text: &str) -> Vec<&str> {
 
     while i < bytes.len() {
         if bytes[i] == b'`' {
-            if let Some(span_end) = skip_inline_code_span(bytes, i) {
-                i = span_end;
-            } else {
-                // Unclosed backtick must not disable sentence splitting for the rest of the paragraph.
-                let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-                i += ticks;
-            }
+            i = skip_backtick_run_or_span(bytes, i);
             continue;
         }
         match bytes[i] {
@@ -1418,7 +1502,7 @@ impl<'a, 'b> LinkMasker<'a, 'b> {
         }
     }
 
-    fn push_or_coalesce_sym(&mut self, full: String) {
+    fn push_or_coalesce_sym(&mut self, mut full: String) {
         if let Some(&(_, sym_end, prev_idx)) = self.emitted_syms.last()
             && self.out.len() == sym_end
             && let Some(MaskedLink::Full(prev_full)) = self.targets.get_mut(prev_idx)
@@ -1430,18 +1514,14 @@ impl<'a, 'b> LinkMasker<'a, 'b> {
             && code_end == self.out.len()
         {
             self.emitted_code_spans.pop();
-            let mut combined = self.out[code_start..].to_owned();
+            let mut combined = String::with_capacity(self.out.len() - code_start + full.len());
+            combined.push_str(&self.out[code_start..]);
             combined.push_str(&full);
             self.out.truncate(code_start);
             self.emitted_syms.retain(|&(s, _, _)| s < code_start);
             self.emitted_code_spans.retain(|&(s, _)| s < code_start);
             self.open_brackets.retain(|&p| p < code_start);
-            let idx = self.targets.len();
-            self.targets.push(MaskedLink::Full(combined));
-            let sym_start = self.out.len();
-            let _ = write!(self.out, "`SYM{idx}`");
-            self.emitted_syms.push((sym_start, self.out.len(), idx));
-            return;
+            full = combined;
         }
         let idx = self.targets.len();
         self.targets.push(MaskedLink::Full(full));
@@ -1507,16 +1587,18 @@ impl<'a, 'b> LinkMasker<'a, 'b> {
         let open_bracket = *self.open_brackets.last()?;
         let label_start = open_bracket + 1;
         let raw_has_lnk = self.out[label_start..].contains("`LNK");
-        let expanded = self.expand_nested_syms(label_start).into_owned();
+        let expanded = self.expand_nested_syms(label_start);
         if !raw_has_lnk && is_untranslatable_code_label(&expanded) {
             let full = format!("[{expanded}]({target})");
+            drop(expanded);
             self.truncate_and_reclaim_nested_syms(open_bracket);
             self.push_or_coalesce_sym(full);
             return Some(dest_end);
         }
+        let label = expanded.into_owned();
         let idx = self.targets.len();
         self.targets.push(MaskedLink::Target {
-            label: expanded,
+            label,
             target: target.to_owned(),
         });
         let _ = write!(self.out, "](`LNK{idx}`)");
@@ -1531,7 +1613,7 @@ impl<'a, 'b> LinkMasker<'a, 'b> {
             return None;
         }
         let raw_has_lnk = self.out[label_start..].contains("`LNK");
-        let expanded = self.expand_nested_syms(label_start).into_owned();
+        let expanded = self.expand_nested_syms(label_start);
         let (lookup_key, ref_suffix, end_pos) = if self.bytes.get(bracket_pos + 1) == Some(&b'[')
             && let Some(close_pos) = find_ref_close_bracket(self.bytes, bracket_pos + 2)
         {
@@ -1556,17 +1638,17 @@ impl<'a, 'b> LinkMasker<'a, 'b> {
             } else {
                 format!("[{expanded}]")
             };
+            drop(expanded);
             self.truncate_and_reclaim_nested_syms(open_bracket);
             self.push_or_coalesce_sym(full);
             return Some(end_pos);
         }
 
         if is_resolvable_link_dest(dest) {
+            let target = dest.clone();
+            let label = expanded.into_owned();
             let idx = self.targets.len();
-            self.targets.push(MaskedLink::Target {
-                label: expanded,
-                target: dest.clone(),
-            });
+            self.targets.push(MaskedLink::Target { label, target });
             let _ = write!(self.out, "](`LNK{idx}`)");
             let _ = self.open_brackets.pop();
             return Some(end_pos);
@@ -1642,7 +1724,7 @@ impl<'a, 'b> LinkMasker<'a, 'b> {
 fn match_html_code_span(text: &str, start: usize) -> Option<usize> {
     let rest = &text[start..];
     let bytes = rest.as_bytes();
-    if bytes.len() < 12 || !bytes[..5].eq_ignore_ascii_case(b"<code") {
+    if bytes.len() < 13 || !bytes[..5].eq_ignore_ascii_case(b"<code") {
         return None;
     }
     if !matches!(bytes[5], b'>' | b' ' | b'\t' | b'\r' | b'\n') {
@@ -1944,9 +2026,7 @@ fn has_unmatched_single_backtick(s: &str) -> bool {
 fn match_prefixed_placeholder(text: &str, pos: usize, prefix: &str) -> Option<(usize, usize)> {
     let rest = &text[pos..];
     let has_open_tick = rest.starts_with('`');
-    if has_open_tick && pos > 0 && text.as_bytes()[pos - 1] == b'`' {
-        return None;
-    }
+    let prev_is_tick = pos > 0 && text.as_bytes()[pos - 1] == b'`';
     if !has_open_tick && pos > 0 && is_ident_byte(text.as_bytes()[pos - 1]) {
         return None;
     }
@@ -1977,6 +2057,9 @@ fn match_prefixed_placeholder(text: &str, pos: usize, prefix: &str) -> Option<(u
         {
             cur = after;
         } else {
+            if prev_is_tick {
+                return None;
+            }
             // If another backtick closes later on the same line (e.g. `` `SYM0 + 1` ``),
             // refuse to consume the opening backtick so the next step matches bare `SYM0`
             // without stranding the closing backtick.
@@ -2049,30 +2132,28 @@ fn restore_markdown_links<'a>(text: &'a str, targets: &[MaskedLink]) -> Cow<'a, 
             continue;
         }
         if let Some((idx, end)) = match_prefixed_placeholder(text, i, "LNK")
-            && let Some(entry) = targets.get(idx)
+            && let Some(MaskedLink::Target { target, .. }) = targets.get(idx)
         {
             let buf = out.get_or_insert_with(|| String::with_capacity(text.len() + 32));
             buf.push_str(&text[last..i]);
-            if let MaskedLink::Target { target, .. } = entry {
-                let trimmed_len = buf.trim_end_matches(' ').len();
-                let tail = &buf[..trimmed_len];
-                if let Some(close_ch) = tail.chars().next_back()
-                    && matches!(close_ch, ']' | '］' | '】')
-                {
-                    let without_close = &tail[..tail.len() - close_ch.len_utf8()];
-                    if let Some((open_pos, open_len)) = find_unclosed_open_bracket(without_close) {
-                        let clean_label = without_close[open_pos + open_len..].trim().to_owned();
-                        if !clean_label.is_empty() {
-                            buf.truncate(open_pos);
-                            buf.push('[');
-                            buf.push_str(&clean_label);
-                            buf.push_str("](");
-                            buf.push_str(target);
-                            buf.push(')');
-                            last = end;
-                            i = end;
-                            continue;
-                        }
+            let trimmed_len = buf.trim_end_matches(' ').len();
+            let tail = &buf[..trimmed_len];
+            if let Some(close_ch) = tail.chars().next_back()
+                && matches!(close_ch, ']' | '］' | '】')
+            {
+                let without_close = &tail[..tail.len() - close_ch.len_utf8()];
+                if let Some((open_pos, open_len)) = find_unclosed_open_bracket(without_close) {
+                    let clean_label = without_close[open_pos + open_len..].trim().to_owned();
+                    if !clean_label.is_empty() {
+                        buf.truncate(open_pos);
+                        buf.push('[');
+                        buf.push_str(&clean_label);
+                        buf.push_str("](");
+                        buf.push_str(target);
+                        buf.push(')');
+                        last = end;
+                        i = end;
+                        continue;
                     }
                 }
             }
@@ -2282,33 +2363,16 @@ fn is_gfm_table_separator(trimmed: &str) -> bool {
     saw_cell
 }
 
-fn is_list_item(trimmed: &str) -> bool {
-    trimmed.starts_with("- ")
-        || trimmed.starts_with("* ")
-        || trimmed.starts_with("+ ")
-        || ordered_list_prefix_len(trimmed).is_some()
+fn list_marker_len(trimmed: &str) -> Option<usize> {
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+        Some(2)
+    } else {
+        ordered_list_prefix_len(trimmed)
+    }
 }
 
-fn strip_blockquote_markers(line: &str, max_depth: usize) -> (&str, &str, usize) {
-    let bytes = line.as_bytes();
-    let mut i = 0_usize;
-    let mut depth = 0_usize;
-    while i < bytes.len() && depth < max_depth {
-        let mut j = i;
-        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-            j += 1;
-        }
-        if bytes.get(j) == Some(&b'>') {
-            depth += 1;
-            i = j + 1;
-            if bytes.get(i) == Some(&b' ') {
-                i += 1;
-            }
-        } else {
-            break;
-        }
-    }
-    (&line[..i], &line[i..], depth)
+fn is_list_item(trimmed: &str) -> bool {
+    list_marker_len(trimmed).is_some()
 }
 
 /// Strip one or more Markdown blockquote markers (including spaceless `>text` and nested `> > text`).
@@ -2326,14 +2390,9 @@ fn strip_n_blockquote_markers(line: &str, required_depth: usize) -> Option<(&str
 fn split_list_prefix(line: &str) -> Option<(&str, &str)> {
     let leading_ws = line.len() - line.trim_start_matches([' ', '\t']).len();
     let trimmed = &line[leading_ws..];
-    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
-        return Some((&line[..leading_ws + 2], trimmed[2..].trim()));
-    }
-    if let Some(ordered_len) = ordered_list_prefix_len(trimmed) {
-        let prefix_len = leading_ws + ordered_len;
-        return Some((&line[..prefix_len], line[prefix_len..].trim()));
-    }
-    None
+    let marker_len = list_marker_len(trimmed)?;
+    let prefix_len = leading_ws + marker_len;
+    Some((&line[..prefix_len], line[prefix_len..].trim()))
 }
 
 fn is_clangd_signature_heading(trimmed: &str) -> bool {
@@ -2368,23 +2427,49 @@ fn is_clangd_signature_heading(trimmed: &str) -> bool {
     CLANGD_PREFIXES.iter().any(|p| rest.starts_with(p))
 }
 
-fn push_marked_string(out: &mut String, map: &serde_json::Map<String, Value>) -> bool {
+fn longest_backtick_run(s: &str) -> usize {
+    let mut max_run = 0_usize;
+    let mut cur = 0_usize;
+    for b in s.bytes() {
+        if b == b'`' {
+            cur += 1;
+            max_run = max_run.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    max_run
+}
+
+fn push_fenced_code(out: &mut String, lang: &str, val: &str) {
+    let fence_len = longest_backtick_run(val).max(2) + 1;
+    for _ in 0..fence_len {
+        out.push('`');
+    }
+    out.push_str(lang);
+    out.push('\n');
+    out.push_str(val);
+    out.push('\n');
+    for _ in 0..fence_len {
+        out.push('`');
+    }
+}
+
+fn push_marked_string(out: &mut String, map: &serde_json::Map<String, Value>) {
     let Some(val) = map.get("value").and_then(Value::as_str) else {
-        return false;
+        return;
     };
+    if val.is_empty() {
+        return;
+    }
     if !out.is_empty() {
         out.push_str("\n\n");
     }
     if let Some(lang) = map.get("language").and_then(Value::as_str) {
-        out.push_str("```");
-        out.push_str(lang);
-        out.push('\n');
-        out.push_str(val);
-        out.push_str("\n```");
+        push_fenced_code(out, lang, val);
     } else {
         out.push_str(val);
     }
-    true
 }
 
 fn extract_hover_markdown(result: &Value) -> Option<Cow<'_, str>> {
@@ -2396,7 +2481,9 @@ fn extract_hover_markdown(result: &Value) -> Option<Cow<'_, str>> {
                 map.get("language")
                     .and_then(Value::as_str)
                     .map_or(Cow::Borrowed(val), |lang| {
-                        Cow::Owned(format!("```{lang}\n{val}\n```"))
+                        let mut fenced = String::with_capacity(val.len() + lang.len() + 10);
+                        push_fenced_code(&mut fenced, lang, val);
+                        Cow::Owned(fenced)
                     }),
             )
         }
@@ -2405,15 +2492,13 @@ fn extract_hover_markdown(result: &Value) -> Option<Cow<'_, str>> {
             let mut out = String::new();
             for item in items {
                 match item {
-                    Value::String(s) => {
+                    Value::String(s) if !s.is_empty() => {
                         if !out.is_empty() {
                             out.push_str("\n\n");
                         }
                         out.push_str(s);
                     }
-                    Value::Object(map) => {
-                        let _ = push_marked_string(&mut out, map);
-                    }
+                    Value::Object(map) => push_marked_string(&mut out, map),
                     _ => {}
                 }
             }

@@ -24,7 +24,7 @@ pub use crate::worker::CacheBackend;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachePutOwned {
     /// Precomputed BLAKE3 digest hash of the cache key.
-    pub key_hash: blake3::Hash,
+    pub key_hash: crate::CacheHash,
     /// Translation provider identifier.
     pub provider_id: String,
     /// Fingerprint of provider connection/model settings.
@@ -90,6 +90,23 @@ enum DiskLimitChange {
     UnchangedOrIncreased,
 }
 
+enum StagedTiers {
+    DiskOnly,
+    L1Only(Vec<(String, Arc<str>)>),
+    DiskAndL1(Vec<(String, Arc<str>)>),
+}
+
+struct StagedL1Commit {
+    tiers: StagedTiers,
+    start_clear_epoch: u64,
+    now_secs: i64,
+}
+
+struct StagedPutBatch {
+    records: Vec<PutRecord>,
+    l1: StagedL1Commit,
+}
+
 impl L1State {
     fn new(config: CacheConfig, max_disk_entries: Arc<AtomicUsize>) -> Self {
         let cap = NonZeroUsize::new(config.max_memory_entries);
@@ -113,7 +130,8 @@ impl L1State {
             return;
         };
         if let Some(existing) = self.cache.peek(digest.as_str())
-            && seq < existing.seq
+            && (seq < existing.seq
+                || (seq == 0 && existing.seq == 0 && created_at < existing.created_at))
         {
             return;
         }
@@ -128,6 +146,24 @@ impl L1State {
                 seq,
             },
         );
+    }
+
+    fn invalidate_older(&mut self, staged: &[(String, Arc<str>)], commit_seq: u64) -> bool {
+        if self.cache.is_empty() {
+            return false;
+        }
+        let mut invalidated = false;
+        for (digest, _) in staged {
+            if self
+                .cache
+                .peek(digest.as_str())
+                .is_some_and(|e| e.seq < commit_seq)
+            {
+                self.cache.pop(digest.as_str());
+                invalidated = true;
+            }
+        }
+        invalidated
     }
 
     fn apply_config(&mut self, new_config: CacheConfig) -> DiskLimitChange {
@@ -252,14 +288,14 @@ impl TranslationCache {
 
     /// Look up a single key in L1 and then L2, promoting L2 hits into L1 and enforcing TTL.
     #[cfg(test)]
-    pub async fn get(&self, key: &CacheKey) -> Result<Option<String>, CacheError> {
+    async fn get(&self, key: &CacheKey) -> Result<Option<String>, CacheError> {
         let mut results = self.get_batch_refs(&[key.as_ref_key()]).await?;
         Ok(results.pop().flatten())
     }
 
     /// Store a single translation in L2 and then L1, enforcing `max_disk_entries` eviction.
     #[cfg(test)]
-    pub async fn put(&self, key: &CacheKey, translated: &str) -> Result<(), CacheError> {
+    async fn put(&self, key: &CacheKey, translated: &str) -> Result<(), CacheError> {
         self.ensure_open()?;
         {
             let l1 = self.lock_l1()?;
@@ -294,7 +330,7 @@ impl TranslationCache {
         let now_secs = self.inner.clock.now_secs();
         let mut results: Vec<Option<String>> = vec![None; keys.len()];
         // Precompute digests outside the L1 mutex so normalization/BLAKE3 never block concurrent readers.
-        let hashes: Vec<blake3::Hash> = keys.iter().map(CacheKeyRef::digest_hash).collect();
+        let hashes: Vec<crate::CacheHash> = keys.iter().map(CacheKeyRef::digest_hash).collect();
         let mut pending = Vec::new();
         let mut l1_hits: u64 = 0;
         let mut l1_misses: u64 = 0;
@@ -391,15 +427,33 @@ impl TranslationCache {
     /// Moves owned metadata strings directly into worker records and shares `Arc<str>`
     /// payloads with L1 without copying translation bytes.
     pub async fn put_batch_prehashed(&self, entries: Vec<CachePutOwned>) -> Result<(), CacheError> {
-        if entries.is_empty() {
+        let Some(staged) = self.stage_put_batch(entries)? else {
             return Ok(());
+        };
+
+        // Commit L2 before updating L1 so SQLite failures or concurrent shutdown
+        // never leave uncommitted entries in memory. Always obtain a monotonic
+        // `commit_seq` from the worker so concurrent puts never skew L1 vs L2.
+        let commit_seq = self
+            .commit_put_batch_l2(staged.records, staged.l1.now_secs)
+            .await?;
+
+        self.apply_put_commit_l1(staged.l1, commit_seq)
+    }
+
+    fn stage_put_batch(
+        &self,
+        entries: Vec<CachePutOwned>,
+    ) -> Result<Option<StagedPutBatch>, CacheError> {
+        if entries.is_empty() {
+            return Ok(None);
         }
         self.ensure_open()?;
 
         let (stage_disk, stage_l1, start_clear_epoch) = {
             let l1 = self.lock_l1()?;
             if !l1.config.enabled {
-                return Ok(());
+                return Ok(None);
             }
             (
                 l1.config.max_disk_entries > 0,
@@ -408,7 +462,7 @@ impl TranslationCache {
             )
         };
         if !stage_disk && !stage_l1 {
-            return Ok(());
+            return Ok(None);
         }
 
         let now_secs = self.inner.clock.now_secs();
@@ -445,29 +499,82 @@ impl TranslationCache {
             }
         }
 
-        // Commit L2 before updating L1 so SQLite failures or concurrent shutdown
-        // never leave uncommitted entries in memory. Always obtain a monotonic
-        // `commit_seq` from the worker so concurrent puts never skew L1 vs L2.
-        let commit_seq = self
-            .send_command(|reply| WorkerCommand::PutBatch {
-                records,
-                now_secs,
-                reply,
-            })
-            .await?;
+        let tiers = match (stage_disk, stage_l1) {
+            (true, true) => StagedTiers::DiskAndL1(l1_staged),
+            (true, false) => StagedTiers::DiskOnly,
+            (false, true) => StagedTiers::L1Only(l1_staged),
+            (false, false) => return Ok(None),
+        };
 
-        if stage_l1 {
-            let mut l1 = self.lock_l1()?;
-            if !self.inner.closed.load(Ordering::Acquire)
-                && l1.config.enabled
-                && l1.clear_epoch == start_clear_epoch
-            {
-                l1.last_commit_seq = l1.last_commit_seq.max(commit_seq);
-                if commit_seq > l1.evicted_up_to_seq {
+        Ok(Some(StagedPutBatch {
+            records,
+            l1: StagedL1Commit {
+                tiers,
+                start_clear_epoch,
+                now_secs,
+            },
+        }))
+    }
+
+    async fn commit_put_batch_l2(
+        &self,
+        records: Vec<PutRecord>,
+        now_secs: i64,
+    ) -> Result<u64, CacheError> {
+        self.send_command(|reply| WorkerCommand::PutBatch {
+            records,
+            now_secs,
+            reply,
+        })
+        .await
+    }
+
+    fn apply_put_commit_l1(
+        &self,
+        staged: StagedL1Commit,
+        commit_seq: u64,
+    ) -> Result<(), CacheError> {
+        let mut l1 = self.lock_l1()?;
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        l1.last_commit_seq = l1.last_commit_seq.max(commit_seq);
+        let same_epoch = l1.clear_epoch == staged.start_clear_epoch;
+
+        match staged.tiers {
+            StagedTiers::DiskOnly => {
+                l1.generation = l1.generation.wrapping_add(1);
+                if l1.cache.is_empty() {
+                    l1.evicted_up_to_seq = l1.evicted_up_to_seq.max(commit_seq);
+                } else {
+                    // Rare: L1 transitioned 0 -> >0 while an L2-only put was in flight.
+                    l1.cache.clear();
+                    l1.evicted_up_to_seq = l1.evicted_up_to_seq.max(l1.last_commit_seq);
+                }
+            }
+            StagedTiers::DiskAndL1(l1_staged) => {
+                l1.generation = l1.generation.wrapping_add(1);
+                if l1.config.enabled && same_epoch && commit_seq > l1.evicted_up_to_seq {
+                    for (digest, translated) in l1_staged {
+                        l1.insert(digest, translated, staged.now_secs, commit_seq);
+                    }
+                } else {
+                    let _ = l1.invalidate_older(&l1_staged, commit_seq);
+                    l1.evicted_up_to_seq = l1.evicted_up_to_seq.max(commit_seq);
+                }
+            }
+            StagedTiers::L1Only(l1_staged) => {
+                if !same_epoch {
+                    return Ok(());
+                }
+                if l1.config.enabled && commit_seq > l1.evicted_up_to_seq {
                     l1.generation = l1.generation.wrapping_add(1);
                     for (digest, translated) in l1_staged {
-                        l1.insert(digest, translated, now_secs, commit_seq);
+                        l1.insert(digest, translated, staged.now_secs, commit_seq);
                     }
+                } else if l1.invalidate_older(&l1_staged, commit_seq) {
+                    l1.evicted_up_to_seq = l1.evicted_up_to_seq.max(commit_seq);
+                    l1.generation = l1.generation.wrapping_add(1);
                 }
             }
         }
@@ -513,7 +620,7 @@ impl TranslationCache {
 
     /// Apply a new [`CacheConfig`], resizing L1 and enforcing the new `max_disk_entries` limit.
     #[cfg(test)]
-    pub async fn update_config(&self, cfg: CacheConfig) -> Result<(), CacheError> {
+    async fn update_config(&self, cfg: CacheConfig) -> Result<(), CacheError> {
         self.ensure_open()?;
         let disk_change = self.lock_l1()?.apply_config(cfg);
         if disk_change == DiskLimitChange::Decreased {
@@ -2275,5 +2382,286 @@ mod tests {
         assert_eq!(stats.memory_entries, 0);
         assert_eq!(stats.disk_entries, 0);
         cache.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn full_l1_eviction_during_inflight_put_invalidates_stale_l1_entry() {
+        let cfg = CacheConfig {
+            enabled: true,
+            max_memory_entries: 2,
+            max_disk_entries: 100,
+            ttl_days: 30,
+        };
+        let cache = TranslationCache::open(CacheBackend::InMemory, cfg).expect("open cache");
+        let k = key("hot-key");
+        let y = key("victim-key");
+        let z = key("evictor-key");
+
+        cache.put(&k, "v1").await.expect("seed k");
+        cache.put(&y, "y").await.expect("seed y");
+        // Promote k to MRU so inserting z evicts y while leaving k=("v1", seq=1) in L1.
+        assert_eq!(
+            cache.get(&k).await.expect("promote k").as_deref(),
+            Some("v1"),
+            "k should be MRU before concurrent puts"
+        );
+
+        let p2 = cache
+            .stage_put_batch(vec![owned_put(k.clone(), "v2".to_owned())])
+            .expect("stage p2")
+            .expect("p2 staged");
+        let p2_seq = cache
+            .commit_put_batch_l2(p2.records, p2.l1.now_secs)
+            .await
+            .expect("commit p2 to L2");
+
+        // P3 commits at a higher seq and evicts y, advancing evicted_up_to_seq past p2_seq.
+        cache.put(&z, "z").await.expect("put z triggers eviction");
+        cache
+            .apply_put_commit_l1(p2.l1, p2_seq)
+            .expect("apply p2 L1 invalidation");
+
+        assert_eq!(
+            cache.get(&k).await.expect("read k after race").as_deref(),
+            Some("v2"),
+            "stale L1 entry must be invalidated so reads observe L2 value v2"
+        );
+
+        // Also ensure a late older commit never evicts a newer L1 entry.
+        let p_old = cache
+            .stage_put_batch(vec![owned_put(k.clone(), "v3-old".to_owned())])
+            .expect("stage p_old")
+            .expect("p_old staged");
+        let p_old_seq = cache
+            .commit_put_batch_l2(p_old.records, p_old.l1.now_secs)
+            .await
+            .expect("commit p_old");
+        cache
+            .put(&k, "v4-new")
+            .await
+            .expect("put newer v4 into L2 and L1");
+        cache
+            .put(&key("evictor-2"), "e2")
+            .await
+            .expect("trigger eviction past p_old_seq");
+        cache
+            .apply_put_commit_l1(p_old.l1, p_old_seq)
+            .expect("apply older commit");
+        assert_eq!(
+            cache
+                .get(&k)
+                .await
+                .expect("read k after newer put")
+                .as_deref(),
+            Some("v4-new"),
+            "older commit must not evict newer L1 value"
+        );
+        cache.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn clear_and_disable_race_with_inflight_put_keep_l1_consistent_with_l2() {
+        let cfg = CacheConfig {
+            enabled: true,
+            max_memory_entries: 16,
+            max_disk_entries: 100,
+            ttl_days: 30,
+        };
+        let cache = TranslationCache::open(CacheBackend::InMemory, cfg.clone()).expect("open");
+        let k = key("clear-contended");
+
+        // Case (b1): P1 stages before clear(), P2 commits v2 after clear(), P1 overwrites L2 with v1.
+        let p1 = cache
+            .stage_put_batch(vec![owned_put(k.clone(), "v1".to_owned())])
+            .expect("stage p1")
+            .expect("p1 staged");
+        cache.clear().await.expect("clear cache");
+        cache.put(&k, "v2").await.expect("post-clear put v2");
+        let p1_seq = cache
+            .commit_put_batch_l2(p1.records, p1.l1.now_secs)
+            .await
+            .expect("commit p1 to L2");
+        cache
+            .apply_put_commit_l1(p1.l1, p1_seq)
+            .expect("apply p1 L1 invalidation");
+        assert_eq!(
+            cache
+                .get(&k)
+                .await
+                .expect("get after clear race")
+                .as_deref(),
+            Some("v1"),
+            "L1 must not retain stale v2 after P1 overwrote L2 with v1"
+        );
+
+        // Case (b2): P1 finishes L1 phase while L1 is empty and P2 (older seq) is still in flight.
+        cache.clear().await.expect("clear for b2");
+        let p_pre = cache
+            .stage_put_batch(vec![owned_put(k.clone(), "pre-clear-late".to_owned())])
+            .expect("stage p_pre")
+            .expect("p_pre staged");
+        cache.clear().await.expect("bump clear_epoch");
+        let p_post = cache
+            .stage_put_batch(vec![owned_put(k.clone(), "post-clear-earlier".to_owned())])
+            .expect("stage p_post")
+            .expect("p_post staged");
+        let seq_post = cache
+            .commit_put_batch_l2(p_post.records, p_post.l1.now_secs)
+            .await
+            .expect("commit p_post");
+        let seq_pre = cache
+            .commit_put_batch_l2(p_pre.records, p_pre.l1.now_secs)
+            .await
+            .expect("commit p_pre overwriting L2");
+        cache
+            .apply_put_commit_l1(p_pre.l1, seq_pre)
+            .expect("apply p_pre on empty L1");
+        cache
+            .apply_put_commit_l1(p_post.l1, seq_post)
+            .expect("apply older p_post after p_pre");
+        assert_eq!(
+            cache.get(&k).await.expect("get after b2").as_deref(),
+            Some("pre-clear-late"),
+            "older post-clear put must not populate stale value after newer L2 commit"
+        );
+
+        // Case (b3): disable -> re-enable race mirrors clear().
+        let k2 = key("disable-contended");
+        let p_dis = cache
+            .stage_put_batch(vec![owned_put(
+                k2.clone(),
+                "from-before-disable".to_owned(),
+            )])
+            .expect("stage p_dis")
+            .expect("p_dis staged");
+        cache.update_config_now(CacheConfig {
+            enabled: false,
+            ..cfg.clone()
+        });
+        cache.update_config_now(cfg);
+        cache.put(&k2, "from-after-reenable").await.expect("put k2");
+        let seq_dis = cache
+            .commit_put_batch_l2(p_dis.records, p_dis.l1.now_secs)
+            .await
+            .expect("commit p_dis");
+        cache
+            .apply_put_commit_l1(p_dis.l1, seq_dis)
+            .expect("apply p_dis");
+        assert_eq!(
+            cache.get(&k2).await.expect("get k2").as_deref(),
+            Some("from-before-disable"),
+            "disable/re-enable race must keep L1 consistent with L2"
+        );
+        cache.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn dynamic_l1_enable_race_with_inflight_l2_put_keeps_l1_consistent() {
+        let l2_only_cfg = CacheConfig {
+            enabled: true,
+            max_memory_entries: 0,
+            max_disk_entries: 100,
+            ttl_days: 30,
+        };
+        let both_cfg = CacheConfig {
+            enabled: true,
+            max_memory_entries: 16,
+            max_disk_entries: 100,
+            ttl_days: 30,
+        };
+        let cache =
+            TranslationCache::open(CacheBackend::InMemory, l2_only_cfg.clone()).expect("open");
+        let k = key("dynamic-l1");
+
+        // Case (c1): P1 stages while L1 is 0, L1 enables, P2 puts v2, P1 overwrites L2 with v1.
+        let p1 = cache
+            .stage_put_batch(vec![owned_put(k.clone(), "v1".to_owned())])
+            .expect("stage p1")
+            .expect("p1 staged");
+        cache.update_config_now(both_cfg.clone());
+        cache.put(&k, "v2").await.expect("put v2 into L2 and L1");
+        let p1_seq = cache
+            .commit_put_batch_l2(p1.records, p1.l1.now_secs)
+            .await
+            .expect("commit p1 overwriting L2");
+        cache
+            .apply_put_commit_l1(p1.l1, p1_seq)
+            .expect("apply p1 invalidating L1");
+        assert_eq!(
+            cache.get(&k).await.expect("get after c1").as_deref(),
+            Some("v1"),
+            "L1 must not serve stale v2 after in-flight L2-only put committed v1"
+        );
+
+        // Case (c2): older L2-only P1 clears newer P3 from L1 while mid-seq P2 is still in flight;
+        // advancing evicted_up_to_seq to last_commit_seq blocks P2 from inserting stale v2.
+        cache.update_config_now(l2_only_cfg);
+        let k2 = key("dynamic-l1-triple");
+        let p_old = cache
+            .stage_put_batch(vec![owned_put(k2.clone(), "v1".to_owned())])
+            .expect("stage p_old")
+            .expect("p_old staged");
+        let seq_old = cache
+            .commit_put_batch_l2(p_old.records, p_old.l1.now_secs)
+            .await
+            .expect("commit p_old");
+        cache.update_config_now(both_cfg);
+        let p_mid = cache
+            .stage_put_batch(vec![owned_put(k2.clone(), "v2".to_owned())])
+            .expect("stage p_mid")
+            .expect("p_mid staged");
+        let seq_mid = cache
+            .commit_put_batch_l2(p_mid.records, p_mid.l1.now_secs)
+            .await
+            .expect("commit p_mid");
+        cache.put(&k2, "v3").await.expect("put v3 into L2 and L1");
+        cache
+            .apply_put_commit_l1(p_old.l1, seq_old)
+            .expect("p_old clears L1");
+        cache
+            .apply_put_commit_l1(p_mid.l1, seq_mid)
+            .expect("p_mid must be blocked by evicted_up_to_seq");
+        assert_eq!(
+            cache.get(&k2).await.expect("get after c2").as_deref(),
+            Some("v3"),
+            "mid-seq put must not resurrect v2 over authoritative L2 value v3"
+        );
+        cache.shutdown().await.expect("shutdown");
+    }
+
+    #[test]
+    fn l1_insert_guards_cross_process_l2_promotion_ordering() {
+        let max_disk = Arc::new(AtomicUsize::new(16));
+        let mut l1 = L1State::new(
+            CacheConfig {
+                enabled: true,
+                max_memory_entries: 4,
+                max_disk_entries: 16,
+                ttl_days: 30,
+            },
+            max_disk,
+        );
+        l1.insert("k".to_owned(), Arc::from("newer-l2"), 200, 0);
+        l1.insert("k".to_owned(), Arc::from("older-l2"), 100, 0);
+        assert_eq!(
+            l1.cache.peek("k").map(|e| e.translated.as_ref()),
+            Some("newer-l2"),
+            "older L2 promotion (seq=0, smaller created_at) must not overwrite newer L2 promotion"
+        );
+
+        l1.insert("k".to_owned(), Arc::from("newest-l2"), 300, 0);
+        assert_eq!(
+            l1.cache.peek("k").map(|e| e.translated.as_ref()),
+            Some("newest-l2"),
+            "fresher L2 promotion (seq=0, larger created_at) should update L1"
+        );
+
+        l1.insert("k".to_owned(), Arc::from("local-put"), 50, 1);
+        l1.insert("k".to_owned(), Arc::from("later-l2"), 999, 0);
+        assert_eq!(
+            l1.cache.peek("k").map(|e| e.translated.as_ref()),
+            Some("local-put"),
+            "L2 promotion (seq=0) must never overwrite a local put (seq>=1)"
+        );
     }
 }

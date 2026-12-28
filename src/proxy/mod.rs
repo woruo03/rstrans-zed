@@ -526,14 +526,10 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 mod tests {
     use super::*;
     use crate::config::ZedConfig;
-    use crate::test_support::{make_test_cache, make_test_engine};
+    use crate::test_support::make_test_engine;
 
     fn make_default_interceptor(cfg: ZedConfig) -> ProxyInterceptor {
-        let rt_cfg = cfg.to_runtime_config().expect("rt cfg");
-        let cache = make_test_cache(rt_cfg.cache.clone());
-        let engine =
-            TranslationEngine::new(rt_cfg, Arc::new(CacheStoreAdapter::new(cache))).expect("eng");
-        ProxyInterceptor::new(engine, cfg)
+        ProxyInterceptor::test_with_config(cfg, None)
     }
 
     fn make_file_backed_interceptor(
@@ -549,11 +545,7 @@ mod tests {
             global_zed_settings: None,
         };
         let (cfg, _) = crate::config::load_config_from_paths(&paths).expect("load");
-        let rt_cfg = cfg.to_runtime_config().expect("rt");
-        let cache = make_test_cache(rt_cfg.cache.clone());
-        let engine =
-            TranslationEngine::new(rt_cfg, Arc::new(CacheStoreAdapter::new(cache))).expect("eng");
-        let interceptor = Arc::new(ProxyInterceptor::with_config_paths(engine, cfg, paths));
+        let interceptor = Arc::new(ProxyInterceptor::test_with_config(cfg, Some(paths)));
         (dir, cfg_file, interceptor)
     }
 
@@ -685,11 +677,7 @@ mod tests {
     async fn uplink_tracks_and_cancels_hover_without_leaking_when_disabled() {
         let mut cfg = ZedConfig::default();
         cfg.proxy.translate_hover = false;
-        let rt_cfg = cfg.to_runtime_config().expect("rt cfg");
-        let cache = make_test_cache(rt_cfg.cache.clone());
-        let engine =
-            TranslationEngine::new(rt_cfg, Arc::new(CacheStoreAdapter::new(cache))).expect("eng");
-        let interceptor = ProxyInterceptor::new(engine.clone(), cfg);
+        let interceptor = make_default_interceptor(cfg);
 
         let hover_raw =
             br#"{"jsonrpc":"2.0","id":9,"method":"textDocument/hover","params":{}}"#.to_vec();
@@ -700,7 +688,7 @@ mod tests {
         assert!(interceptor.hover_cancels.is_empty());
 
         // When enabled, hover inserts a token and $/cancelRequest cancels & removes it.
-        let enabled_interceptor = ProxyInterceptor::new(engine, ZedConfig::default());
+        let enabled_interceptor = make_default_interceptor(ZedConfig::default());
         handle_uplink_frame(&enabled_interceptor, hover_raw).await;
         let token = enabled_interceptor
             .hover_cancels
@@ -1104,15 +1092,36 @@ mod tests {
 
     #[tokio::test]
     async fn uplink_did_close_serializes_with_diag_commit_lock_and_blocks_stale_phase2() {
+        use tokio::sync::Notify;
         use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
+        struct NotifyThenRespond {
+            seen: Arc<Notify>,
+            delay: Duration,
+            body: Value,
+        }
+
+        impl Respond for NotifyThenRespond {
+            fn respond(&self, _request: &Request) -> ResponseTemplate {
+                self.seen.notify_one();
+                ResponseTemplate::new(200)
+                    .set_delay(self.delay)
+                    .set_body_json(self.body.clone())
+            }
+        }
+
+        let req_seen = Arc::new(Notify::new());
         let mock = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "choices": [{ "message": { "content": "[\"已关闭文件诊断\"]" } }]
-            })))
+            .respond_with(NotifyThenRespond {
+                seen: Arc::clone(&req_seen),
+                delay: Duration::from_millis(80),
+                body: serde_json::json!({
+                    "choices": [{ "message": { "content": "[\"已关闭文件诊断\"]" } }]
+                }),
+            })
             .mount(&mock)
             .await;
 
@@ -1141,35 +1150,43 @@ mod tests {
         .expect("didClose");
 
         handle_downlink_frame(&interceptor, gen1, &tx).await;
-        // Consume phase-1 raw frame.
+        // Acquire diag_commit_lock immediately and queue didClose FIRST on the FIFO mutex
+        // before the mock finishes responding so translate_batch completes cleanly while
+        // gen-1 queues behind didClose on diag_commit_lock.
+        let guard = interceptor.diag_commit_lock.lock().await;
         let phase1: Value =
             serde_json::from_slice(&rx.recv().await.expect("phase1")).expect("json");
         assert_eq!(phase1["params"]["diagnostics"][0]["message"], "stale diag");
 
-        let guard = interceptor.diag_commit_lock.lock().await;
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        let close_started = Arc::new(Notify::new());
+        let close_started_tx = Arc::clone(&close_started);
         let i_clone = Arc::clone(&interceptor);
         let close_task = tokio::spawn(async move {
+            close_started_tx.notify_one();
             let _ = handle_uplink_frame(&i_clone, close).await;
         });
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        close_started.notified().await;
+        tokio::task::yield_now().await;
+        req_seen.notified().await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
         drop(guard);
         close_task.await.expect("close join");
-        tokio::time::sleep(Duration::from_millis(50)).await;
 
         assert!(
             interceptor.diag_states.get(uri).is_none(),
             "didClose must remove URI state"
         );
-        // Any phase-2 frame emitted before close is fine only if it did NOT leave stale state;
-        // if gen-1 lost the race to didClose, no frame is emitted.
-        while let Ok(frame) = rx.try_recv() {
-            let val: Value = serde_json::from_slice(&frame).expect("json frame");
-            let msg = val["params"]["diagnostics"][0]["message"]
-                .as_str()
-                .unwrap_or_default();
-            assert_eq!(msg, "stale diag\n已关闭文件诊断");
-        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), rx.recv())
+                .await
+                .is_err(),
+            "stale phase-2 must be dropped after didClose wins diag_commit_lock"
+        );
+        assert_eq!(
+            mock.received_requests().await.expect("reqs").len(),
+            1,
+            "translate_batch must have completed against upstream before didClose cancelled"
+        );
     }
 
     #[tokio::test]

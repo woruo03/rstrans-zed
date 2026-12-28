@@ -24,10 +24,10 @@ pub enum CacheError {
     /// Database returned a value outside the expected numeric range.
     #[error("invalid cache data: {0}")]
     InvalidData(String),
-    /// Database schema version is newer than this binary supports.
+    /// Database schema version is outside the range supported by this binary.
     #[error("unsupported cache schema version: {0}")]
     UnsupportedSchemaVersion(i64),
-    /// Cache shutdown failed on an earlier or concurrent invocation.
+    /// Cache shutdown failed (reported to the failing caller and any concurrent or subsequent callers).
     #[error("cache shutdown failed: {0}")]
     ShutdownFailed(String),
 }

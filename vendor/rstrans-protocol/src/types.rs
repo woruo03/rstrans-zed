@@ -1,8 +1,6 @@
-//! Shared geometry, document-sync, cache-stats, and provider-status DTOs for `rstrans`.
+//! Shared geometry, document-sync, cache-stats, and circuit-breaker DTOs for `rstrans`.
 
 use serde::{Deserialize, Serialize};
-
-use crate::config::ProviderType;
 
 /// Zero-based UTF-16 document position matching LSP conventions.
 #[derive(
@@ -66,47 +64,4 @@ pub enum CircuitBreakerStateKind {
     Open,
     /// Cooldown elapsed; allowing a single probe request.
     HalfOpen,
-}
-
-/// Health snapshot for a single configured provider.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProviderStatus {
-    /// Provider instance identifier.
-    pub id: String,
-    /// Backend provider type.
-    pub r#type: ProviderType,
-    /// Whether the provider is enabled in config.
-    pub enabled: bool,
-    /// Current circuit breaker state.
-    pub state: CircuitBreakerStateKind,
-    /// Seconds remaining until retry if open.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_after_secs: Option<u64>,
-    /// Consecutive failures since last success.
-    pub consecutive_failures: u32,
-    /// Consecutive times the breaker tripped open.
-    pub consecutive_trips: u32,
-    /// Most recent error message observed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
-}
-
-/// Health snapshot across all configured providers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StatusNotification {
-    /// Status snapshot for all configured providers.
-    pub providers: Vec<ProviderStatus>,
-    /// Whether every enabled provider is currently cooling down.
-    pub all_cooling: bool,
-    /// Earliest cooldown expiry in seconds when `all_cooling` is `true`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_retry_after_secs: Option<u64>,
-    /// Provider ID currently preferred for routing, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_provider_id: Option<String>,
-    /// Optional short human-readable status summary.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
 }

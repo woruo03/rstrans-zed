@@ -16,11 +16,11 @@ use tokio::task::JoinHandle;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) struct TestProxyHarness {
-    pub(crate) zed_w: DuplexStream,
-    pub(crate) zed_r: BufReader<DuplexStream>,
-    pub(crate) srv_w: DuplexStream,
-    pub(crate) srv_r: BufReader<DuplexStream>,
-    pub(crate) proxy_task: JoinHandle<anyhow::Result<()>>,
+    zed_w: DuplexStream,
+    zed_r: BufReader<DuplexStream>,
+    srv_w: DuplexStream,
+    srv_r: BufReader<DuplexStream>,
+    proxy_task: JoinHandle<anyhow::Result<()>>,
 }
 
 impl TestProxyHarness {

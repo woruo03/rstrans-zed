@@ -1,4 +1,4 @@
-//! Shared configuration, geometry, and status DTO contracts for `rstrans`.
+//! Shared configuration, geometry, and runtime DTO contracts for `rstrans`.
 
 pub mod config;
 pub mod error;
@@ -7,12 +7,12 @@ pub mod types;
 #[cfg(test)]
 mod tests {
     use crate::config::{
-        HoverDisplayMode, NetworkConfig, ProviderConfig, ProviderType, RuntimeConfig,
+        HoverDisplayMode, LanguagesConfig, NetworkConfig, ProviderConfig, ProviderType,
+        RuntimeConfig,
     };
     use crate::error::ProtocolError;
     use crate::types::{
-        CacheStatsResponse, CircuitBreakerStateKind, DocSyncParams, Position, ProviderStatus,
-        Range, StatusNotification,
+        CacheStatsResponse, CircuitBreakerStateKind, DocSyncParams, Position, Range,
     };
     use serde_json::json;
 
@@ -25,7 +25,7 @@ mod tests {
         assert_send_sync::<ProviderConfig>();
         assert_send_sync::<NetworkConfig>();
         assert_send_sync::<CacheStatsResponse>();
-        assert_send_sync::<StatusNotification>();
+        assert_send_sync::<CircuitBreakerStateKind>();
         assert_send_sync::<DocSyncParams>();
         assert_send_sync::<Position>();
         assert_send_sync::<Range>();
@@ -43,10 +43,23 @@ mod tests {
         );
         assert!(cfg.providers[0].enabled, "default provider enabled");
         assert_eq!(cfg.languages.source, "auto", "default source language");
-        assert_eq!(cfg.languages.target, "en", "default target language");
+        assert_eq!(cfg.languages.target, "zh-CN", "default target language");
+        assert_eq!(cfg.languages.secondary, "en", "default secondary language");
+
+        let partial: LanguagesConfig =
+            serde_json::from_str(r#"{"source":"en"}"#).expect("partial languages deserializes");
+        assert_eq!(partial.source, "en", "explicit source preserved");
         assert_eq!(
-            cfg.languages.secondary, "zh-CN",
-            "default secondary language"
+            partial.target, "zh-CN",
+            "partial languages keeps zh-CN target default"
+        );
+        assert_eq!(
+            partial.secondary, "en",
+            "partial languages keeps en secondary default"
+        );
+        assert!(
+            partial.skip_if_target_lang,
+            "partial languages keeps skip_if_target_lang default"
         );
     }
 
@@ -160,7 +173,7 @@ mod tests {
     }
 
     #[test]
-    fn optional_config_and_status_fields_are_omitted_when_none() {
+    fn optional_config_fields_are_omitted_when_none() {
         let provider = serde_json::to_value(ProviderConfig::default_google())
             .expect("serialize ProviderConfig");
         let obj = provider.as_object().expect("provider object");
@@ -183,40 +196,6 @@ mod tests {
                 == Some(&serde_json::Value::Null),
             "NetworkConfig.proxy preserves explicit null"
         );
-
-        let status = serde_json::to_value(StatusNotification {
-            providers: vec![ProviderStatus {
-                id: "google2".to_owned(),
-                r#type: ProviderType::Google2,
-                enabled: true,
-                state: CircuitBreakerStateKind::Closed,
-                retry_after_secs: None,
-                consecutive_failures: 0,
-                consecutive_trips: 0,
-                last_error: None,
-            }],
-            all_cooling: false,
-            next_retry_after_secs: None,
-            active_provider_id: None,
-            summary: None,
-        })
-        .expect("serialize StatusNotification");
-        let status_obj = status.as_object().expect("status");
-        assert!(
-            !status_obj.contains_key("nextRetryAfterSecs"),
-            "nextRetryAfterSecs omitted"
-        );
-        assert!(
-            !status_obj.contains_key("activeProviderId"),
-            "activeProviderId omitted"
-        );
-        assert!(!status_obj.contains_key("summary"), "summary omitted");
-        let p_obj = status["providers"][0].as_object().expect("provider status");
-        assert!(
-            !p_obj.contains_key("retryAfterSecs"),
-            "retryAfterSecs omitted"
-        );
-        assert!(!p_obj.contains_key("lastError"), "lastError omitted");
     }
 
     #[test]

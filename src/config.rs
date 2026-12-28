@@ -1,8 +1,10 @@
 //! Configuration model and precedence loader for `rstrans-lsp` on Linux.
 //!
 //! Precedence (highest to lowest):
-//! 1. `<project_root>/.zed/rstrans.json` (project-level standalone file, JSONC supported)
-//! 2. `<project_root>/.zed/settings.json` (`lsp.rstrans.settings`, Zed official project settings)
+//! 1. `<project_root>/.zed/rstrans.json` (project-level standalone override, JSONC supported;
+//!    when present, replaces lower layers completely)
+//! 2. `<project_root>/.zed/settings.json` (`lsp.rstrans.settings`, Zed project settings)
+//!    deep-merged over tier 3
 //! 3. `~/.config/zed/settings.json` (`lsp.rstrans.settings`, Zed global settings)
 //! 4. Built-in defaults (free Google Translate -> `zh-CN`).
 
@@ -178,12 +180,7 @@ impl Default for ZedConfig {
     fn default() -> Self {
         Self {
             providers: vec![default_google_provider()],
-            languages: LanguagesConfig {
-                source: "auto".to_owned(),
-                target: "zh-CN".to_owned(),
-                secondary: "en".to_owned(),
-                skip_if_target_lang: true,
-            },
+            languages: LanguagesConfig::default(),
             network: NetworkConfig::default(),
             circuit_breaker: CircuitBreakerConfig::default(),
             cache: CacheConfig::default(),
@@ -378,18 +375,18 @@ fn parse_jsonc(input: &str) -> Result<Value> {
 
 /// Explicit candidate paths for deterministic config loading and testing.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct ConfigPaths {
+pub(crate) struct ConfigPaths {
     /// `<project_root>/.zed/rstrans.json`
-    pub project_standalone: Option<PathBuf>,
+    pub(crate) project_standalone: Option<PathBuf>,
     /// `<project_root>/.zed/settings.json`
-    pub project_zed_settings: Option<PathBuf>,
+    pub(crate) project_zed_settings: Option<PathBuf>,
     /// `~/.config/zed/settings.json`
-    pub global_zed_settings: Option<PathBuf>,
+    pub(crate) global_zed_settings: Option<PathBuf>,
 }
 
 impl ConfigPaths {
     /// Build standard Linux + Zed search paths for an optional `workspace_root`.
-    pub fn discover(workspace_root: Option<&Path>) -> Self {
+    pub(crate) fn discover(workspace_root: Option<&Path>) -> Self {
         Self {
             project_standalone: workspace_root.map(project_standalone_config_path),
             project_zed_settings: workspace_root.map(project_zed_settings_path),
@@ -1244,5 +1241,73 @@ mod tests {
         let (cfg, _rt, source) = load_validated_config_from_paths_or_default(&paths);
         assert_eq!(source, ConfigSource::Default);
         assert_eq!(cfg, ZedConfig::default());
+    }
+
+    #[test]
+    fn partial_languages_json_preserves_zh_cn_target_and_en_secondary() {
+        let cfg_source: ZedConfig =
+            serde_json::from_value(serde_json::json!({ "languages": { "source": "en" } }))
+                .expect("deserialize partial languages with source");
+        assert_eq!(
+            cfg_source.languages.source, "en",
+            "explicit source must be preserved"
+        );
+        assert_eq!(
+            cfg_source.languages.target, "zh-CN",
+            "omitted target must default to zh-CN"
+        );
+        assert_eq!(
+            cfg_source.languages.secondary, "en",
+            "omitted secondary must default to en"
+        );
+        assert!(
+            cfg_source.languages.skip_if_target_lang,
+            "omitted skipIfTargetLang must default to true"
+        );
+
+        let cfg_empty: ZedConfig = serde_json::from_value(serde_json::json!({ "languages": {} }))
+            .expect("deserialize empty languages object");
+        assert_eq!(
+            cfg_empty.languages,
+            LanguagesConfig::default(),
+            "empty languages object must match LanguagesConfig::default()"
+        );
+        assert_eq!(
+            cfg_empty.languages.target, "zh-CN",
+            "empty languages object must default target to zh-CN"
+        );
+        assert_eq!(
+            cfg_empty.languages.secondary, "en",
+            "empty languages object must default secondary to en"
+        );
+
+        let cfg_skip: ZedConfig = serde_json::from_value(serde_json::json!({
+            "languages": { "skipIfTargetLang": false }
+        }))
+        .expect("deserialize partial languages with skipIfTargetLang");
+        assert_eq!(
+            cfg_skip.languages.target, "zh-CN",
+            "setting skipIfTargetLang must not flip target"
+        );
+        assert_eq!(
+            cfg_skip.languages.secondary, "en",
+            "setting skipIfTargetLang must not flip secondary"
+        );
+        assert!(
+            !cfg_skip.languages.skip_if_target_lang,
+            "explicit skipIfTargetLang=false must be preserved"
+        );
+
+        let cfg_target: ZedConfig =
+            serde_json::from_value(serde_json::json!({ "languages": { "target": "ja" } }))
+                .expect("deserialize partial languages with target");
+        assert_eq!(
+            cfg_target.languages.target, "ja",
+            "explicit target must be preserved"
+        );
+        assert_eq!(
+            cfg_target.languages.secondary, "en",
+            "setting target must keep secondary default as en"
+        );
     }
 }

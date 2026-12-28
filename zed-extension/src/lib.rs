@@ -7,6 +7,18 @@ const BINARY_NAME: &str = "rstrans-lsp";
 
 struct RsTransExtension;
 
+fn resolve_lsp_settings(
+    language_server_id: &zed::LanguageServerId,
+    worktree: &zed::Worktree,
+) -> Option<zed::serde_json::Value> {
+    if language_server_id.as_ref() != SERVER_ID {
+        return None;
+    }
+    LspSettings::for_worktree(SERVER_ID, worktree)
+        .ok()
+        .and_then(|s| s.settings.or(s.initialization_options))
+}
+
 impl zed::Extension for RsTransExtension {
     fn new() -> Self {
         Self
@@ -55,13 +67,7 @@ impl zed::Extension for RsTransExtension {
         language_server_id: &zed::LanguageServerId,
         worktree: &zed::Worktree,
     ) -> zed::Result<Option<zed::serde_json::Value>> {
-        if language_server_id.as_ref() != SERVER_ID {
-            return Ok(None);
-        }
-        let settings = LspSettings::for_worktree(SERVER_ID, worktree)
-            .ok()
-            .and_then(|s| s.settings.or(s.initialization_options));
-        Ok(settings)
+        Ok(resolve_lsp_settings(language_server_id, worktree))
     }
 
     fn language_server_workspace_configuration(
@@ -69,13 +75,7 @@ impl zed::Extension for RsTransExtension {
         language_server_id: &zed::LanguageServerId,
         worktree: &zed::Worktree,
     ) -> zed::Result<Option<zed::serde_json::Value>> {
-        if language_server_id.as_ref() != SERVER_ID {
-            return Ok(None);
-        }
-        let settings = LspSettings::for_worktree(SERVER_ID, worktree)
-            .ok()
-            .and_then(|s| s.settings);
-        Ok(settings)
+        Ok(resolve_lsp_settings(language_server_id, worktree))
     }
 }
 

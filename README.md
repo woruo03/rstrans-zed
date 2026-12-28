@@ -130,8 +130,8 @@ Both standalone `rstrans-lsp` and `rstrans-lsp proxy` load configuration from hi
 
 | Priority | File Path | Location | Scope |
 | :--- | :--- | :--- | :--- |
-| **1** | `<project_root>/.zed/rstrans.json` | Root JSON object | Project-level standalone config |
-| **2** | `<project_root>/.zed/settings.json` | `lsp.rstrans.settings` | Project-level Zed settings |
+| **1** | `<project_root>/.zed/rstrans.json` | Root JSON object | Project-level standalone config (overrides lower tiers completely) |
+| **2** | `<project_root>/.zed/settings.json` | `lsp.rstrans.settings` | Project-level Zed settings (deep-merged over tier 3) |
 | **3** | `$XDG_CONFIG_HOME/zed/settings.json` (`~/.config/zed/settings.json`) | `lsp.rstrans.settings` | Global Zed settings |
 | **4** | Built-in defaults | — | Free `google` provider, `auto` → `zh-CN` |
 
@@ -223,22 +223,22 @@ Both standalone `rstrans-lsp` and `rstrans-lsp proxy` load configuration from hi
 
 ## Complete Configuration Reference
 
-All fields in `ZedConfig` are optional and fall back to their defaults when omitted.
+All top-level fields in `ZedConfig` are optional and fall back to their defaults when omitted (inside each explicit `providers[]` entry, `id` and `type` are required).
 
 ### 1. `providers[]`
 
-When omitted or empty, defaults to a single free Google provider (`id: "google-free"`, `type: "google"`).
+When omitted or empty, defaults to a single free Google provider (`id: "google-free"`, `type: "google"`). Inside each explicit entry, `id` and `type` are required.
 
 | Key | Type | Allowed Values / Format | Default | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| `id` | `string` | Non-empty unique string | `"google-free"` | Provider identifier used in logs, cache keys, and error messages |
-| `type` | `string` | `"google"` \| `"google2"` \| `"bing"` \| `"openaiCompatible"` | `"google"` | Backend protocol: `google` (free v1 with `at`/`clients5` fallback); `google2` (`translateHtml` v2, **requires `apiKey` or `apiKeyEnv`**); `bing` (free Bing Translator); `openaiCompatible` (OpenAI Chat Completions API) |
+| `id` | `string` | Non-empty unique string | **Required** | Provider identifier used in logs, cache keys, and error messages |
+| `type` | `string` | `"google"` \| `"google2"` \| `"bing"` \| `"openaiCompatible"` | **Required** | Backend protocol: `google` (free v1 with `at`/`clients5` fallback); `google2` (`translateHtml` v2, **requires `apiKey` or `apiKeyEnv`**); `bing` (free Bing Translator); `openaiCompatible` (OpenAI Chat Completions API) |
 | `enabled` | `bool` | `true` \| `false` | `true` | Whether this provider participates in routing |
 | `mirror` | `string \| null` | Hostname or URL | `null` | Optional custom mirror for web providers |
 | `baseUrl` | `string \| null` | HTTP(S) URL | `null` | Base API URL for `openaiCompatible` or custom endpoints |
 | `model` | `string \| null` | Model name | `null` | Model identifier sent to `openaiCompatible` endpoints |
-| `apiKeyEnv` | `string \| null` | Env var name | `null` | Environment variable holding the API key (recommended) |
-| `apiKey` | `string \| null` | Secret string | `null` | Direct API key value (redacted in logs) |
+| `apiKeyEnv` | `string \| null` | Env var name | `null` | Environment variable holding the API key (recommended; used when `apiKey` is unset or blank) |
+| `apiKey` | `string \| null` | Secret string | `null` | Direct API key value (redacted in logs; takes precedence over `apiKeyEnv` when non-empty) |
 | `timeoutMs` | `u64 \| null` | Positive integer (ms) (`> 0`) | `null` (inherits `network.timeoutMs`) | Per-provider HTTP timeout override |
 | `rateLimit` | `object \| null` | See below | Provider default | Per-provider token-bucket rate limiter override |
 | `batch` | `object \| null` | See below | Provider default | Per-provider batching limit override |
@@ -302,7 +302,7 @@ Controls `rstrans-lsp` hover behavior on source comments and string literals (do
 
 | Key | Type | Allowed Values | Default | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| `proxy` | `string \| null` | `http://...` \| `https://...` \| `socks5://...` | `null` | Optional HTTP/SOCKS5 proxy URL for translation requests (credentials redacted in debug output) |
+| `proxy` | `string \| null` | `http://...` \| `https://...` \| `socks5://...` | `null` | Optional HTTP/SOCKS5 proxy URL for translation requests (credentials redacted in debug output); when omitted, falls back to system proxy environment variables |
 | `timeoutMs` | `u64` | Positive integer (ms) (`> 0`) | `15000` | Default HTTP timeout when a provider does not override `timeoutMs` |
 
 ### 7. `cache`
@@ -326,9 +326,9 @@ Controls `rstrans-lsp` hover behavior on source comments and string literals (do
 
 | Key | Type | Allowed Values | Default | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| `failureThreshold` | `u32` | Positive integer | `3` | Consecutive failures required to open the circuit breaker |
-| `baseCooldownSecs` | `u64` | Seconds | `30` | Base cooldown after normal network/server failures |
-| `captchaBaseCooldownSecs` | `u64` | Seconds | `60` | Base cooldown after CAPTCHA or HTML challenge responses |
+| `failureThreshold` | `u32` | Positive integer (`>= 1`) | `3` | Consecutive failures required to open the circuit breaker |
+| `baseCooldownSecs` | `u64` | Seconds (`>= 1`) | `30` | Base cooldown after normal network/server failures |
+| `captchaBaseCooldownSecs` | `u64` | Seconds (`>= 1`) | `60` | Base cooldown after CAPTCHA or HTML challenge responses |
 | `maxCooldownSecs` | `u64` | Seconds (`>= max(baseCooldownSecs, captchaBaseCooldownSecs)`) | `300` | Maximum cooldown cap |
 | `jitterRatio` | `f64` | `0.0` – `0.5` | `0.1` | Random jitter fraction applied to cooldown durations |
 
@@ -356,11 +356,12 @@ Upstream `woruo03/rstrans` uses Git SHA-256 object format, which causes current 
 ## Development & Testing
 
 ```bash
-# Format & strict lint across the entire workspace
+# Format, default-feature check, & strict lint across the entire workspace
 cargo fmt --check
+cargo check --workspace
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-# Run all workspace unit, CLI, and end-to-end tests (417 tests)
+# Run all workspace unit, CLI, and end-to-end tests (449 tests)
 cargo test --workspace
 
 # Generate workspace documentation without warnings

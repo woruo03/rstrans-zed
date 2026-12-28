@@ -21,13 +21,14 @@ use tokio_util::sync::CancellationToken;
 use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
-    ProviderFuture, TranslateMode, TranslationProvider, build_http_client_for_url,
-    detect_captcha_html, push_form_component, send_checked_text, send_checked_text_with_url,
-    truncate_body,
+    TranslateMode, TranslationProvider, build_http_client_for_url, detect_captcha_html,
+    ensure_non_empty_translations, push_form_component, send_checked_text,
+    send_checked_text_with_url, truncate_body,
 };
+use crate::store::BoxFuture;
 
 /// Default Bing Web Translator page URL used to obtain `IG`/`IID`/abuse-prevention tokens.
-pub const DEFAULT_WEB_TRANSLATOR_URL: &str = "https://www.bing.com/translator";
+const DEFAULT_WEB_TRANSLATOR_URL: &str = "https://www.bing.com/translator";
 
 const DEFAULT_JWT_TTL: Duration = Duration::from_secs(300);
 const DEFAULT_WEB_TOKEN_TTL: Duration = Duration::from_secs(3000);
@@ -481,13 +482,13 @@ impl TranslationProvider for BingProvider {
         _glossary_prompt: Option<&'a str>,
         _mode: TranslateMode,
         cancel: CancellationToken,
-    ) -> ProviderFuture<'a, Result<Vec<String>, EngineError>> {
+    ) -> BoxFuture<'a, Result<Vec<String>, EngineError>> {
         Box::pin(async move {
             if items.is_empty() {
                 return Ok(Vec::new());
             }
 
-            match &self.backend {
+            let results = match &self.backend {
                 BingBackend::WebV3 {
                     translator_url,
                     auth_cache,
@@ -527,7 +528,7 @@ impl TranslationProvider for BingProvider {
                             Err(other) => return Err(other),
                         }
                     }
-                    Ok(results)
+                    results
                 }
                 BingBackend::EdgeJwt {
                     auth_url,
@@ -546,7 +547,7 @@ impl TranslationProvider for BingProvider {
                         )
                         .await
                     {
-                        Ok(translations) => Ok(translations),
+                        Ok(translations) => translations,
                         // Mutex-guarded 1-shot JWT refresh on 401; a second 401 bubbles up to trip breaker.
                         Err(EngineError::Unauthorized401) => {
                             let refreshed = self
@@ -560,12 +561,13 @@ impl TranslationProvider for BingProvider {
                                 &refreshed,
                                 &cancel,
                             )
-                            .await
+                            .await?
                         }
-                        Err(other) => Err(other),
+                        Err(other) => return Err(other),
                     }
                 }
-            }
+            };
+            ensure_non_empty_translations("bing", items, results)
         })
     }
 }
@@ -740,11 +742,6 @@ fn parse_bing_value(
                 "bing entry missing translations[0].text".to_owned(),
             ));
         };
-        if text.trim().is_empty() {
-            return Err(EngineError::InvalidResponse(
-                "bing returned empty translation text".to_owned(),
-            ));
-        }
         out.push(std::mem::take(text));
     }
     Ok(out)
@@ -1063,6 +1060,64 @@ mod tests {
         assert!(
             matches!(err_502, EngineError::HttpStatus { status: 502, .. }),
             "expected HttpStatus 502, got {err_502:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bing_translate_batch_uses_shared_blank_translation_policy() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/translate/auth"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("jwt-token"))
+            .mount(&mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/translate"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                { "translations": [{ "text": "   " }] }
+            ])))
+            .mount(&mock)
+            .await;
+
+        let provider = BingProvider::with_urls(
+            "bing".to_owned(),
+            format!("{}/translate/auth", mock.uri()),
+            format!("{}/translate", mock.uri()),
+            None,
+            5_000,
+        )
+        .expect("bing provider");
+
+        let blank_ok = provider
+            .translate_batch(
+                &["   "],
+                "en",
+                "zh-CN",
+                None,
+                TranslateMode::Standard,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("blank output for blank input should be permitted");
+        assert_eq!(blank_ok, vec!["   "]);
+
+        let non_blank_err = provider
+            .translate_batch(
+                &["hello"],
+                "en",
+                "zh-CN",
+                None,
+                TranslateMode::Standard,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("blank output for non-blank input must be rejected");
+        assert!(
+            matches!(non_blank_err, EngineError::InvalidResponse(_)),
+            "expected InvalidResponse for blank translation of non-blank input, got {non_blank_err:?}"
         );
     }
 }
