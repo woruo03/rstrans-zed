@@ -598,11 +598,35 @@ pub(crate) fn truncate_body(body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::{
-        append_path_segment, normalize_source_lang, push_form_component, resolve_optional_endpoint,
-        truncate_body,
+        HtmlCaptchaCheck, ResponseMeta, StatusCode, TranslateMode, append_path_segment,
+        build_http_client_for_url, build_provider, check_response, classify_http_error,
+        contains_ascii_ci, detect_captcha_html, ensure_non_empty_translations, find_ascii_ci,
+        is_bing_web_host, is_localhost_url, normalize_base_url, normalize_source_lang,
+        provider_config_fingerprint, push_form_component, resolve_endpoint,
+        resolve_optional_api_key, resolve_optional_endpoint, truncate_body,
     };
-    use rstrans_protocol::config::ProviderConfig;
+    use crate::error::EngineError;
+    use crate::protect::ProtectionStyle;
+    use rstrans_protocol::config::{NetworkConfig, ProviderConfig, ProviderType};
+
+    fn sample_provider_cfg(r#type: ProviderType) -> ProviderConfig {
+        ProviderConfig {
+            id: "test".to_owned(),
+            r#type,
+            enabled: true,
+            mirror: None,
+            base_url: None,
+            model: None,
+            api_key_env: None,
+            api_key: None,
+            rate_limit: None,
+            batch: None,
+            timeout_ms: None,
+        }
+    }
 
     #[test]
     fn normalize_source_lang_handles_blank_and_case_insensitive_auto() {
@@ -647,23 +671,19 @@ mod tests {
 
     #[test]
     fn resolve_optional_endpoint_falls_back_past_whitespace_base_url() {
-        let cfg = ProviderConfig {
-            id: "test".to_owned(),
-            r#type: rstrans_protocol::config::ProviderType::Google,
-            enabled: true,
-            mirror: Some("mirror.example.com".to_owned()),
-            base_url: Some("   ".to_owned()),
-            model: None,
-            api_key_env: None,
-            api_key: None,
-            rate_limit: None,
-            batch: None,
-            timeout_ms: None,
-        };
+        let mut cfg = sample_provider_cfg(ProviderType::Google);
+        cfg.mirror = Some("mirror.example.com".to_owned());
+        cfg.base_url = Some("   ".to_owned());
         assert_eq!(
             resolve_optional_endpoint(&cfg).as_deref(),
             Some("https://mirror.example.com"),
             "whitespace-only base_url must fall back to mirror"
+        );
+        cfg.mirror = Some("  ".to_owned());
+        assert_eq!(resolve_optional_endpoint(&cfg), None);
+        assert_eq!(
+            resolve_endpoint(&cfg, "https://default.example.com"),
+            "https://default.example.com"
         );
     }
 
@@ -690,5 +710,266 @@ mod tests {
             "https://api.example.com/v1/chat/completions?api-version=2024",
             "should not duplicate /chat/completions when query string is present"
         );
+    }
+
+    #[test]
+    fn host_classification_and_base_url_normalization() {
+        for local in [
+            "http://localhost:8080/v1",
+            "https://LOCALHOST./v1",
+            "http://127.0.0.1:11434",
+            "http://127.42.0.1/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            assert!(is_localhost_url(local), "{local:?} should be localhost");
+        }
+        for remote in [
+            "http://127.0.0.1:8080@evil.com/v1",
+            "http://localhost.evil.com/v1",
+            "http://0.0.0.0:8080",
+            "https://api.example.com/v1",
+            "not-a-url",
+            "file:///etc/hosts",
+        ] {
+            assert!(
+                !is_localhost_url(remote),
+                "{remote:?} must not be localhost"
+            );
+        }
+
+        for bing_host in [
+            "https://bing.com",
+            "https://www.bing.com/translator",
+            "https://CN.BING.COM/translator",
+        ] {
+            assert!(
+                is_bing_web_host(bing_host),
+                "{bing_host:?} is bing web host"
+            );
+        }
+        for non_bing in [
+            "https://notbing.com",
+            "https://bing.com.evil.com",
+            "http://127.0.0.1:8080",
+            "bad url",
+        ] {
+            assert!(
+                !is_bing_web_host(non_bing),
+                "{non_bing:?} is not bing web host"
+            );
+        }
+
+        assert_eq!(
+            normalize_base_url("  translate.example.com/// "),
+            "https://translate.example.com"
+        );
+        assert_eq!(
+            normalize_base_url("HTTP://127.0.0.1:8080/"),
+            "HTTP://127.0.0.1:8080"
+        );
+        assert_eq!(
+            normalize_base_url("HTTPS://api.example.com/v1/"),
+            "HTTPS://api.example.com/v1"
+        );
+    }
+
+    #[test]
+    fn provider_config_fingerprint_tracks_connection_fields_and_ignores_non_conn_fields() {
+        let mut cfg = sample_provider_cfg(ProviderType::OpenaiCompatible);
+        cfg.base_url = Some("https://api.example.com/v1/".to_owned());
+        cfg.model = Some("gpt-4o".to_owned());
+        cfg.api_key = Some("sk-1".to_owned());
+        let net = NetworkConfig::default();
+
+        let base_fp = provider_config_fingerprint(&cfg, &net);
+
+        // Trailing slash / whitespace normalization + non-connection fields keep identical fingerprint.
+        let mut same = cfg.clone();
+        same.id = "renamed".to_owned();
+        same.enabled = false;
+        same.base_url = Some("  https://api.example.com/v1  ".to_owned());
+        assert_eq!(provider_config_fingerprint(&same, &net), base_fp);
+
+        // Each connection/auth/timeout field change must alter fingerprint.
+        let mut diff_type = cfg.clone();
+        diff_type.r#type = ProviderType::Google;
+        assert_ne!(provider_config_fingerprint(&diff_type, &net), base_fp);
+
+        let mut diff_model = cfg.clone();
+        diff_model.model = Some("gpt-5".to_owned());
+        assert_ne!(provider_config_fingerprint(&diff_model, &net), base_fp);
+
+        let mut diff_key = cfg.clone();
+        diff_key.api_key = Some("sk-2".to_owned());
+        assert_ne!(provider_config_fingerprint(&diff_key, &net), base_fp);
+
+        let mut diff_timeout = cfg.clone();
+        diff_timeout.timeout_ms = Some(9_999);
+        assert_ne!(provider_config_fingerprint(&diff_timeout, &net), base_fp);
+
+        let mut diff_net = net;
+        diff_net.proxy = Some("http://127.0.0.1:7890".to_owned());
+        assert_ne!(provider_config_fingerprint(&cfg, &diff_net), base_fp);
+    }
+
+    #[test]
+    fn detect_captcha_html_and_classify_http_error_precedence() {
+        assert!(!detect_captcha_html(
+            "  {\"html\":\"<html>captcha</html>\"}"
+        ));
+        assert!(!detect_captcha_html("  [\"<div>unusual traffic</div>\"]"));
+        assert!(!detect_captcha_html(
+            "<html><body><p>Normal page</p></body></html>"
+        ));
+        assert!(!detect_captcha_html(
+            "plain text mentioning captcha and unusual traffic"
+        ));
+        assert!(detect_captcha_html(
+            "redirect to google.com/sorry right now"
+        ));
+        assert!(detect_captcha_html("please visit /sorry/index"));
+        assert!(detect_captcha_html(
+            "<!DOCTYPE html><div>CAPTCHA required</div>"
+        ));
+
+        // 429 with HTML captcha body MUST preserve RateLimited429 + Retry-After!
+        let meta_429 = ResponseMeta {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            is_json: false,
+            retry_after: Some(Duration::from_secs(42)),
+        };
+        let err_429 = classify_http_error(&meta_429, "<html><body>captcha</body></html>");
+        assert!(matches!(
+            err_429,
+            EngineError::RateLimited429 {
+                retry_after: Some(d)
+            } if d == Duration::from_secs(42)
+        ));
+
+        // 503 with HTML captcha -> CaptchaDetected; 503 with JSON -> HttpStatus(503).
+        let meta_503_html = ResponseMeta {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            is_json: false,
+            retry_after: None,
+        };
+        assert!(matches!(
+            classify_http_error(&meta_503_html, "<html>unusual traffic</html>"),
+            EngineError::CaptchaDetected
+        ));
+        let meta_503_json = ResponseMeta {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            is_json: true,
+            retry_after: None,
+        };
+        assert!(matches!(
+            classify_http_error(&meta_503_json, "<html>unusual traffic</html>"),
+            EngineError::HttpStatus { status: 503, .. }
+        ));
+
+        // 200 OnErrorOnly allows HTML captcha body through (for Bing Web auth page).
+        let meta_200 = ResponseMeta {
+            status: StatusCode::OK,
+            is_json: false,
+            retry_after: None,
+        };
+        assert!(
+            check_response(
+                &meta_200,
+                "<html>ShowCaptcha</html>".to_owned(),
+                HtmlCaptchaCheck::OnErrorOnly
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            check_response(
+                &meta_200,
+                "<html>ShowCaptcha</html>".to_owned(),
+                HtmlCaptchaCheck::OnSuccessAndError
+            ),
+            Err(EngineError::CaptchaDetected)
+        ));
+    }
+
+    #[test]
+    fn resolve_api_key_http_client_proxy_and_build_provider_matrix() {
+        let mut cfg = sample_provider_cfg(ProviderType::Google2);
+        cfg.api_key = Some("  direct-key  ".to_owned());
+        assert_eq!(
+            resolve_optional_api_key(&cfg).as_deref(),
+            Some("direct-key")
+        );
+
+        cfg.api_key = Some("   ".to_owned());
+        cfg.api_key_env = Some("CARGO_PKG_NAME".to_owned());
+        assert_eq!(
+            resolve_optional_api_key(&cfg).as_deref(),
+            Some("rstrans-engine")
+        );
+
+        cfg.api_key_env = Some("RSTRANS_NONEXISTENT_TEST_ENV_VAR_999".to_owned());
+        assert_eq!(resolve_optional_api_key(&cfg), None);
+
+        // Invalid proxy fails for remote URL but succeeds for localhost (bypasses proxy).
+        assert!(matches!(
+            build_http_client_for_url("https://example.com", Some("://bad-proxy"), 1_000),
+            Err(EngineError::Config(_))
+        ));
+        assert!(
+            build_http_client_for_url("http://127.0.0.1:8080", Some("://bad-proxy"), 1_000).is_ok()
+        );
+
+        let net = NetworkConfig::default();
+        let g = build_provider(&sample_provider_cfg(ProviderType::Google), &net).expect("google");
+        assert_eq!(g.provider_type(), ProviderType::Google);
+        assert_eq!(g.protection_style(), ProtectionStyle::OpaqueToken);
+        assert_eq!(g.max_items_cap(), Some(1));
+
+        let mut g2_cfg = sample_provider_cfg(ProviderType::Google2);
+        g2_cfg.api_key = Some("test-key".to_owned());
+        let g2 = build_provider(&g2_cfg, &net).expect("google2");
+        assert_eq!(g2.provider_type(), ProviderType::Google2);
+        assert_eq!(g2.protection_style(), ProtectionStyle::HtmlSpan);
+        assert_eq!(g2.max_items_cap(), None);
+
+        let bing_default =
+            build_provider(&sample_provider_cfg(ProviderType::Bing), &net).expect("bing default");
+        assert_eq!(
+            bing_default.protection_style(),
+            ProtectionStyle::OpaqueToken
+        );
+        assert_eq!(bing_default.max_items_cap(), Some(1));
+
+        let mut bing_cn = sample_provider_cfg(ProviderType::Bing);
+        bing_cn.base_url = Some("https://cn.bing.com".to_owned());
+        let bing_web = build_provider(&bing_cn, &net).expect("bing web cn");
+        assert_eq!(bing_web.protection_style(), ProtectionStyle::OpaqueToken);
+
+        let mut bing_proxy = sample_provider_cfg(ProviderType::Bing);
+        bing_proxy.base_url = Some("http://127.0.0.1:9999".to_owned());
+        let bing_edge = build_provider(&bing_proxy, &net).expect("bing edge");
+        assert_eq!(bing_edge.protection_style(), ProtectionStyle::HtmlSpan);
+        assert_eq!(bing_edge.max_items_cap(), None);
+    }
+
+    #[test]
+    fn ascii_ci_helpers_translate_mode_and_non_empty_policy() {
+        assert_eq!(TranslateMode::Standard.as_str(), "standard");
+        assert_eq!(find_ascii_ci("hello", b""), Some(0));
+        assert_eq!(find_ascii_ci("ab", b"abc"), None);
+        assert!(contains_ascii_ci("中文HeLLo世界", b"hello"));
+        assert!(!contains_ascii_ci("中文世界", b"hello"));
+
+        assert!(
+            ensure_non_empty_translations(
+                "p",
+                &["hi", "  "],
+                vec!["你好".to_owned(), " ".to_owned()]
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            ensure_non_empty_translations("p", &["hi"], vec!["   ".to_owned()]),
+            Err(EngineError::InvalidResponse(_))
+        ));
     }
 }

@@ -186,4 +186,101 @@ mod tests {
             Some(Command::CheckConfig)
         ));
     }
+
+    #[test]
+    fn parses_proxy_mode_without_double_dash_and_single_binary() {
+        let single =
+            Cli::try_parse_from(["rstrans-lsp", "proxy", "rust-analyzer"]).expect("single binary");
+        match single.command {
+            Some(Command::Proxy { target }) => {
+                assert_eq!(target, vec![OsString::from("rust-analyzer")]);
+            }
+            other => panic!("expected proxy subcommand, got {other:?}"),
+        }
+
+        let no_sep = Cli::try_parse_from([
+            "rstrans-lsp",
+            "proxy",
+            "clangd",
+            "-j=4",
+            "--log=verbose",
+            "extra",
+        ])
+        .expect("proxy without --");
+        match no_sep.command {
+            Some(Command::Proxy { target }) => {
+                assert_eq!(
+                    target,
+                    vec![
+                        OsString::from("clangd"),
+                        OsString::from("-j=4"),
+                        OsString::from("--log=verbose"),
+                        OsString::from("extra"),
+                    ]
+                );
+            }
+            other => panic!("expected proxy subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_proxy_with_empty_double_dash_target() {
+        let err = Cli::try_parse_from(["rstrans-lsp", "proxy", "--"])
+            .expect_err("proxy -- without backend must fail");
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn rejects_unknown_subcommands_and_unexpected_flags() {
+        assert_eq!(
+            Cli::try_parse_from(["rstrans-lsp", "unknown-cmd"])
+                .expect_err("unknown subcommand")
+                .kind(),
+            clap::error::ErrorKind::InvalidSubcommand
+        );
+        assert_eq!(
+            Cli::try_parse_from(["rstrans-lsp", "--unknown-flag"])
+                .expect_err("unknown top-level flag")
+                .kind(),
+            clap::error::ErrorKind::UnknownArgument
+        );
+        assert_eq!(
+            Cli::try_parse_from(["rstrans-lsp", "check-config", "--config", "a.json"])
+                .expect_err("unexpected flag on check-config")
+                .kind(),
+            clap::error::ErrorKind::UnknownArgument
+        );
+        assert!(Cli::try_parse_from(["rstrans-lsp", "clear-cache", "extra"]).is_err());
+        assert!(Cli::try_parse_from(["rstrans-lsp", "cache-path", "--extra"]).is_err());
+    }
+
+    #[test]
+    fn help_and_version_flags_report_expected_clap_error_kinds() {
+        let help = Cli::try_parse_from(["rstrans-lsp", "--help"]).expect_err("help exits");
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help_text = help.to_string();
+        for sub in ["proxy", "clear-cache", "cache-path", "check-config"] {
+            assert!(
+                help_text.contains(sub),
+                "top-level --help should mention {sub}: {help_text}"
+            );
+        }
+
+        let ver = Cli::try_parse_from(["rstrans-lsp", "--version"]).expect_err("version exits");
+        assert_eq!(ver.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert!(ver.to_string().contains("rstrans-lsp"));
+
+        let proxy_help =
+            Cli::try_parse_from(["rstrans-lsp", "proxy", "--help"]).expect_err("proxy help");
+        assert_eq!(proxy_help.kind(), clap::error::ErrorKind::DisplayHelp);
+
+        let check_help = Cli::try_parse_from(["rstrans-lsp", "check-config", "--help"])
+            .expect_err("check-config help");
+        assert_eq!(check_help.kind(), clap::error::ErrorKind::DisplayHelp);
+    }
+
+    #[test]
+    fn clap_command_definition_passes_debug_assert() {
+        <Cli as clap::CommandFactory>::command().debug_assert();
+    }
 }

@@ -203,4 +203,67 @@ mod tests {
             .await
             .expect("noop put_batch");
     }
+
+    #[test]
+    fn update_len_prefixed_prevents_boundary_collisions_and_handles_long_lang_tags() {
+        let hash_pair = |a: &str, b: &str| {
+            let mut h = blake3::Hasher::new();
+            update_len_prefixed(&mut h, a.as_bytes());
+            update_len_prefixed(&mut h, b.as_bytes());
+            h.finalize()
+        };
+        assert_ne!(hash_pair("ab", "c"), hash_pair("a", "bc"));
+        assert_ne!(hash_pair("", "x"), hash_pair("x", ""));
+
+        // Language tag exceeding the 64-byte stack chunk buffer in update_len_prefixed_lang.
+        let long_upper = format!("  {}_{}  ", "EN".repeat(25), "US".repeat(25));
+        let long_lower = format!("{}-{}", "en".repeat(25), "us".repeat(25));
+        assert_eq!(lang_hash(&long_upper), lang_hash(&long_lower));
+        assert_ne!(lang_hash(&long_lower), lang_hash("en-us"));
+    }
+
+    #[cfg(feature = "test-util")]
+    #[test]
+    fn store_key_and_ref_blake3_hex_match_and_isolate_every_field() {
+        let base = StoreKey {
+            provider_id: "p1".to_owned(),
+            provider_fingerprint: "fp1".to_owned(),
+            text: "hello".to_owned(),
+            source_lang: "en_US".to_owned(),
+            target_lang: "zh_CN".to_owned(),
+            glossary_hash: "g1".to_owned(),
+            mode: TranslateMode::Standard,
+        };
+        assert_eq!(base.blake3_hex(), base.as_ref().blake3_hex());
+
+        let mut same_lang_norm = base.clone();
+        same_lang_norm.source_lang = " en-us ".to_owned();
+        same_lang_norm.target_lang = " ZH-cn ".to_owned();
+        assert_eq!(base.blake3_hex(), same_lang_norm.blake3_hex());
+
+        let mut diff_id = base.clone();
+        diff_id.provider_id = "p2".to_owned();
+        assert_ne!(base.blake3_hex(), diff_id.blake3_hex());
+
+        let mut diff_glossary = base.clone();
+        diff_glossary.glossary_hash = "g2".to_owned();
+        assert_ne!(base.blake3_hex(), diff_glossary.blake3_hex());
+
+        let mut diff_text = base.clone();
+        diff_text.text = "hello!".to_owned();
+        assert_ne!(base.blake3_hex(), diff_text.blake3_hex());
+
+        // Boundary collision check between provider_id and provider_fingerprint.
+        let mut shifted = base.clone();
+        shifted.provider_id = "p1f".to_owned();
+        shifted.provider_fingerprint = "p1".to_owned();
+        assert_ne!(base.blake3_hex(), shifted.blake3_hex());
+    }
+
+    #[tokio::test]
+    async fn noop_store_handles_empty_get_batch() {
+        let store = NoopStore;
+        let hits = store.get_batch(&[]).await.expect("empty noop get_batch");
+        assert_eq!(hits, Vec::<Option<String>>::new());
+    }
 }

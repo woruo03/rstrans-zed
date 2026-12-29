@@ -546,4 +546,139 @@ mod tests {
             "unsupported target language code must return false"
         );
     }
+
+    #[test]
+    fn detects_latin_european_languages_and_extended_scripts() {
+        // Script-based detector maps Latin-script languages (fr/de/es/vi) to "en".
+        assert_eq!(detect_language("Bonjour à tous, ça va très bien"), "en");
+        assert_eq!(detect_language("Überprüfung der Größe für Straßen"), "en");
+        assert_eq!(detect_language("Configuración rápida del sistema"), "en");
+        assert_eq!(detect_language("Xử lý dữ liệu nhanh chóng"), "en");
+
+        // Extended Unicode ranges: Katakana phonetic, Hangul Jamo, Greek Extended, CJK Ext-A.
+        assert_eq!(detect_language("カタカナテスト"), "ja");
+        assert_eq!(
+            detect_language("\u{1100}\u{1161}\u{11A8}\u{3131}\u{314F}"),
+            "ko"
+        );
+        assert_eq!(detect_language("\u{1F00}\u{1F10}\u{1F20}\u{1F30}"), "el");
+        assert_eq!(detect_language("\u{3400}\u{3401}\u{3402}\u{3403}"), "zh");
+        assert_eq!(detect_language("🚀🔥💯 12345 +-*/"), "und");
+    }
+
+    #[test]
+    fn detect_language_threshold_boundaries_for_ja_ko_zh() {
+        // Japanese: (kana + cjk) * 3 > total -> 1 kana + 2 latin (3 not > 3) => en; 2 kana + 2 latin => ja.
+        assert_eq!(detect_language("ab あ"), "en");
+        assert_eq!(detect_language("ab あい"), "ja");
+        // Hangul dominant over single kana -> ko.
+        assert_eq!(detect_language("한국어테스트 あ"), "ko");
+
+        // Korean: hangul * 3 >= total -> 1 hangul + 2 latin => ko; 1 hangul + 3 latin => en.
+        assert_eq!(detect_language("ab 한"), "ko");
+        assert_eq!(detect_language("abc 한"), "en");
+
+        // Chinese: cjk * 10 >= total * 3 -> 3 cjk + 7 latin (30 >= 30) => zh; 2 cjk + 8 latin => en.
+        assert_eq!(detect_language("abcdefg 中文测"), "zh");
+        assert_eq!(detect_language("abcdefgh 中文"), "en");
+    }
+
+    #[test]
+    fn is_target_language_variant_normalization_and_ratio_boundaries() {
+        for tag in [
+            "zh",
+            "zh-CN",
+            "zh_CN",
+            "zh-TW",
+            "zh_TW",
+            "zh-Hans",
+            "zh-Hant",
+            " ZH_HANS ",
+        ] {
+            assert!(
+                is_target_language("检查配置文件是否有效", tag),
+                "Chinese prose should match {tag:?}"
+            );
+        }
+        for tag in ["en", "en-US", "en_GB", "EN"] {
+            assert!(
+                is_target_language("Validate configuration file", tag),
+                "English prose should match {tag:?}"
+            );
+        }
+        assert!(is_target_language("日本語のテスト", "ja-JP"));
+        assert!(is_target_language("한국어 테스트", "ko_KR"));
+        assert!(is_target_language("اردو متن", "ur"));
+        assert!(!is_target_language("Hello", "de"));
+        assert!(!is_target_language("Hello", "es"));
+        assert!(!is_target_language("Hello", "   "));
+
+        // zh requires strict majority (cjk * 2 > total) and zero kana.
+        assert!(!is_target_language("ab 中文", "zh-CN")); // 2 vs 2 tie -> false
+        assert!(is_target_language("ab 中文测", "zh-CN")); // 3 vs 2 -> true
+        assert!(!is_target_language("中文测试あ", "zh-CN")); // any kana -> false
+
+        // ja requires kana > 0 and (kana + cjk) >= 30%.
+        assert!(!is_target_language("汉字测试", "ja")); // 0 kana -> false
+        assert!(is_target_language("abcdefg 漢字あ", "ja")); // 3/10 -> true
+        assert!(!is_target_language("abcdefgh 漢あ", "ja")); // 2/10 -> false
+
+        // en rejects any non-Latin script letter.
+        assert!(!is_target_language("hello мир", "en"));
+        assert!(!is_target_language("hello مرحبا", "en"));
+        assert!(!is_target_language("hello สวัสดี", "en"));
+        assert!(!is_target_language("hello שלום", "en"));
+        assert!(!is_target_language("hello 한", "en"));
+    }
+
+    #[test]
+    fn strip_non_prose_markup_handles_tilde_fences_ftp_doxygen_args_and_fallback() {
+        // Tilde fenced code block excluded so trailing Chinese prose dominates.
+        let tilde_fence = "~~~python\ndef very_long_english_function_name(arg_one, arg_two):\n    return arg_one + arg_two\n~~~\n返回两数之和。";
+        assert_eq!(detect_language(tilde_fence), "zh");
+        assert!(is_target_language(tilde_fence, "zh-CN"));
+
+        // Unclosed fenced code block only -> stripped text empty -> falls back to raw counts!
+        let only_fence = "```rust\nlet x = compute_value();\n```";
+        assert_eq!(detect_language(only_fence), "en");
+
+        // FTP URL and Doxygen tags with comma/bracketed optional params and non-alpha @.
+        let doc = concat!(
+            "@tparam KeyType 键类型\n",
+            "@throws std::runtime_error 当连接失败时抛出\n",
+            "@param [timeout=30] 超时时间\n",
+            "@param item, 目标元素\n",
+            "下载 ftp://files.example.com/very/long/archive.tar.gz @123"
+        );
+        assert_eq!(detect_language(doc), "zh");
+        assert!(is_target_language(doc, "zh-CN"));
+
+        // Mid-word "nothttps://" must not strip as URL; unclosed "{Type\n" must not swallow next line.
+        let edge = "nothttps://abcde\n@param {Unclosed\n中文说明很长一段话";
+        assert_eq!(detect_language(edge), "zh");
+    }
+
+    #[test]
+    fn is_noise_text_edge_cases() {
+        for noise in [
+            "",
+            " \t\r\n ",
+            "0123456789",
+            "---===***",
+            "()[]{}<>",
+            "🚀✨🎉",
+            "┌──┐",
+        ] {
+            assert!(
+                is_noise_text(noise),
+                "{noise:?} should be classified as noise"
+            );
+        }
+        for prose in ["a", "中", "Ж", "é", "123a456", "---你好---"] {
+            assert!(
+                !is_noise_text(prose),
+                "{prose:?} contains letters and is not noise"
+            );
+        }
+    }
 }

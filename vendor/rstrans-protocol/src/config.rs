@@ -789,4 +789,380 @@ mod tests {
         cfg.circuit_breaker.failure_threshold = 0;
         assert!(cfg.validate().is_err(), "failure_threshold=0 rejected");
     }
+
+    fn assert_invalid_config_contains(cfg: &RuntimeConfig, expected_substr: &str, context: &str) {
+        let err = cfg
+            .validate()
+            .expect_err(&format!("{context}: expected validation failure"));
+        let ProtocolError::InvalidConfig(msg) = err;
+        assert!(
+            msg.contains(expected_substr),
+            "{context}: expected error containing {expected_substr:?}, got {msg:?}"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_exact_minimum_and_maximum_numeric_boundaries() {
+        let mut cfg = RuntimeConfig::default();
+        cfg.languages.source = "AUTO".to_owned();
+        cfg.languages.target = "zh-Hans-CN".to_owned();
+        cfg.languages.secondary = "en-US".to_owned();
+        cfg.network.timeout_ms = 1;
+        cfg.network.proxy = Some("http://127.0.0.1:8080".to_owned());
+        cfg.cache.enabled = true;
+        cfg.cache.max_memory_entries = 0;
+        cfg.cache.max_disk_entries = 0;
+        cfg.cache.ttl_days = 1;
+        cfg.extract.max_file_size_bytes = 1024;
+        cfg.circuit_breaker.base_cooldown_secs = 1;
+        cfg.circuit_breaker.captcha_base_cooldown_secs = 1;
+        cfg.circuit_breaker.max_cooldown_secs = 1;
+        cfg.circuit_breaker.failure_threshold = 1;
+        cfg.circuit_breaker.jitter_ratio = 0.0;
+        cfg.glossary.do_not_translate = vec!["Rust".to_owned()];
+        cfg.glossary
+            .terms
+            .insert("lifetime".to_owned(), "生命周期".to_owned());
+        cfg.providers = vec![
+            ProviderConfig {
+                id: "p-google".to_owned(),
+                r#type: super::ProviderType::Google,
+                enabled: true,
+                mirror: Some("translate.google.com".to_owned()),
+                base_url: None,
+                model: None,
+                api_key_env: None,
+                api_key: None,
+                rate_limit: Some(RateLimitConfig {
+                    max_concurrency: 1,
+                    requests_per_sec: f64::MIN_POSITIVE,
+                    burst: 1,
+                }),
+                batch: Some(BatchConfig {
+                    max_items: 1,
+                    max_chars: 1,
+                }),
+                timeout_ms: Some(1),
+            },
+            ProviderConfig {
+                id: "p-openai".to_owned(),
+                r#type: super::ProviderType::OpenaiCompatible,
+                enabled: false,
+                mirror: None,
+                base_url: Some("https://example.invalid/v1".to_owned()),
+                model: Some("test-model".to_owned()),
+                api_key_env: Some("TEST_API_KEY".to_owned()),
+                api_key: None,
+                rate_limit: None,
+                batch: None,
+                timeout_ms: Some(u64::MAX),
+            },
+        ];
+        assert!(
+            cfg.validate().is_ok(),
+            "exact minimum boundaries must validate"
+        );
+
+        // Verify upper/equality bounds too.
+        cfg.languages.source = "AuTo".to_owned();
+        cfg.network.timeout_ms = u64::MAX;
+        cfg.cache.ttl_days = u64::MAX;
+        cfg.extract.max_file_size_bytes = usize::MAX;
+        cfg.circuit_breaker.jitter_ratio = -0.0;
+        assert!(cfg.validate().is_ok(), "jitter_ratio == -0.0 must validate");
+        cfg.circuit_breaker.jitter_ratio = 0.5;
+        cfg.circuit_breaker.base_cooldown_secs = 40;
+        cfg.circuit_breaker.captcha_base_cooldown_secs = 20;
+        cfg.circuit_breaker.max_cooldown_secs = 40;
+        assert!(
+            cfg.validate().is_ok(),
+            "max_cooldown_secs == base_cooldown_secs must validate"
+        );
+        cfg.circuit_breaker.base_cooldown_secs = 20;
+        cfg.circuit_breaker.captcha_base_cooldown_secs = 50;
+        cfg.circuit_breaker.max_cooldown_secs = 50;
+        assert!(
+            cfg.validate().is_ok(),
+            "max_cooldown_secs == captcha_base_cooldown_secs must validate"
+        );
+    }
+
+    #[test]
+    fn validate_language_tag_edge_cases_and_error_messages() {
+        let invalid_common = [
+            ("", "must not be empty"),
+            (" \t\r\n ", "must not be empty"),
+            (" en", "leading or trailing whitespace"),
+            ("en ", "leading or trailing whitespace"),
+            ("\u{00A0}en", "leading or trailing whitespace"),
+            ("en\u{00A0}", "leading or trailing whitespace"),
+            ("en US", "whitespace or control"),
+            ("en\tUS", "whitespace or control"),
+            ("en\nUS", "whitespace or control"),
+            ("en\0US", "whitespace or control"),
+            ("en\x1bUS", "whitespace or control"),
+            ("en\x7fUS", "whitespace or control"),
+        ];
+
+        for (tag, expected_reason) in invalid_common {
+            let mut src = RuntimeConfig::default();
+            src.languages.source = tag.to_owned();
+            assert_invalid_config_contains(&src, "languages.source", "source invalid");
+            assert_invalid_config_contains(&src, expected_reason, "source reason");
+
+            let mut tgt = RuntimeConfig::default();
+            tgt.languages.target = tag.to_owned();
+            assert_invalid_config_contains(&tgt, "languages.target", "target invalid");
+            assert_invalid_config_contains(&tgt, expected_reason, "target reason");
+
+            let mut sec = RuntimeConfig::default();
+            sec.languages.secondary = tag.to_owned();
+            assert_invalid_config_contains(&sec, "languages.secondary", "secondary invalid");
+            assert_invalid_config_contains(&sec, expected_reason, "secondary reason");
+        }
+
+        for auto_variant in ["auto", "AUTO", "AuTo"] {
+            let mut src = RuntimeConfig::default();
+            src.languages.source = auto_variant.to_owned();
+            assert!(
+                src.validate().is_ok(),
+                "source should allow {auto_variant:?}"
+            );
+
+            let mut tgt = RuntimeConfig::default();
+            tgt.languages.target = auto_variant.to_owned();
+            assert_invalid_config_contains(&tgt, "languages.target", "target auto");
+
+            let mut sec = RuntimeConfig::default();
+            sec.languages.secondary = auto_variant.to_owned();
+            assert_invalid_config_contains(&sec, "languages.secondary", "secondary auto");
+        }
+    }
+
+    #[test]
+    fn validate_provider_matrix_including_disabled_providers() {
+        for (bad_id, expected) in [
+            ("", "must not be empty"),
+            ("\t\n ", "must not be empty"),
+            (" lead", "leading or trailing whitespace"),
+            ("trail\n", "leading or trailing whitespace"),
+        ] {
+            let mut cfg = RuntimeConfig::default();
+            cfg.providers[0].id = bad_id.to_owned();
+            assert_invalid_config_contains(&cfg, expected, "bad provider id");
+        }
+
+        // Disabled second provider with duplicate id or invalid sub-configs must still be rejected.
+        let mut dup_disabled = RuntimeConfig::default();
+        let mut second = ProviderConfig::default_google();
+        second.enabled = false;
+        dup_disabled.providers.push(second);
+        assert_invalid_config_contains(&dup_disabled, "duplicate provider id: google", "dup id");
+
+        let mut base = RuntimeConfig::default();
+        let mut disabled = ProviderConfig::default_google();
+        disabled.id = "backup-bing".to_owned();
+        disabled.r#type = super::ProviderType::Bing;
+        disabled.enabled = false;
+        base.providers.push(disabled);
+        assert!(
+            base.validate().is_ok(),
+            "valid disabled provider must be accepted"
+        );
+
+        let mut zero_timeout = base.clone();
+        zero_timeout.providers[1].timeout_ms = Some(0);
+        assert_invalid_config_contains(&zero_timeout, "backup-bing", "disabled timeout provider");
+        assert_invalid_config_contains(&zero_timeout, "timeoutMs", "disabled timeout field");
+
+        for (bad_rl, field) in [
+            (
+                RateLimitConfig {
+                    max_concurrency: 0,
+                    requests_per_sec: 1.0,
+                    burst: 1,
+                },
+                "rateLimit.maxConcurrency",
+            ),
+            (
+                RateLimitConfig {
+                    max_concurrency: 1,
+                    requests_per_sec: -0.0,
+                    burst: 1,
+                },
+                "rateLimit.requestsPerSec",
+            ),
+            (
+                RateLimitConfig {
+                    max_concurrency: 1,
+                    requests_per_sec: f64::NEG_INFINITY,
+                    burst: 1,
+                },
+                "rateLimit.requestsPerSec",
+            ),
+            (
+                RateLimitConfig {
+                    max_concurrency: 1,
+                    requests_per_sec: 1.0,
+                    burst: 0,
+                },
+                "rateLimit.burst",
+            ),
+        ] {
+            let mut cfg = base.clone();
+            cfg.providers[1].rate_limit = Some(bad_rl);
+            assert_invalid_config_contains(&cfg, "backup-bing", "disabled rate limit provider");
+            assert_invalid_config_contains(&cfg, field, "disabled rate limit field");
+        }
+
+        for (bad_batch, field) in [
+            (
+                BatchConfig {
+                    max_items: 0,
+                    max_chars: 1,
+                },
+                "batch.maxItems",
+            ),
+            (
+                BatchConfig {
+                    max_items: 1,
+                    max_chars: 0,
+                },
+                "batch.maxChars",
+            ),
+        ] {
+            let mut cfg = base.clone();
+            cfg.providers[1].batch = Some(bad_batch);
+            assert_invalid_config_contains(&cfg, "backup-bing", "disabled batch provider");
+            assert_invalid_config_contains(&cfg, field, "disabled batch field");
+        }
+    }
+
+    #[test]
+    fn validate_circuit_breaker_and_global_bounds_error_messages() {
+        let mut zero_timeout = RuntimeConfig::default();
+        zero_timeout.network.timeout_ms = 0;
+        assert_invalid_config_contains(&zero_timeout, "network.timeoutMs", "zero network timeout");
+
+        let mut disabled_cache_zero_ttl = RuntimeConfig::default();
+        disabled_cache_zero_ttl.cache.enabled = false;
+        disabled_cache_zero_ttl.cache.ttl_days = 0;
+        assert_invalid_config_contains(
+            &disabled_cache_zero_ttl,
+            "cache.ttlDays",
+            "disabled cache still rejects ttl_days=0",
+        );
+
+        for bad_size in [0_usize, 1, 1023] {
+            let mut cfg = RuntimeConfig::default();
+            cfg.extract.max_file_size_bytes = bad_size;
+            assert_invalid_config_contains(&cfg, "extract.maxFileSizeBytes", "small max file size");
+        }
+
+        for bad_jitter in [
+            -f64::MIN_POSITIVE,
+            0.5 + f64::EPSILON,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NAN,
+        ] {
+            let mut cfg = RuntimeConfig::default();
+            cfg.circuit_breaker.jitter_ratio = bad_jitter;
+            assert_invalid_config_contains(
+                &cfg,
+                "circuitBreaker.jitterRatio",
+                "invalid jitter ratio",
+            );
+        }
+
+        let mut base_gt_max = RuntimeConfig::default();
+        base_gt_max.circuit_breaker.base_cooldown_secs = 80;
+        base_gt_max.circuit_breaker.captcha_base_cooldown_secs = 30;
+        base_gt_max.circuit_breaker.max_cooldown_secs = 79;
+        assert_invalid_config_contains(
+            &base_gt_max,
+            "circuitBreaker.baseCooldownSecs",
+            "max < base",
+        );
+
+        let mut captcha_gt_max = RuntimeConfig::default();
+        captcha_gt_max.circuit_breaker.base_cooldown_secs = 30;
+        captcha_gt_max.circuit_breaker.captcha_base_cooldown_secs = 80;
+        captcha_gt_max.circuit_breaker.max_cooldown_secs = 79;
+        assert_invalid_config_contains(
+            &captcha_gt_max,
+            "circuitBreaker.captchaBaseCooldownSecs",
+            "max < captcha",
+        );
+
+        let mut zero_threshold = RuntimeConfig::default();
+        zero_threshold.circuit_breaker.failure_threshold = 0;
+        assert_invalid_config_contains(
+            &zero_threshold,
+            "circuitBreaker.failureThreshold",
+            "zero failure threshold",
+        );
+    }
+
+    #[test]
+    fn validate_non_adjacent_duplicate_providers_and_bcp47_tags() {
+        let mut cfg = RuntimeConfig {
+            providers: vec![
+                ProviderConfig {
+                    id: "alpha".to_owned(),
+                    r#type: super::ProviderType::Google,
+                    ..ProviderConfig::default_google()
+                },
+                ProviderConfig {
+                    id: "beta".to_owned(),
+                    r#type: super::ProviderType::Bing,
+                    ..ProviderConfig::default_google()
+                },
+                ProviderConfig {
+                    id: "alpha".to_owned(),
+                    r#type: super::ProviderType::Google2,
+                    ..ProviderConfig::default_google()
+                },
+            ],
+            ..RuntimeConfig::default()
+        };
+        assert_invalid_config_contains(
+            &cfg,
+            "duplicate provider id: alpha",
+            "non-adjacent duplicate provider id",
+        );
+
+        // Clean provider list + varied valid BCP-47 language tags.
+        cfg.providers.pop();
+        for (src, tgt, sec) in [
+            ("auto", "zh-Hans-CN", "en-US"),
+            ("sr-Latn-RS", "es-419", "pt_BR"),
+            ("en-GB-oed", "zh-Hant-TW", "ja-JP"),
+        ] {
+            cfg.languages.source = src.to_owned();
+            cfg.languages.target = tgt.to_owned();
+            cfg.languages.secondary = sec.to_owned();
+            assert!(
+                cfg.validate().is_ok(),
+                "valid BCP-47 tags ({src}, {tgt}, {sec}) must pass validation"
+            );
+        }
+
+        // Exact zero-cooldown error messages.
+        let mut zero_base = cfg.clone();
+        zero_base.circuit_breaker.base_cooldown_secs = 0;
+        assert_invalid_config_contains(&zero_base, "circuitBreaker.baseCooldownSecs", "zero base");
+
+        let mut zero_captcha = cfg.clone();
+        zero_captcha.circuit_breaker.captcha_base_cooldown_secs = 0;
+        assert_invalid_config_contains(
+            &zero_captcha,
+            "circuitBreaker.captchaBaseCooldownSecs",
+            "zero captcha",
+        );
+
+        let mut zero_max = cfg;
+        zero_max.circuit_breaker.max_cooldown_secs = 0;
+        assert_invalid_config_contains(&zero_max, "circuitBreaker.maxCooldownSecs", "zero max");
+    }
 }

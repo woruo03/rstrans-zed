@@ -1589,4 +1589,663 @@ fn main() {}
             "unclosed single-line block comment must preserve trailing *"
         );
     }
+
+    #[test]
+    fn blank_star_separator_in_jsdoc_stays_content_and_non_c_blocks_preserve_stars() {
+        // Deliberate behavior: blank `*` lines inside `/** ... */` remain Content for paragraph alignment.
+        let jsdoc = "/**\n * Para one.\n *\n * Para two.\n */";
+        let idx = LineIndex::new(jsdoc);
+        let raw = RawComment {
+            byte_range: 0..jsdoc.len(),
+            start_line: 0,
+            end_line: 4,
+            kind: CommentKind::Block {
+                open: "/**".to_owned(),
+                close: "*/".to_owned(),
+            },
+        };
+        let blocks = merge_comments(vec![raw], jsdoc, &idx);
+        assert_eq!(blocks.len(), 1, "single jsdoc block");
+        assert_eq!(blocks[0].clean_text, "Para one.\n\nPara two.");
+        let expected_roles = [
+            (0, "/**", CommentLineRole::DelimiterOnly),
+            (1, "*", CommentLineRole::Content),
+            (2, "*", CommentLineRole::Content),
+            (3, "*", CommentLineRole::Content),
+            (4, "*/", CommentLineRole::DelimiterOnly),
+        ];
+        assert_eq!(blocks[0].original_lines.len(), expected_roles.len());
+        for (meta, (line, prefix, role)) in blocks[0].original_lines.iter().zip(expected_roles) {
+            assert_eq!(meta.line, line, "line index mismatch");
+            assert_eq!(meta.prefix, prefix, "prefix mismatch on line {line}");
+            assert_eq!(meta.role, role, "role mismatch on line {line}");
+        }
+
+        // Non-C block styles do not strip `*` bullet margins.
+        let non_c_samples = [
+            ("{-\n* item one\n-}", "{-", "-}"),
+            ("#|\n* item one\n|#", "#|", "|#"),
+            ("<#\n* item one\n#>", "<#", "#>"),
+            ("(*\n* item one\n*)", "(*", "*)"),
+            ("--[[\n* item one\n]]", "--[[", "]]"),
+            ("--[==[\n* item one\n]==]", "--[==[", "]==]"),
+            ("#[[\n* item one\n]]", "#[[", "]]"),
+        ];
+        for (src, open, close) in non_c_samples {
+            let s_idx = LineIndex::new(src);
+            let s_raw = RawComment {
+                byte_range: 0..src.len(),
+                start_line: 0,
+                end_line: 2,
+                kind: CommentKind::Block {
+                    open: open.to_owned(),
+                    close: close.to_owned(),
+                },
+            };
+            let out = merge_comments(vec![s_raw], src, &s_idx);
+            assert_eq!(out.len(), 1, "block emitted for {open}..{close}");
+            assert_eq!(
+                out[0].clean_text, "* item one",
+                "{open}..{close} preserves leading * bullet"
+            );
+            assert_eq!(
+                out[0].original_lines[0].role,
+                CommentLineRole::DelimiterOnly
+            );
+            assert_eq!(out[0].original_lines[1].role, CommentLineRole::Content);
+            assert_eq!(
+                out[0].original_lines[2].role,
+                CommentLineRole::DelimiterOnly
+            );
+        }
+    }
+
+    #[test]
+    fn merge_splits_on_gaps_indents_prefixes_and_mixed_adjacency() {
+        assert_eq!(
+            MergeLineComments::default(),
+            MergeLineComments::Enabled,
+            "default merge mode is Enabled"
+        );
+
+        // Blank code line gap splits adjacent full-line comments even when Enabled.
+        let gap_src = "// group one\n\n// group two\n";
+        let gap_idx = LineIndex::new(gap_src);
+        let gap_blocks = merge_comments(
+            vec![
+                raw_line(gap_src, &gap_idx, 0, 0),
+                raw_line(gap_src, &gap_idx, 2, 0),
+            ],
+            gap_src,
+            &gap_idx,
+        );
+        assert_eq!(gap_blocks.len(), 2, "blank code line breaks merge");
+
+        // Tab vs spaces indent mismatch splits.
+        let indent_src = "\t// tabbed\n    // spaced\n";
+        let indent_idx = LineIndex::new(indent_src);
+        let indent_blocks = merge_comments(
+            vec![
+                raw_line(indent_src, &indent_idx, 0, 1),
+                raw_line(indent_src, &indent_idx, 1, 4),
+            ],
+            indent_src,
+            &indent_idx,
+        );
+        assert_eq!(indent_blocks.len(), 2, "tab vs spaces indent splits");
+
+        // Full-line + trailing inline + block + full-line never merge across kinds/placements.
+        let mixed_src = "// full one\nlet x = 1; // inline\n/* block */\n// full two\n";
+        let mixed_idx = LineIndex::new(mixed_src);
+        let block_start = mixed_src.find("/*").expect("block start");
+        let block_end = mixed_src.find("*/").expect("block end") + 2;
+        let mixed_blocks = merge_comments(
+            vec![
+                raw_line(mixed_src, &mixed_idx, 0, 0),
+                raw_line(mixed_src, &mixed_idx, 1, 11),
+                RawComment {
+                    byte_range: block_start..block_end,
+                    start_line: 2,
+                    end_line: 2,
+                    kind: CommentKind::Block {
+                        open: "/*".to_owned(),
+                        close: "*/".to_owned(),
+                    },
+                },
+                raw_line(mixed_src, &mixed_idx, 3, 0),
+            ],
+            mixed_src,
+            &mixed_idx,
+        );
+        let mixed_texts: Vec<&str> = mixed_blocks.iter().map(|b| b.clean_text.as_str()).collect();
+        assert_eq!(
+            mixed_texts,
+            vec!["full one", "inline", "block", "full two"],
+            "mixed full-line, inline, and block stay distinct"
+        );
+    }
+
+    #[test]
+    fn empty_groups_leading_trailing_blanks_and_block_ranges() {
+        // Whitespace-only and decorative-only line groups emit zero blocks.
+        let empty_src = "//   \n// ---===\n//\n";
+        let empty_idx = LineIndex::new(empty_src);
+        let empty_blocks = merge_comments(
+            vec![
+                raw_line(empty_src, &empty_idx, 0, 0),
+                raw_line(empty_src, &empty_idx, 1, 0),
+                raw_line(empty_src, &empty_idx, 2, 0),
+            ],
+            empty_src,
+            &empty_idx,
+        );
+        assert_eq!(
+            empty_blocks,
+            Vec::<CommentBlock>::new(),
+            "pure blank/decorative group produces no block"
+        );
+
+        // Leading/trailing blanks are DelimiterOnly while interior blank paragraph break is Content.
+        let pad_src = "//\n// Para one\n//\n// Para two\n//\n";
+        let pad_idx = LineIndex::new(pad_src);
+        let pad_raws: Vec<RawComment> = (0..5_u32)
+            .map(|line| raw_line(pad_src, &pad_idx, line, 0))
+            .collect();
+        let pad_blocks = merge_comments(pad_raws, pad_src, &pad_idx);
+        assert_eq!(pad_blocks.len(), 1);
+        assert_eq!(pad_blocks[0].clean_text, "Para one\n\nPara two");
+        let roles: Vec<CommentLineRole> = pad_blocks[0]
+            .original_lines
+            .iter()
+            .map(|m| m.role)
+            .collect();
+        assert_eq!(
+            roles,
+            vec![
+                CommentLineRole::DelimiterOnly,
+                CommentLineRole::Content,
+                CommentLineRole::Content,
+                CommentLineRole::Content,
+                CommentLineRole::DelimiterOnly,
+            ],
+            "outer blanks DelimiterOnly, interior paragraph break Content"
+        );
+
+        // Trailing inline block comment excludes preceding code from range; full-line starts at col 0.
+        let inline_blk = "let a = 1; /* note */\n    /* full */\n";
+        let ib_idx = LineIndex::new(inline_blk);
+        let b1_start = inline_blk.find("/* note").expect("b1");
+        let b1_end = b1_start + "/* note */".len();
+        let b2_start = inline_blk.find("/* full").expect("b2");
+        let b2_end = b2_start + "/* full */".len();
+        let ib_blocks = merge_comments(
+            vec![
+                RawComment {
+                    byte_range: b1_start..b1_end,
+                    start_line: 0,
+                    end_line: 0,
+                    kind: CommentKind::Block {
+                        open: "/*".to_owned(),
+                        close: "*/".to_owned(),
+                    },
+                },
+                RawComment {
+                    byte_range: b2_start..b2_end,
+                    start_line: 1,
+                    end_line: 1,
+                    kind: CommentKind::Block {
+                        open: "/*".to_owned(),
+                        close: "*/".to_owned(),
+                    },
+                },
+            ],
+            inline_blk,
+            &ib_idx,
+        );
+        assert_eq!(
+            ib_blocks[0].range.start.character, 11,
+            "inline block range starts at /*"
+        );
+        assert_eq!(
+            ib_blocks[1].range.start.character, 0,
+            "full-line indented block range starts at col 0"
+        );
+    }
+
+    #[test]
+    fn multiple_fences_star_dividers_and_build_block_from_raw_edges() {
+        // Multiple fenced blocks inside one block comment + star divider outside vs inside fence.
+        let src = concat!(
+            "/**\n",
+            " * Intro\n",
+            " * ***\n",
+            " * ```\n",
+            " * ***\n",
+            " * ```\n",
+            " * Middle\n",
+            " * ~~~\n",
+            " * ===\n",
+            " * ~~~\n",
+            " */",
+        );
+        let idx = LineIndex::new(src);
+        let raw = RawComment {
+            byte_range: 0..src.len(),
+            start_line: 0,
+            end_line: 10,
+            kind: CommentKind::Block {
+                open: "/**".to_owned(),
+                close: "*/".to_owned(),
+            },
+        };
+        let blocks = merge_comments(vec![raw], src, &idx);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            blocks[0].clean_text, "Intro\n\n```\n***\n```\nMiddle\n~~~\n===\n~~~",
+            "*** outside fence breaks paragraph while *** and === inside fences stay intact"
+        );
+        assert_eq!(
+            blocks[0].original_lines[2].role,
+            CommentLineRole::DelimiterOnly,
+            "star divider outside fence is DelimiterOnly"
+        );
+        assert_eq!(
+            blocks[0].original_lines[4].role,
+            CommentLineRole::Content,
+            "star divider inside fence stays Content"
+        );
+        assert_eq!(
+            blocks[0].original_lines[8].role,
+            CommentLineRole::Content,
+            "=== inside second tilde fence stays Content"
+        );
+
+        // build_block_from_raw returns None for Block kind and empty/whitespace line bodies,
+        // and handles standalone CR + CRLF line endings cleanly.
+        let block_kind = RawComment {
+            byte_range: 0..src.len(),
+            start_line: 0,
+            end_line: 10,
+            kind: CommentKind::Block {
+                open: "/**".to_owned(),
+                close: "*/".to_owned(),
+            },
+        };
+        assert_eq!(
+            build_block_from_raw(&block_kind, src, &idx),
+            None,
+            "build_block_from_raw ignores Block variant"
+        );
+
+        let cr_raw_src = "// alpha\r// beta\r";
+        let cr_idx = LineIndex::new(cr_raw_src);
+        let cr_raw = RawComment {
+            byte_range: 0..cr_raw_src.len(),
+            start_line: 0,
+            end_line: 1,
+            kind: CommentKind::Line {
+                prefix: "//".to_owned(),
+            },
+        };
+        let cr_block = build_block_from_raw(&cr_raw, cr_raw_src, &cr_idx).expect("CR raw block");
+        assert_eq!(cr_block.clean_text, "alpha beta");
+        assert_eq!(cr_block.original_lines.len(), 2);
+
+        let blank_raw_src = "//   \r\n//\r\n";
+        let blank_idx = LineIndex::new(blank_raw_src);
+        let blank_raw = RawComment {
+            byte_range: 0..blank_raw_src.len(),
+            start_line: 0,
+            end_line: 1,
+            kind: CommentKind::Line {
+                prefix: "//".to_owned(),
+            },
+        };
+        assert_eq!(
+            build_block_from_raw(&blank_raw, blank_raw_src, &blank_idx),
+            None,
+            "whitespace-only raw line block returns None"
+        );
+    }
+
+    #[test]
+    fn fenced_code_blocks_handle_tildes_lengths_info_strings_and_unclosed_lines() {
+        // CommonMark §4.5: 4-tilde fence ignores 3-tilde and 4-backtick lines inside, closes on 5-tilde.
+        // Also tests backtick in tilde info string (valid) vs backtick in backtick info string (not a fence).
+        let tilde_src = concat!(
+            "/// ~~~~sh `ok`\n",
+            "/// ~~~\n",
+            "/// ````\n",
+            "/// ===\n",
+            "/// ~~~~~\n",
+            "/// After tilde.\n",
+        );
+        let t_idx = LineIndex::new(tilde_src);
+        let t_raws: Vec<RawComment> = (0..6_u32)
+            .map(|line| raw_line(tilde_src, &t_idx, line, 0))
+            .collect();
+        let t_blocks = merge_comments(t_raws, tilde_src, &t_idx);
+        assert_eq!(
+            t_blocks[0].clean_text, "~~~~sh `ok`\n~~~\n````\n===\n~~~~~\nAfter tilde.",
+            "tilde fence length/char matching and backtick in tilde info string respected"
+        );
+        assert!(
+            t_blocks[0]
+                .original_lines
+                .iter()
+                .all(|m| m.role == CommentLineRole::Content),
+            "every tilde fence line including decorative === stays Content"
+        );
+
+        // Backtick info string containing backtick is NOT a fence, so following === is decorative.
+        let fake_fence = "/// ```bad`info\n/// ===\n/// prose\n";
+        let ff_idx = LineIndex::new(fake_fence);
+        let ff_raws: Vec<RawComment> = (0..3_u32)
+            .map(|line| raw_line(fake_fence, &ff_idx, line, 0))
+            .collect();
+        let ff_blocks = merge_comments(ff_raws, fake_fence, &ff_idx);
+        assert_eq!(
+            ff_blocks[0].original_lines[1].role,
+            CommentLineRole::DelimiterOnly,
+            "=== outside invalid backtick fence is stripped as decorative"
+        );
+
+        // Closing fence with trailing text does not close fence; unclosed fence protects to EOF.
+        let unclosed_line = "/// ```\n/// ```notclose\n///\n/// ===\n";
+        let ul_idx = LineIndex::new(unclosed_line);
+        let ul_raws: Vec<RawComment> = (0..4_u32)
+            .map(|line| raw_line(unclosed_line, &ul_idx, line, 0))
+            .collect();
+        let ul_blocks = merge_comments(ul_raws, unclosed_line, &ul_idx);
+        assert_eq!(
+            ul_blocks[0].clean_text, "```\n```notclose\n\n===",
+            "closing fence with trailing text does not close; unclosed fence holds to EOF"
+        );
+
+        // Opening fence directly on line 0 of block comment.
+        let head_fence = "/* ```rust\n * {\n * }\n * ```\n */";
+        let hf_idx = LineIndex::new(head_fence);
+        let hf_raw = RawComment {
+            byte_range: 0..head_fence.len(),
+            start_line: 0,
+            end_line: 4,
+            kind: CommentKind::Block {
+                open: "/*".to_owned(),
+                close: "*/".to_owned(),
+            },
+        };
+        let hf_blocks = merge_comments(vec![hf_raw], head_fence, &hf_idx);
+        assert_eq!(hf_blocks[0].clean_text, "```rust\n{\n}\n```");
+        assert_eq!(
+            hf_blocks[0].original_lines[0].role,
+            CommentLineRole::Content
+        );
+        assert_eq!(
+            hf_blocks[0].original_lines[4].role,
+            CommentLineRole::DelimiterOnly
+        );
+    }
+
+    #[test]
+    fn join_paragraphs_handles_structured_lines_headings_lists_and_abbreviations() {
+        let structured = join_paragraphs([
+            "Intro line",
+            "continues here",
+            "\\brief Doxygen backslash tag",
+            "@return Result value",
+            "@123 not a tag",
+            "# Heading 1",
+            "###### Heading 6",
+            "####### Not heading 7",
+            "#NoSpace",
+            "- dash item",
+            "* star item",
+            "+ plus item",
+            "1. ordered dot",
+            "12) ordered paren",
+            "1.nospace",
+        ]);
+        assert_eq!(
+            structured,
+            concat!(
+                "Intro line continues here\n",
+                "\\brief Doxygen backslash tag\n",
+                "@return Result value @123 not a tag\n",
+                "# Heading 1\n",
+                "###### Heading 6 ####### Not heading 7 #NoSpace\n",
+                "- dash item\n",
+                "* star item\n",
+                "+ plus item\n",
+                "1. ordered dot\n",
+                "12) ordered paren 1.nospace",
+            ),
+            "structured line break rules match tags, headings 1..=6, and list items"
+        );
+
+        // Hard breaks on ASCII & CJK punctuation with closing quotes/brackets vs Latin abbreviations.
+        let abbrevs = join_paragraphs([
+            "Use tools (e.g.",
+            "cargo test) and i.e.",
+            "clippy, etc.",
+            "A vs.",
+            "B.",
+            "Finished!\"",
+            "中文句子。）",
+            "Check metrics.",
+            "Next line",
+        ]);
+        assert_eq!(
+            abbrevs,
+            concat!(
+                "Use tools (e.g. cargo test) and i.e. clippy, etc. A vs. B.\n",
+                "Finished!\"\n",
+                "中文句子。）\n",
+                "Check metrics.\n",
+                "Next line",
+            ),
+            "abbreviations soft-wrap while sentence terminators and words like metrics. hard-break"
+        );
+    }
+
+    #[test]
+    fn helpers_eols_and_content_on_open_close_block_lines() {
+        // line_comment_prefix across all supported markers and fallback.
+        for (input, expected) in [
+            ("//// banner", "//"),
+            ("/// doc", "///"),
+            ("//! inner", "//!"),
+            ("// plain", "//"),
+            ("## double hash", "##"),
+            ("# single hash", "#"),
+            ("-- dash", "--"),
+            (";; double semi", ";;"),
+            ("; single semi", ";"),
+            ("%% double pct", "%%"),
+            ("% single pct", "%"),
+            ("unknown", "//"),
+        ] {
+            assert_eq!(
+                line_comment_prefix(input),
+                expected,
+                "line_comment_prefix({input:?})"
+            );
+        }
+
+        // match_long_bracket_open & format_long_bracket_close.
+        assert_eq!(match_long_bracket_open("[["), Some((2, 0)));
+        assert_eq!(match_long_bracket_open("[===[rest"), Some((5, 3)));
+        assert_eq!(match_long_bracket_open("["), None);
+        assert_eq!(match_long_bracket_open("[]"), None);
+        assert_eq!(match_long_bracket_open("[=a["), None);
+        assert_eq!(match_long_bracket_open(""), None);
+        assert_eq!(format_long_bracket_close(0), "]]");
+        assert_eq!(format_long_bracket_close(3), "]===]");
+
+        // block_comment_delimiters fallback and StringSpan::from_byte_range edges.
+        assert_eq!(
+            block_comment_delimiters("plain"),
+            ("/*".to_owned(), "*/".to_owned()),
+            "unknown block text falls back to /*..*/"
+        );
+        let sample = "let s = \"😀hi\";";
+        let s_idx = LineIndex::new(sample);
+        assert_eq!(
+            StringSpan::from_byte_range(0..0, sample, "rust", &s_idx),
+            None,
+            "empty byte range returns None"
+        );
+        assert_eq!(
+            StringSpan::from_byte_range(0..999, sample, "rust", &s_idx),
+            None,
+            "out-of-bounds byte range returns None"
+        );
+        let q_start = sample.find('"').expect("quote");
+        let q_end = sample.rfind('"').expect("end quote") + 1;
+        let span = StringSpan::from_byte_range(q_start..q_end, sample, "rust", &s_idx)
+            .expect("valid StringSpan");
+        assert_eq!(span.content, "😀hi");
+        assert_eq!(span.range.start.character, 8);
+        assert_eq!(span.range.end.character, 14);
+
+        // Content directly on opening and closing lines of a CRLF block comment.
+        let crlf_block = "/* First line\r\n * Middle line\r\n * Last line */";
+        let cb_idx = LineIndex::new(crlf_block);
+        let cb_raw = RawComment {
+            byte_range: 0..crlf_block.len(),
+            start_line: 0,
+            end_line: 2,
+            kind: CommentKind::Block {
+                open: "/*".to_owned(),
+                close: "*/".to_owned(),
+            },
+        };
+        let cb_blocks = merge_comments(vec![cb_raw], crlf_block, &cb_idx);
+        assert_eq!(
+            cb_blocks[0].clean_text, "First line Middle line Last line",
+            "CRLF block with text on open & close lines"
+        );
+        assert!(
+            cb_blocks[0]
+                .original_lines
+                .iter()
+                .all(|m| m.role == CommentLineRole::Content),
+            "all 3 lines carry prose content"
+        );
+    }
+
+    #[test]
+    fn bom_placement_disabled_merge_and_build_block_comment_guards() {
+        // Full-line block comment after line-0 BOM starts at col 1; inline comment after code starts at //.
+        let bom_blk = "\u{FEFF}  /* hello bom */";
+        let block_idx = LineIndex::new(bom_blk);
+        let block_start = bom_blk.find("/*").expect("start");
+        let block_results = merge_comments(
+            vec![RawComment {
+                byte_range: block_start..bom_blk.len(),
+                start_line: 0,
+                end_line: 0,
+                kind: CommentKind::Block {
+                    open: "/*".to_owned(),
+                    close: "*/".to_owned(),
+                },
+            }],
+            bom_blk,
+            &block_idx,
+        );
+        assert_eq!(block_results[0].range.start.character, 1, "after BOM");
+
+        let bom_inline = "\u{FEFF}let x = 1; // note";
+        let inline_idx = LineIndex::new(bom_inline);
+        let inline_start = bom_inline.find("//").expect("start");
+        let inline_results = merge_comments(
+            vec![RawComment {
+                byte_range: inline_start..bom_inline.len(),
+                start_line: 0,
+                end_line: 0,
+                kind: CommentKind::Line {
+                    prefix: "//".to_owned(),
+                },
+            }],
+            bom_inline,
+            &inline_idx,
+        );
+        assert_eq!(
+            inline_results[0].range.start.character, 12,
+            "inline range starts at // after BOM + code"
+        );
+
+        // MergeLineComments::Disabled splits every line comment, omits blank // lines, keeps block whole.
+        let src = "// first\n//\n// second\n/**\n * a\n * b\n */\n";
+        let idx = LineIndex::new(src);
+        let blk_start = src.find("/**").expect("blk");
+        let blk_end = src.find("*/").expect("end") + 2;
+        let disabled = merge_comments_with_options(
+            vec![
+                raw_line(src, &idx, 0, 0),
+                raw_line(src, &idx, 1, 0),
+                raw_line(src, &idx, 2, 0),
+                RawComment {
+                    byte_range: blk_start..blk_end,
+                    start_line: 3,
+                    end_line: 6,
+                    kind: CommentKind::Block {
+                        open: "/**".to_owned(),
+                        close: "*/".to_owned(),
+                    },
+                },
+            ],
+            src,
+            &idx,
+            MergeLineComments::Disabled,
+        );
+        let texts: Vec<&str> = disabled.iter().map(|b| b.clean_text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["first", "second", "a b"],
+            "Disabled mode separates lines, drops empty //, preserves multiline block"
+        );
+
+        // build_block_comment guards: Line kind, whitespace-only block, and OOB range return None.
+        let line_kind = raw_line(src, &idx, 0, 0);
+        assert_eq!(
+            build_block_comment(&line_kind, src, &idx),
+            None,
+            "build_block_comment ignores Line kind"
+        );
+        let ws_block = "/*  \n *  \n */";
+        let ws_idx = LineIndex::new(ws_block);
+        assert_eq!(
+            build_block_comment(
+                &RawComment {
+                    byte_range: 0..ws_block.len(),
+                    start_line: 0,
+                    end_line: 2,
+                    kind: CommentKind::Block {
+                        open: "/*".to_owned(),
+                        close: "*/".to_owned(),
+                    },
+                },
+                ws_block,
+                &ws_idx,
+            ),
+            None,
+            "whitespace-only block comment returns None"
+        );
+
+        // CJK hard break punctuation & capitalized abbreviations at start of line.
+        let cjk_breaks = join_paragraphs([
+            "E.g.",
+            "example one",
+            "I.e.",
+            "detail？",
+            "问题！",
+            "提示：」",
+            "分号；》",
+            "tail",
+        ]);
+        assert_eq!(
+            cjk_breaks, "E.g. example one I.e. detail？\n问题！\n提示：」\n分号；》\ntail",
+            "capitalized E.g./I.e. soft-wrap while CJK terminators with brackets hard-break"
+        );
+    }
 }

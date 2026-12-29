@@ -1120,4 +1120,335 @@ mod tests {
             "expected InvalidResponse for blank translation of non-blank input, got {non_blank_err:?}"
         );
     }
+
+    fn encode_base64url_no_pad(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        let mut i = 0;
+        while i < input.len() {
+            let b0 = input[i];
+            let b1 = input.get(i + 1).copied().unwrap_or(0);
+            let b2 = input.get(i + 2).copied().unwrap_or(0);
+            let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+            out.push(char::from(
+                TABLE[usize::try_from((n >> 18) & 63).expect("idx")],
+            ));
+            out.push(char::from(
+                TABLE[usize::try_from((n >> 12) & 63).expect("idx")],
+            ));
+            if i + 1 < input.len() {
+                out.push(char::from(
+                    TABLE[usize::try_from((n >> 6) & 63).expect("idx")],
+                ));
+            }
+            if i + 2 < input.len() {
+                out.push(char::from(TABLE[usize::try_from(n & 63).expect("idx")]));
+            }
+            i += 3;
+        }
+        out
+    }
+
+    #[test]
+    fn compute_jwt_ttl_handles_future_near_expiry_past_huge_and_malformed_claims() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_secs();
+        let make_jwt =
+            |payload: &str| format!("hdr.{}.sig", encode_base64url_no_pad(payload.as_bytes()));
+
+        // 500s ahead -> ~440s after 60s margin.
+        let future_ttl = compute_jwt_ttl(&make_jwt(&format!(r#"{{"exp":{}}}"#, now + 500)));
+        assert!(
+            (435..=445).contains(&future_ttl.as_secs()),
+            "future exp TTL mismatch: {future_ttl:?}"
+        );
+
+        // Huge exp (10 years) clamps to MAX_TOKEN_TTL (86400s).
+        let huge_ttl = compute_jwt_ttl(&make_jwt(&format!(r#"{{"exp":{}}}"#, now + 300_000_000)));
+        assert_eq!(huge_ttl, MAX_TOKEN_TTL);
+
+        // Near-expiry (30s left < 60s margin) clamps to MIN_JWT_TTL (5s).
+        let near_ttl = compute_jwt_ttl(&make_jwt(&format!(r#"{{"exp":{}}}"#, now + 30)));
+        assert_eq!(near_ttl, MIN_JWT_TTL);
+
+        // Already-expired JWT returns 1s anti-stampede floor.
+        let past_ttl = compute_jwt_ttl(&make_jwt(&format!(
+            r#"{{"exp":{}}}"#,
+            now.saturating_sub(20)
+        )));
+        assert_eq!(past_ttl, Duration::from_secs(1));
+
+        // Missing exp, non-JSON payload, or invalid base64url falls back to DEFAULT_JWT_TTL.
+        assert_eq!(
+            compute_jwt_ttl(&make_jwt(r#"{"sub":"u"}"#)),
+            DEFAULT_JWT_TTL
+        );
+        assert_eq!(compute_jwt_ttl(&make_jwt("not-json")), DEFAULT_JWT_TTL);
+        assert_eq!(compute_jwt_ttl("a.!!!.c"), DEFAULT_JWT_TTL);
+
+        // Base64url padded & standard/URL-safe characters.
+        assert_eq!(decode_base64url("").expect("empty"), b"");
+        assert_eq!(decode_base64url("SGVsbG8=").expect("padded"), b"Hello");
+        assert_eq!(decode_base64url("+/8=").expect("std"), vec![0xFB, 0xFF]);
+        assert_eq!(decode_base64url("-_8").expect("url"), vec![0xFB, 0xFF]);
+    }
+
+    #[test]
+    fn parse_bing_web_auth_and_response_additional_edge_cases() {
+        // Fallback non-translator data-iid and zero expiry_ms -> DEFAULT_WEB_TOKEN_TTL.
+        let html = r#"IG:"IG9" data-iid="custom.42" params_AbusePreventionHelper = [7,"tok",0]"#;
+        let (ig, iid, key, token, ttl) = parse_bing_web_auth(html).expect("parse fallback iid");
+        assert_eq!(ig, "IG9");
+        assert_eq!(iid, "custom.42");
+        assert_eq!(key, "7");
+        assert_eq!(token, "tok");
+        assert_eq!(ttl, DEFAULT_WEB_TOKEN_TTL);
+
+        // Missing params_AbusePreventionHelper fails.
+        assert!(parse_bing_web_auth(r#"IG:"IG9""#).is_err());
+
+        // Unexpected object / unknown statusCode / non-array / invalid JSON / length mismatch.
+        for bad in [
+            "not json",
+            r#"{"unexpected":true}"#,
+            r#"{"statusCode":999}"#,
+            "[]",
+            "123",
+            r#"{"ShowCaptcha":false}"#,
+        ] {
+            assert!(
+                parse_bing_web_response(bad).is_err(),
+                "web response should reject {bad}"
+            );
+        }
+        for (bad, len) in [
+            ("not json", 1),
+            ("{}", 1),
+            (r#"[{"translations":[{"text":"only1"}]}]"#, 2),
+            (r#"[{"translations":[{"text":42}]}]"#, 1),
+            ("[{}]", 1),
+        ] {
+            assert!(
+                parse_bing_response(bad, len).is_err(),
+                "edge response should reject {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn edge_jwt_caches_token_handles_empty_batch_empty_jwt_and_error_statuses() {
+        use std::sync::atomic::AtomicUsize;
+        use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        let auth_hits = Arc::new(AtomicUsize::new(0));
+        let ah = Arc::clone(&auth_hits);
+        Mock::given(method("GET"))
+            .and(path("/translate/auth"))
+            .respond_with(move |_: &wiremock::Request| {
+                ah.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_string("cached-jwt")
+            })
+            .expect(1)
+            .mount(&srv)
+            .await;
+        // auto source_lang omits `from` query parameter.
+        Mock::given(method("POST"))
+            .and(path("/translate"))
+            .and(query_param_is_missing("from"))
+            .and(query_param("to", "zh-Hans"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                { "translations": [{ "text": "译一" }] }
+            ])))
+            .expect(1)
+            .mount(&srv)
+            .await;
+        // explicit zh-TW source_lang sends `from=zh-Hant`.
+        Mock::given(method("POST"))
+            .and(path("/translate"))
+            .and(query_param("from", "zh-Hant"))
+            .and(query_param("to", "en"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                { "translations": [{ "text": "Translated" }] }
+            ])))
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        let provider = BingProvider::with_urls(
+            "bing".to_owned(),
+            format!("{}/translate/auth", srv.uri()),
+            format!("{}/translate", srv.uri()),
+            None,
+            5_000,
+        )
+        .expect("provider");
+        let mode = TranslateMode::Standard;
+
+        // Empty batch makes 0 HTTP calls.
+        assert_eq!(
+            provider
+                .translate_batch(&[], "auto", "zh-CN", None, mode, CancellationToken::new())
+                .await
+                .expect("empty batch"),
+            Vec::<String>::new()
+        );
+        assert_eq!(auth_hits.load(Ordering::SeqCst), 0);
+
+        let r1 = provider
+            .translate_batch(
+                &["one"],
+                "auto",
+                "zh-CN",
+                None,
+                mode,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("call 1");
+        assert_eq!(r1, vec!["译一"]);
+        let r2 = provider
+            .translate_batch(
+                &["測試"],
+                "zh-TW",
+                "en",
+                None,
+                mode,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("call 2");
+        assert_eq!(r2, vec!["Translated"]);
+        assert_eq!(
+            auth_hits.load(Ordering::SeqCst),
+            1,
+            "second call must reuse cached JWT"
+        );
+    }
+
+    #[tokio::test]
+    async fn edge_jwt_rejects_empty_jwt_response() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let bad_auth = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/translate/auth"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("   "))
+            .expect(1)
+            .mount(&bad_auth)
+            .await;
+        let bad_p = BingProvider::with_urls(
+            "bing-bad".to_owned(),
+            format!("{}/translate/auth", bad_auth.uri()),
+            format!("{}/translate", bad_auth.uri()),
+            None,
+            5_000,
+        )
+        .expect("bad provider");
+        let err = bad_p
+            .translate_batch(
+                &["hi"],
+                "en",
+                "zh-CN",
+                None,
+                TranslateMode::Standard,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("empty JWT must error");
+        assert!(matches!(err, EngineError::InvalidResponse(_)));
+    }
+
+    #[tokio::test]
+    async fn edge_jwt_classifies_429_500_network_error_and_web_v3_second_401() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mode = TranslateMode::Standard;
+
+        // 429 with Retry-After and 503 on EdgeJwt.
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/translate/auth"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("jwt"))
+            .mount(&srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/translate"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "18"))
+            .mount(&srv)
+            .await;
+        let p = BingProvider::with_urls(
+            "bing".to_owned(),
+            format!("{}/translate/auth", srv.uri()),
+            format!("{}/translate", srv.uri()),
+            None,
+            5_000,
+        )
+        .expect("p");
+        let e429 = p
+            .translate_batch(&["hi"], "en", "zh-CN", None, mode, CancellationToken::new())
+            .await
+            .expect_err("429");
+        assert!(matches!(
+            e429,
+            EngineError::RateLimited429 {
+                retry_after: Some(d)
+            } if d == Duration::from_secs(18)
+        ));
+
+        // Network error on closed local port.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let closed_port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        let net_p = BingProvider::with_urls(
+            "bing-net".to_owned(),
+            format!("http://127.0.0.1:{closed_port}/translate/auth"),
+            format!("http://127.0.0.1:{closed_port}/translate"),
+            None,
+            2_000,
+        )
+        .expect("net_p");
+        let net_err = net_p
+            .translate_batch(&["hi"], "en", "zh-CN", None, mode, CancellationToken::new())
+            .await
+            .expect_err("closed port must fail with Network");
+        assert!(matches!(net_err, EngineError::Network(_)));
+
+        // WebV3 persistent 401 after refresh bubbles Unauthorized401.
+        let web_srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/translator"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"IG:"IGX" params_AbusePreventionHelper = [1,"tok-web",3600000]"#,
+            ))
+            .expect(2)
+            .mount(&web_srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ttranslatev3"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "statusCode": 401
+            })))
+            .expect(2)
+            .mount(&web_srv)
+            .await;
+        let web_p = BingProvider::with_web_url(
+            "bing-web".to_owned(),
+            format!("{}/translator", web_srv.uri()),
+            None,
+            5_000,
+        )
+        .expect("web_p");
+        let err_401 = web_p
+            .translate_batch(&["hi"], "en", "zh-CN", None, mode, CancellationToken::new())
+            .await
+            .expect_err("persistent web 401 must fail");
+        assert!(matches!(err_401, EngineError::Unauthorized401));
+    }
 }

@@ -594,6 +594,412 @@ mod markdown_split {
         assert_eq!(match_html_code_span("<code></code>", 0), Some(13));
         assert_eq!(match_html_code_span("<code></cod>", 0), None);
     }
+
+    #[test]
+    fn atx_headings_levels_and_clangd_heading_translate_vs_keep_verbatim() {
+        let md = concat!(
+            "# H1 title\n",
+            "## See [the guide](https://example.com/guide)\n",
+            "### function `epoll_wait`\n",
+            "#### H4 detail\n",
+            "##### H5 detail\n",
+            "###### H6 detail\n",
+            "## function `non_h3`"
+        );
+        let kept = split_hover_markdown(md, ClangdHeadingMode::KeepVerbatim);
+        assert!(
+            kept.iter().any(
+                |s| matches!(s, HoverSegment::Verbatim(v) if v == "### function `epoll_wait`")
+            ),
+            "KeepVerbatim must leave clangd H3 signature untouched"
+        );
+        assert_eq!(
+            prose_texts(&kept),
+            vec![
+                "H1 title",
+                "See [the guide](`LNK0`)",
+                "H4 detail",
+                "H5 detail",
+                "H6 detail",
+                "function `non_h3`",
+            ]
+        );
+
+        let translated = split_hover_markdown(md, ClangdHeadingMode::Translate);
+        assert!(
+            translated.iter().any(|s| matches!(
+                s,
+                HoverSegment::Prose { prefix, sentences, .. }
+                    if prefix == "### " && sentences == &["function `epoll_wait`"]
+            )),
+            "Translate mode must emit clangd H3 heading as prose"
+        );
+
+        for heading in [
+            "### instance-method `Foo::bar`",
+            "### static-method `Foo::baz`",
+            "### method `run`",
+            "### class `Socket`",
+            "### struct `Packet`",
+            "### enum `Status`",
+            "### variable `global_cnt`",
+            "### field `len`",
+            "### macro `MAX_LEN`",
+            "### namespace `net`",
+            "### type-alias `ByteVec`",
+        ] {
+            assert!(
+                is_clangd_signature_heading(heading),
+                "expected clangd prefix match for {heading}"
+            );
+        }
+        assert!(!is_clangd_signature_heading("## function `foo`"));
+    }
+
+    #[test]
+    fn setext_h1_vs_standalone_equals_and_horizontal_rules() {
+        let standalone = "===\n\nRegular body.";
+        let segs = split_hover_markdown(standalone, ClangdHeadingMode::KeepVerbatim);
+        assert_eq!(
+            prose_texts(&segs),
+            vec!["===", "Regular body."],
+            "standalone `===` with no preceding prose is not a setext underline"
+        );
+
+        for hr in ["---", "***", "___", "- - -", "*  *  *", "_____"] {
+            assert!(is_horizontal_rule(hr), "expected HR for {hr:?}");
+        }
+        for not_hr in ["", "--", "**", "__", "---a", "-*-", "a---"] {
+            assert!(!is_horizontal_rule(not_hr), "unexpected HR for {not_hr:?}");
+        }
+
+        let setext_h2 = "Section Title\n---\nBody line.";
+        let h2_segs = split_hover_markdown(setext_h2, ClangdHeadingMode::KeepVerbatim);
+        assert_eq!(prose_texts(&h2_segs), vec!["Section Title", "Body line."]);
+        assert!(
+            h2_segs
+                .iter()
+                .any(|s| matches!(s, HoverSegment::Verbatim(v) if v == "---"))
+        );
+    }
+
+    #[test]
+    fn deeply_nested_blockquotes_with_lists_empty_headings_and_tilde_fences() {
+        let md = concat!(
+            "> Outer start.\n",
+            "> > Middle start.\n",
+            "> > > Deepest note.\n",
+            "> > Back to middle.\n",
+            "> ###\n",
+            "> ~~~py\n",
+            "> def f(): pass\n",
+            "> ~~~\n",
+            "> 1. First quoted item\n",
+            "> 2. Second quoted item\n",
+            "> Outer end."
+        );
+        let segs = split_hover_markdown(md, ClangdHeadingMode::KeepVerbatim);
+        let prose: Vec<(&str, Vec<&str>)> = segs
+            .iter()
+            .filter_map(|s| match s {
+                HoverSegment::Prose {
+                    prefix, sentences, ..
+                } => Some((
+                    prefix.as_str(),
+                    sentences.iter().map(String::as_str).collect(),
+                )),
+                HoverSegment::Verbatim(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            prose,
+            vec![
+                ("> ", vec!["Outer start."]),
+                ("> > ", vec!["Middle start."]),
+                ("> > > ", vec!["Deepest note."]),
+                ("> > ", vec!["Back to middle."]),
+                ("> 1. ", vec!["First quoted item"]),
+                ("> 2. ", vec!["Second quoted item"]),
+                ("> ", vec!["Outer end."]),
+            ]
+        );
+        let verbatims: Vec<&str> = segs
+            .iter()
+            .filter_map(|s| match s {
+                HoverSegment::Verbatim(v) => Some(v.as_str()),
+                HoverSegment::Prose { .. } => None,
+            })
+            .collect();
+        assert_eq!(verbatims, vec!["> ###", "> ~~~py\n> def f(): pass\n> ~~~"]);
+    }
+
+    #[test]
+    fn gfm_table_alignments_escaped_pipes_and_non_table_pipes() {
+        let md = concat!(
+            "| Left | Center | Right |\n",
+            "| :--- | :---: | ---: |\n",
+            "| `a \\| b` | val | 42 |\n\n",
+            "Use `a | b` for bitwise OR.\n",
+            "Second line without separator."
+        );
+        let segs = split_hover_markdown(md, ClangdHeadingMode::KeepVerbatim);
+        assert_eq!(segs.len(), 2);
+        assert!(matches!(
+            &segs[0],
+            HoverSegment::Verbatim(v)
+                if v == "| Left | Center | Right |\n| :--- | :---: | ---: |\n| `a \\| b` | val | 42 |"
+        ));
+        assert_eq!(
+            prose_texts(&segs),
+            vec!["Use `a | b` for bitwise OR. Second line without separator."]
+        );
+
+        assert!(is_gfm_table_separator(":--- | :---: | ---:"));
+        assert!(!is_gfm_table_separator("---"));
+        assert!(!is_gfm_table_separator("| --a-- | --- |"));
+        assert!(!is_gfm_table_separator("| | --- |"));
+        assert!(!is_gfm_table_separator("foo | bar"));
+    }
+
+    #[test]
+    fn nested_ordered_and_unordered_lists_with_soft_wrap_and_indented_code() {
+        let md = concat!(
+            "- First item\n",
+            "  wrapped onto next line.\n",
+            "  * Nested star child.\n",
+            "    + Deep plus child.\n\n",
+            "    - Indented list after blank line.\n\n",
+            "1. Ordered dot item.\n",
+            "10) Ordered paren item.\n\n",
+            "\tlet tabbed_code = 1;"
+        );
+        let segs = split_hover_markdown(md, ClangdHeadingMode::KeepVerbatim);
+        let prose: Vec<(&str, Vec<&str>)> = segs
+            .iter()
+            .filter_map(|s| match s {
+                HoverSegment::Prose {
+                    prefix, sentences, ..
+                } => Some((
+                    prefix.as_str(),
+                    sentences.iter().map(String::as_str).collect(),
+                )),
+                HoverSegment::Verbatim(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            prose,
+            vec![
+                ("- ", vec!["First item wrapped onto next line."]),
+                ("  * ", vec!["Nested star child."]),
+                ("    + ", vec!["Deep plus child."]),
+                ("    - ", vec!["Indented list after blank line."]),
+                ("1. ", vec!["Ordered dot item."]),
+                ("10) ", vec!["Ordered paren item."]),
+            ]
+        );
+        assert!(
+            segs.iter()
+                .any(|s| matches!(s, HoverSegment::Verbatim(v) if v == "\tlet tabbed_code = 1;"))
+        );
+    }
+
+    #[test]
+    fn fenced_code_blocks_variable_lengths_tildes_and_unclosed_to_eof() {
+        let md = concat!(
+            "````rust,no_run\n",
+            "```\n",
+            "inner triple ticks\n",
+            "```\n",
+            "````\n\n",
+            "~~~~md\n",
+            "~~~\n",
+            "```rs\n",
+            "let x = 1;\n",
+            "```\n",
+            "~~~~\n\n",
+            "Between fences.\n\n",
+            "~~~sh\n",
+            "echo unclosed to eof"
+        );
+        let segs = split_hover_markdown(md, ClangdHeadingMode::KeepVerbatim);
+        assert_eq!(prose_texts(&segs), vec!["Between fences."]);
+        let verbatims: Vec<&str> = segs
+            .iter()
+            .filter_map(|s| match s {
+                HoverSegment::Verbatim(v) => Some(v.as_str()),
+                HoverSegment::Prose { .. } => None,
+            })
+            .collect();
+        assert_eq!(verbatims.len(), 3);
+        assert!(verbatims[0].contains("inner triple ticks"));
+        assert!(verbatims[1].contains("let x = 1;"));
+        assert_eq!(verbatims[2], "~~~sh\necho unclosed to eof");
+    }
+
+    #[test]
+    fn doxygen_bare_tags_jsdoc_types_directions_and_backslash_variants() {
+        let md = concat!(
+            "@deprecated\n",
+            "@param[in,out] buf Output buffer.\n",
+            "@tparam T Element type.\n",
+            "@throws std::bad_alloc When memory is exhausted.\n",
+            "@param {number} count Number of entries.\n",
+            "\\brief Short summary.\n",
+            "\\\\return Computed result."
+        );
+        let segs = split_hover_markdown(md, ClangdHeadingMode::KeepVerbatim);
+        assert!(
+            segs.iter()
+                .any(|s| matches!(s, HoverSegment::Verbatim(v) if v == "@deprecated")),
+            "bare Doxygen tag with empty body must stay Verbatim"
+        );
+        let prose: Vec<(&str, Vec<&str>)> = segs
+            .iter()
+            .filter_map(|s| match s {
+                HoverSegment::Prose {
+                    prefix, sentences, ..
+                } => Some((
+                    prefix.as_str(),
+                    sentences.iter().map(String::as_str).collect(),
+                )),
+                HoverSegment::Verbatim(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            prose,
+            vec![
+                ("@param[in,out] buf ", vec!["Output buffer."]),
+                ("@tparam T ", vec!["Element type."]),
+                ("@throws std::bad_alloc ", vec!["When memory is exhausted."]),
+                ("@param {number} count ", vec!["Number of entries."]),
+                ("\\brief ", vec!["Short summary."]),
+                ("\\\\return ", vec!["Computed result."]),
+            ]
+        );
+    }
+
+    #[test]
+    fn marked_string_and_markup_content_extraction_and_patching() {
+        // Plain MarkedString string borrows without allocation and patches to MarkupContent.
+        let mut plain_str = json!({ "contents": "Plain string hover." });
+        assert!(matches!(
+            extract_hover_markdown(&plain_str),
+            Some(Cow::Borrowed("Plain string hover."))
+        ));
+        assert!(set_hover_markdown(&mut plain_str, "已翻译".to_owned()));
+        assert_eq!(
+            plain_str["contents"],
+            json!({ "kind": "markdown", "value": "已翻译" })
+        );
+
+        // 4 inner backticks require a 5-backtick dynamic fence.
+        let quad = json!({ "contents": { "language": "md", "value": "````\ninner\n````" } });
+        assert_eq!(
+            extract_hover_markdown(&quad).as_deref(),
+            Some("`````md\n````\ninner\n````\n`````")
+        );
+
+        // Array with object-without-language, null/number ignored, and set_hover_markdown rewrite.
+        let mut mixed_arr = json!({
+            "contents": [null, 42, { "value": "Object prose." }, "String prose."]
+        });
+        assert_eq!(
+            extract_hover_markdown(&mixed_arr).as_deref(),
+            Some("Object prose.\n\nString prose.")
+        );
+        assert!(set_hover_markdown(&mut mixed_arr, "合并译文".to_owned()));
+        assert_eq!(
+            mixed_arr["contents"],
+            json!({ "kind": "markdown", "value": "合并译文" })
+        );
+
+        // All-empty array and non-string/object/array contents return None / false.
+        assert!(extract_hover_markdown(&json!({ "contents": ["", { "value": "" }] })).is_none());
+        assert!(extract_hover_markdown(&json!({ "contents": null })).is_none());
+        let mut missing = json!({});
+        assert!(!set_hover_markdown(&mut missing, "x".to_owned()));
+        let mut num_contents = json!({ "contents": 123 });
+        assert!(!set_hover_markdown(&mut num_contents, "x".to_owned()));
+    }
+
+    #[test]
+    fn reassemble_hover_markdown_unchanged_skipped_cjk_join_and_sentence_splitting() {
+        let md = "See [docs](https://example.com). Second sentence.";
+        let segs = split_hover_markdown(md, ClangdHeadingMode::KeepVerbatim);
+        assert_eq!(
+            prose_texts(&segs),
+            vec!["See [docs](`LNK0`). Second sentence."]
+        );
+
+        // All skipped, empty, identical, or missing items -> None.
+        let mut skipped = batch_item("译文");
+        skipped.skipped = true;
+        assert!(
+            reassemble_hover_markdown(md, &segs, &[skipped.clone(), skipped.clone()]).is_none()
+        );
+        assert!(
+            reassemble_hover_markdown(md, &segs, &[batch_item(""), batch_item("  ")]).is_none()
+        );
+        assert!(
+            reassemble_hover_markdown(
+                md,
+                &segs,
+                &[
+                    batch_item("See [docs](`LNK0`)."),
+                    batch_item("Second sentence.")
+                ]
+            )
+            .is_none()
+        );
+        assert!(reassemble_hover_markdown(md, &segs, &[]).is_none());
+
+        // Placeholder-only sentence staying unchanged returns None.
+        let sym_only = "[`Arc`](https://example.com/Arc)";
+        let sym_segs = split_hover_markdown(sym_only, ClangdHeadingMode::KeepVerbatim);
+        assert!(reassemble_hover_markdown(sym_only, &sym_segs, &[batch_item("`SYM0`")]).is_none());
+
+        // Partial translation: first translated (CJK punct -> no join space), second skipped.
+        let partial =
+            reassemble_hover_markdown(md, &segs, &[batch_item("参见 [文档](`LNK0`)。"), skipped])
+                .expect("partial translation");
+        assert_eq!(
+            partial,
+            "参见 [文档](https://example.com)。Second sentence."
+        );
+
+        // ASCII sentences join with a space.
+        let ascii = reassemble_hover_markdown(
+            md,
+            &segs,
+            &[
+                batch_item("Read [guide](`LNK0`)."),
+                batch_item("Another line."),
+            ],
+        )
+        .expect("ascii reassemble");
+        assert_eq!(ascii, "Read [guide](https://example.com). Another line.");
+
+        // Short simple 2-sentence prose without links stays single chunk; >=3 code spans or >200B splits.
+        assert_eq!(
+            split_sentences_for_translation(
+                "First short. Second short.".to_owned(),
+                LinkPresence::None
+            ),
+            vec!["First short. Second short."]
+        );
+        assert_eq!(
+            split_sentences_for_translation(
+                "Uses `a`, `b`, and `c`. Next line.".to_owned(),
+                LinkPresence::None
+            ),
+            vec!["Uses `a`, `b`, and `c`.", "Next line."]
+        );
+        let long_para = format!("{} First. Second.", "a".repeat(200));
+        assert_eq!(
+            split_sentences_for_translation(long_para, LinkPresence::None).len(),
+            2
+        );
+    }
 }
 
 mod link_masking {
@@ -1194,6 +1600,263 @@ mod link_masking {
         assert!(matches!(
             restore_markdown_links(untouched, &targets),
             Cow::Borrowed(s) if s == untouched
+        ));
+    }
+
+    #[test]
+    fn inline_links_escaped_parens_empty_multiline_and_unclosed_dests() {
+        let (escaped, esc_targets) = mask_markdown_links(
+            r"See [guide](https://example.com/fn\(a\)) and [deep](https://example.com/a(b(c))).",
+        );
+        assert_eq!(escaped, "See [guide](`LNK0`) and [deep](`LNK1`).");
+        assert_eq!(
+            esc_targets,
+            vec![
+                MaskedLink::Target {
+                    label: "guide".to_owned(),
+                    target: r"https://example.com/fn\(a\)".to_owned(),
+                },
+                MaskedLink::Target {
+                    label: "deep".to_owned(),
+                    target: "https://example.com/a(b(c))".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(
+            restore_markdown_links("参见 [指南](`LNK0`) 和 [深层](`LNK1`)。", &esc_targets),
+            r"参见 [指南](https://example.com/fn\(a\)) 和 [深层](https://example.com/a(b(c)))。"
+        );
+
+        // Empty destination, multiline destination, and unclosed destination are left verbatim.
+        for literal in [
+            "Empty [label]() stays literal.",
+            "Split [label](https://a\nb) stays literal.",
+            "Unclosed [label](https://example.com/open stays literal.",
+        ] {
+            let (masked, targets) = mask_markdown_links(literal);
+            assert!(
+                matches!(masked, Cow::Borrowed(s) if s == literal),
+                "unexpectedly masked: {literal:?} -> {masked:?}"
+            );
+            assert_eq!(targets, Vec::<MaskedLink>::new());
+        }
+    }
+
+    #[test]
+    fn reference_links_collapsed_full_case_folding_and_definitions() {
+        let md = concat!(
+            "Read [the guide][], [click here][MY   DOC], [`Vec`][], [`Internal`][], and [see mod].\n",
+            "Empty [][my doc] and [] stay literal.\n\n",
+            "[the guide]: https://example.com/guide 'Single Title'\n",
+            "[my doc]: https://example.com/first (Paren Title)\n",
+            "[my doc]: https://example.com/duplicate-ignored\n",
+            "[`Vec`]: https://doc.rust-lang.org/std/vec/struct.Vec.html\n",
+            "[`Internal`]: crate::internal::Item\n",
+            "[see mod]: crate::mod_a\n\n",
+            "```md\n",
+            "[in_fence]: https://example.com/ignored\n",
+            "```\n\n",
+            "~~~md\n",
+            "[in_tilde]: https://example.com/ignored\n",
+            "~~~"
+        );
+        let defs = collect_ref_link_defs(md);
+        assert_eq!(
+            defs.get("my doc").map(String::as_str),
+            Some("https://example.com/first"),
+            "duplicate ref definitions must keep the first definition"
+        );
+        assert!(!defs.contains_key("in_fence"));
+        assert!(!defs.contains_key("in_tilde"));
+
+        let line = "Read [the guide][], [click here][MY   DOC], [`Vec`][], [`Internal`][], and [see mod]. Empty [] and [][unknown] stay; [][my doc] resolves shortcut.";
+        let (masked, targets) = mask_markdown_links_with_refs(line, &defs);
+        assert_eq!(
+            masked,
+            "Read [the guide](`LNK0`), [click here](`LNK1`), `SYM2`, `SYM3`, and [see mod]. Empty [] and [][unknown] stay; [][my doc](`LNK4`) resolves shortcut."
+        );
+        assert_eq!(
+            targets[0],
+            MaskedLink::Target {
+                label: "the guide".to_owned(),
+                target: "https://example.com/guide".to_owned(),
+            }
+        );
+        assert_eq!(
+            targets[1],
+            MaskedLink::Target {
+                label: "click here".to_owned(),
+                target: "https://example.com/first".to_owned(),
+            }
+        );
+        assert_eq!(
+            targets[2],
+            MaskedLink::Full(
+                "[`Vec`](https://doc.rust-lang.org/std/vec/struct.Vec.html)".to_owned()
+            )
+        );
+        assert_eq!(targets[3], MaskedLink::Full("[`Internal`][]".to_owned()));
+
+        // parse_ref_link_def edge cases & resolvable destination schemes.
+        assert_eq!(parse_ref_link_def("[]: https://example.com"), None);
+        assert_eq!(parse_ref_link_def("[a]: <>"), None);
+        assert_eq!(parse_ref_link_def("[a]: <x<y.html>"), None);
+        assert_eq!(parse_ref_link_def("[a]: https://example.com extra"), None);
+        assert_eq!(
+            parse_ref_link_def("[a]: https://example.com \"bad \"quote\"\""),
+            None
+        );
+        assert_eq!(
+            parse_ref_link_def("[a]: https://example.com (bad (p))"),
+            None
+        );
+        for dest in [
+            "http://example.com",
+            "mailto:dev@example.com",
+            "/abs/path",
+            "#section",
+            "./rel/page",
+            "../parent/page",
+            "index.HTML",
+        ] {
+            assert!(is_resolvable_link_dest(dest), "expected resolvable: {dest}");
+        }
+        assert!(!is_resolvable_link_dest("crate::sync::Arc"));
+    }
+
+    #[test]
+    fn images_prose_code_alt_and_ref_images() {
+        let mut refs = HashMap::new();
+        refs.insert(
+            "chart".to_owned(),
+            "https://example.com/flow.svg".to_owned(),
+        );
+        let src = "![architecture diagram](https://example.com/arch.png) and ![MyStruct](https://example.com/s.png) and ![flow chart][chart]";
+        let (masked, targets) = mask_markdown_links_with_refs(src, &refs);
+        assert_eq!(
+            masked,
+            "![architecture diagram](`LNK0`) and !`SYM1` and ![flow chart](`LNK2`)"
+        );
+        assert_eq!(
+            restore_markdown_links(
+                "![架构图](`LNK0`) 和 !`SYM1` 和 ![流程图](`LNK2`)",
+                &targets
+            ),
+            "![架构图](https://example.com/arch.png) 和 ![MyStruct](https://example.com/s.png) 和 ![流程图](https://example.com/flow.svg)"
+        );
+    }
+
+    #[test]
+    fn code_spans_multi_backtick_labels_and_compound_coalescing() {
+        let src = "See [``a `b` c``](https://a), [the ``x `y` z`` helper](https://b), [`a` and `b`](https://c), and `Option<`[`T`](https://d)`>`.";
+        let (masked, targets) = mask_markdown_links(src);
+        assert_eq!(
+            masked,
+            "See `SYM0`, [the ``x `y` z`` helper](`LNK1`), [`a` and `b`](`LNK2`), and `SYM3`."
+        );
+        assert_eq!(
+            targets[0],
+            MaskedLink::Full("[``a `b` c``](https://a)".to_owned())
+        );
+        assert!(matches!(targets[1], MaskedLink::Target { .. }));
+        assert!(matches!(targets[2], MaskedLink::Target { .. }));
+        assert_eq!(
+            targets[3],
+            MaskedLink::Full("`Option<`[`T`](https://d)`>`".to_owned())
+        );
+        assert_eq!(restore_markdown_links(&masked, &targets), src);
+    }
+
+    #[test]
+    fn unclosed_literal_backticks_and_cross_line_brackets() {
+        let src = "Prefix x`[read docs](https://example.com) end.";
+        let (masked, targets) = mask_markdown_links(src);
+        assert_eq!(masked, "Prefix x`[read docs](`LNK0`) end.");
+        assert_eq!(
+            restore_markdown_links("前缀 x`[阅读文档](`LNK0`) 结尾。", &targets),
+            "前缀 x`[阅读文档](https://example.com) 结尾。"
+        );
+
+        // A `[` on line 1 must not pair with `](url)` on line 2 after newline reset.
+        let cross_line = "Open [bracket\nclose](https://example.com)";
+        let (cl_masked, cl_targets) = mask_markdown_links(cross_line);
+        assert!(matches!(cl_masked, Cow::Borrowed(s) if s == cross_line));
+        assert_eq!(cl_targets, Vec::<MaskedLink>::new());
+    }
+
+    #[test]
+    fn html_code_span_boundary_case_insensitivity_invalid_and_coalescing() {
+        assert_eq!(match_html_code_span("<code></code>", 0), Some(13));
+        assert_eq!(match_html_code_span("<code></cod>", 0), None);
+        assert_eq!(match_html_code_span("<CODE>x</CODE>", 0), Some(14));
+        assert_eq!(
+            match_html_code_span("<Code\nclass=\"rs\">y</cOdE>", 0),
+            Some(25)
+        );
+        assert_eq!(match_html_code_span("<codex>foo</codex>", 0), None);
+        assert_eq!(
+            match_html_code_span("<code-block>foo</code-block>", 0),
+            None
+        );
+        assert_eq!(match_html_code_span("<code>unclosed", 0), None);
+        assert_eq!(match_html_code_span("<code class=\"x\"", 0), None);
+
+        let src = "Pair <code>A</code><code>B</code> and `fn `<code>T</code> with <codex>ok</codex> and <code>open";
+        let (masked, targets) = mask_markdown_links(src);
+        assert_eq!(
+            masked,
+            "Pair `SYM0` and `SYM1` with <codex>ok</codex> and <code>open"
+        );
+        assert_eq!(
+            targets,
+            vec![
+                MaskedLink::Full("<code>A</code><code>B</code>".to_owned()),
+                MaskedLink::Full("`fn `<code>T</code>".to_owned()),
+            ]
+        );
+        assert_eq!(restore_markdown_links(&masked, &targets), src);
+    }
+
+    #[test]
+    fn autolinks_remain_untouched_without_allocation() {
+        let src = "Visit <https://example.com/docs?q=1> or <mailto:dev@example.com>.";
+        let (masked, targets) = mask_markdown_links(src);
+        assert!(matches!(masked, Cow::Borrowed(s) if s == src));
+        assert_eq!(targets, Vec::<MaskedLink>::new());
+    }
+
+    #[test]
+    fn restore_bare_lnk_boundaries_spaces_and_slot_type_mismatches() {
+        let lnk_only = [MaskedLink::Target {
+            label: "guide".to_owned(),
+            target: "https://example.com/g".to_owned(),
+        }];
+        assert_eq!(
+            restore_markdown_links("LNK0 后续说明", &lnk_only),
+            "后续说明"
+        );
+        assert_eq!(
+            restore_markdown_links("[文档] `LNK0` 说明", &lnk_only),
+            "[文档](https://example.com/g) 说明"
+        );
+        assert_eq!(restore_markdown_links("[] LNK0 说明", &lnk_only), "[] 说明");
+        assert_eq!(
+            restore_markdown_links("[  文档  ]  (  `  LNK 0  `  )", &lnk_only),
+            "[文档](https://example.com/g)"
+        );
+        // Out-of-bounds placeholders and mismatched SYM on Target slot stay untouched.
+        let mismatch = "Keep `SYM0` and `LNK99` and [x](`LNK99`).";
+        assert!(matches!(
+            restore_markdown_links(mismatch, &lnk_only),
+            Cow::Borrowed(s) if s == mismatch
+        ));
+
+        let sym_only = [MaskedLink::Full("`Arc`".to_owned())];
+        assert_eq!(restore_markdown_links("`  SYM 0  `", &sym_only), "`Arc`");
+        let lnk_on_sym = "Keep [x](`LNK0`) untouched.";
+        assert!(matches!(
+            restore_markdown_links(lnk_on_sym, &sym_only),
+            Cow::Borrowed(s) if s == lnk_on_sym
         ));
     }
 }
@@ -2110,6 +2773,699 @@ mod diagnostics_and_hover {
         assert_eq!(
             interceptor.current_config().proxy.hover_content_mode,
             HoverDisplayMode::PrependAbove
+        );
+    }
+
+    #[test]
+    fn rpc_id_from_json_rejects_floats_overflow_bools_arrays_and_objects() {
+        assert_eq!(RpcId::from_json(&json!(0)), Some(RpcId::Num(0)));
+        assert_eq!(RpcId::from_json(&json!(-7)), Some(RpcId::Num(-7)));
+        assert_eq!(
+            RpcId::from_json(&json!(i64::MAX)),
+            Some(RpcId::Num(i64::MAX))
+        );
+        assert_eq!(
+            RpcId::from_json(&json!("")),
+            Some(RpcId::Str(String::new()))
+        );
+        for invalid in [
+            json!(1.5),
+            json!(u64::MAX),
+            json!(true),
+            json!(false),
+            json!([1]),
+            json!({ "id": 1 }),
+        ] {
+            assert_eq!(
+                RpcId::from_json(&invalid),
+                None,
+                "expected None for non-RpcId JSON: {invalid}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn hover_display_modes_disabled_null_code_only_error_and_cancelled() {
+        use rstrans_protocol::config::HoverDisplayMode;
+
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "中文悬停译文。" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let sample = || {
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": { "contents": { "kind": "markdown", "value": "English hover." } }
+            })
+        };
+
+        for (mode, expect_orig_first, expect_both) in [
+            (HoverDisplayMode::PrependAbove, false, true),
+            (HoverDisplayMode::AppendBelow, true, true),
+            (HoverDisplayMode::Replace, false, false),
+        ] {
+            let mut cfg = crate::test_support::mock_openai_config(format!("{}/v1", mock.uri()));
+            cfg.proxy.hover_content_mode = mode;
+            let interceptor = Arc::new(ProxyInterceptor::test_with_config(cfg, None));
+            let res = interceptor
+                .translate_hover_response(CancellationToken::new(), sample())
+                .await
+                .expect("translated");
+            let val = res["result"]["contents"]["value"].as_str().expect("str");
+            assert!(val.contains("中文悬停译文。"), "mode {mode:?}: {val}");
+            assert_eq!(
+                val.contains("English hover."),
+                expect_both,
+                "mode {mode:?}: {val}"
+            );
+            if expect_both {
+                assert_eq!(
+                    val.starts_with("English hover."),
+                    expect_orig_first,
+                    "mode {mode:?}: {val}"
+                );
+            }
+        }
+
+        // Disabled, null result, code-only, pre-cancelled, and upstream 500 all return None.
+        let mut off_cfg = crate::test_support::mock_openai_config(format!("{}/v1", mock.uri()));
+        off_cfg.proxy.translate_hover = false;
+        let off = Arc::new(ProxyInterceptor::test_with_config(off_cfg, None));
+        assert!(
+            off.translate_hover_response(CancellationToken::new(), sample())
+                .await
+                .is_none()
+        );
+
+        let err_mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&err_mock)
+            .await;
+        let on = make_interceptor(format!("{}/v1", err_mock.uri()), 1500);
+        assert!(
+            on.translate_hover_response(
+                CancellationToken::new(),
+                json!({ "jsonrpc": "2.0", "id": 2, "result": null })
+            )
+            .await
+            .is_none()
+        );
+        assert!(
+            on.translate_hover_response(
+                CancellationToken::new(),
+                json!({ "jsonrpc": "2.0", "id": 3, "result": { "contents": { "kind": "markdown", "value": "```rust\nfn x() {}\n```" } } })
+            )
+            .await
+            .is_none()
+        );
+        let pre_cancelled = CancellationToken::new();
+        pre_cancelled.cancel();
+        assert!(
+            on.translate_hover_response(pre_cancelled, sample())
+                .await
+                .is_none()
+        );
+        assert!(
+            on.translate_hover_response(CancellationToken::new(), sample())
+                .await
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn register_hover_re_registration_cancel_and_eviction_cancels_tokens() {
+        let interceptor = make_interceptor("http://127.0.0.1:1/v1".to_owned(), 1500);
+        interceptor.register_hover(RpcId::Num(1));
+        let (seq1, tok1) = {
+            let e = interceptor.hover_cancels.get(&RpcId::Num(1)).expect("e1");
+            (e.value().0, e.value().1.clone())
+        };
+
+        // Re-registering same ID cancels previous token and advances sequence.
+        interceptor.register_hover(RpcId::Num(1));
+        assert!(tok1.is_cancelled());
+        let (seq2, tok2) = {
+            let e = interceptor.hover_cancels.get(&RpcId::Num(1)).expect("e2");
+            (e.value().0, e.value().1.clone())
+        };
+        assert_ne!(seq1, seq2);
+        assert!(!tok2.is_cancelled());
+
+        // Stale sequence removal must keep the newer entry; matching sequence removes it.
+        interceptor.remove_hover_if_seq(&RpcId::Num(1), seq1);
+        assert!(interceptor.hover_cancels.contains_key(&RpcId::Num(1)));
+        interceptor.remove_hover_if_seq(&RpcId::Num(1), seq2);
+        assert!(!interceptor.hover_cancels.contains_key(&RpcId::Num(1)));
+
+        // Filling beyond MAX_PENDING_HOVERS cancels the evicted oldest token.
+        interceptor.register_hover(RpcId::Str("oldest".to_owned()));
+        let oldest_tok = interceptor
+            .hover_cancels
+            .get(&RpcId::Str("oldest".to_owned()))
+            .expect("oldest")
+            .value()
+            .1
+            .clone();
+        for i in 0..i64::try_from(MAX_PENDING_HOVERS).expect("fits i64") {
+            interceptor.register_hover(RpcId::Num(i));
+        }
+        assert!(oldest_tok.is_cancelled());
+        assert!(
+            !interceptor
+                .hover_cancels
+                .contains_key(&RpcId::Str("oldest".to_owned()))
+        );
+
+        // cancel_hover on missing ID is a no-op; cancel_all_in_flight clears all maps & tokens.
+        interceptor.cancel_hover(&RpcId::Num(999_999));
+        let diag_tok = CancellationToken::new();
+        interceptor.diag_states.insert(
+            "file:///tmp/x.rs".to_owned(),
+            DiagUriState {
+                generation: 1,
+                seq: 1,
+                cancel: diag_tok.clone(),
+                originals: Vec::new(),
+            },
+        );
+        let shut_tok = CancellationToken::new();
+        interceptor.set_shutdown_token(shut_tok.clone());
+        interceptor.cancel_all_in_flight();
+        assert!(shut_tok.is_cancelled());
+        assert!(diag_tok.is_cancelled());
+        assert!(
+            interceptor.hover_cancels.is_empty(),
+            "hover_cancels must be empty after cancel_all_in_flight"
+        );
+        assert!(
+            interceptor.diag_states.is_empty(),
+            "diag_states must be empty after cancel_all_in_flight"
+        );
+    }
+
+    #[test]
+    fn translate_diagnostics_disabled_never_inserts_or_evicts_at_capacity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_file = dir.path().join("rstrans.json");
+        std::fs::write(
+            &cfg_file,
+            r#"{ "proxy": { "translateDiagnostics": true } }"#,
+        )
+        .expect("write on");
+        let paths = ConfigPaths {
+            project_standalone: Some(cfg_file.clone()),
+            project_zed_settings: None,
+            global_zed_settings: None,
+        };
+        let (cfg, _) = load_config_from_paths(&paths).expect("load");
+        let interceptor = ProxyInterceptor::test_with_config(cfg, Some(paths));
+
+        // Fill diag_states to exact capacity (512).
+        for i in 0..MAX_TRACKED_DIAG_URIS {
+            let _ = interceptor.prepare_diagnostics_translation(json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/publishDiagnostics",
+                "params": { "uri": format!("file:///tmp/cap_{i}.rs"), "diagnostics": [] }
+            }));
+        }
+        assert_eq!(interceptor.diag_states.len(), MAX_TRACKED_DIAG_URIS);
+
+        // Re-publishing to an already-tracked URI at capacity must NOT evict any other URI.
+        let _ = interceptor.prepare_diagnostics_translation(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": { "uri": "file:///tmp/cap_5.rs", "diagnostics": [] }
+        }));
+        assert_eq!(interceptor.diag_states.len(), MAX_TRACKED_DIAG_URIS);
+        assert!(interceptor.diag_states.contains_key("file:///tmp/cap_0.rs"));
+
+        // Evicting cap_0 by inserting a new URI while enabled cancels cap_0's token.
+        let cap0_tok = interceptor
+            .diag_states
+            .get("file:///tmp/cap_0.rs")
+            .expect("cap0")
+            .cancel
+            .clone();
+        let _ = interceptor.prepare_diagnostics_translation(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": { "uri": "file:///tmp/cap_extra.rs", "diagnostics": [] }
+        }));
+        assert!(cap0_tok.is_cancelled());
+        assert!(!interceptor.diag_states.contains_key("file:///tmp/cap_0.rs"));
+
+        // Reload with translateDiagnostics = false cancels existing tokens and never inserts/evicts.
+        let cap1_tok = interceptor
+            .diag_states
+            .get("file:///tmp/cap_1.rs")
+            .expect("cap1")
+            .cancel
+            .clone();
+        std::fs::write(
+            &cfg_file,
+            r#"{ "proxy": { "translateDiagnostics": false } }"#,
+        )
+        .expect("write off");
+        assert!(interceptor.reload_config());
+        assert!(cap1_tok.is_cancelled());
+
+        let prep = interceptor.prepare_diagnostics_translation(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": "file:///tmp/untracked_off.rs",
+                "diagnostics": [{ "message": "ignored" }]
+            }
+        }));
+        assert!(prep.is_none());
+        assert_eq!(interceptor.diag_states.len(), MAX_TRACKED_DIAG_URIS);
+        assert!(
+            !interceptor
+                .diag_states
+                .contains_key("file:///tmp/untracked_off.rs")
+        );
+        assert!(interceptor.diag_states.contains_key("file:///tmp/cap_1.rs"));
+    }
+
+    #[tokio::test]
+    async fn superseded_generation_drops_stale_gen1_while_gen2_commits_and_empty_clears_restore() {
+        use tokio::sync::Notify;
+        use wiremock::{Request, Respond};
+
+        struct SlowGen1FastGen2 {
+            gen1_seen: Arc<Notify>,
+        }
+
+        impl Respond for SlowGen1FastGen2 {
+            fn respond(&self, req: &Request) -> ResponseTemplate {
+                let body = String::from_utf8_lossy(&req.body);
+                if body.contains("gen1 err") {
+                    self.gen1_seen.notify_one();
+                    ResponseTemplate::new(200)
+                        .set_delay(Duration::from_millis(200))
+                        .set_body_json(json!({
+                            "choices": [{ "message": { "content": "旧的第一代译文" } }]
+                        }))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "choices": [{ "message": { "content": "新的第二代译文" } }]
+                    }))
+                }
+            }
+        }
+
+        let gen1_seen = Arc::new(Notify::new());
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(SlowGen1FastGen2 {
+                gen1_seen: Arc::clone(&gen1_seen),
+            })
+            .mount(&mock)
+            .await;
+
+        let interceptor = make_interceptor(format!("{}/v1", mock.uri()), 1500);
+        let (tx, mut rx) = mpsc::channel(8);
+        let uri = "file:///tmp/supersede.rs";
+        let range =
+            json!({ "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 4 } });
+
+        interceptor.spawn_diagnostics_translation(
+            json!({
+                "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+                "params": { "uri": uri, "diagnostics": [{ "range": range, "message": "gen1 err" }] }
+            }),
+            tx.clone(),
+        );
+        gen1_seen.notified().await;
+        interceptor.spawn_diagnostics_translation(
+            json!({
+                "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+                "params": { "uri": uri, "diagnostics": [{ "range": range, "message": "gen2 err" }] }
+            }),
+            tx.clone(),
+        );
+
+        let payload = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("gen2 received")
+            .expect("payload");
+        let parsed: Value = serde_json::from_slice(&payload).expect("json");
+        let gen2_msg = parsed["params"]["diagnostics"][0]["message"]
+            .as_str()
+            .expect("msg")
+            .to_owned();
+        assert_eq!(gen2_msg, "gen2 err\n新的第二代译文");
+
+        // Wait past gen1's delay: stale gen1 must never arrive.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(260), rx.recv())
+                .await
+                .is_err(),
+            "stale gen1 phase-2 must be dropped"
+        );
+
+        // Quick Fix restores gen2, then empty publish clears originals.
+        let mut ca = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": uri },
+                "context": { "diagnostics": [{ "range": range, "message": gen2_msg }] }
+            }
+        });
+        assert!(interceptor.restore_code_action_diagnostics(&mut ca));
+        assert_eq!(
+            ca["params"]["context"]["diagnostics"][0]["message"],
+            "gen2 err"
+        );
+
+        interceptor.spawn_diagnostics_translation(
+            json!({
+                "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+                "params": { "uri": uri, "diagnostics": [] }
+            }),
+            tx,
+        );
+        let mut ca_after_clear = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": uri },
+                "context": { "diagnostics": [{ "range": range, "message": "gen2 err\n新的第二代译文" }] }
+            }
+        });
+        assert!(!interceptor.restore_code_action_diagnostics(&mut ca_after_clear));
+    }
+
+    #[test]
+    fn apply_translated_diagnostics_rejects_stale_cancelled_missing_and_unchanged_items() {
+        let interceptor = make_interceptor("http://127.0.0.1:1/v1".to_owned(), 1500);
+        let uri = "file:///tmp/apply_edge.rs";
+        let live_tok = CancellationToken::new();
+        interceptor.diag_states.insert(
+            uri.to_owned(),
+            DiagUriState {
+                generation: 2,
+                seq: 1,
+                cancel: live_tok.clone(),
+                originals: Vec::new(),
+            },
+        );
+
+        let sample_notif = || {
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/publishDiagnostics",
+                "params": { "uri": uri, "diagnostics": [{ "message": "orig" }] }
+            })
+        };
+
+        // Wrong generation, cancelled token, and untracked URI all return false.
+        assert!(!interceptor.apply_translated_diagnostics(
+            uri,
+            1,
+            &live_tok,
+            &mut sample_notif(),
+            &[0],
+            vec![batch_item("译文")],
+        ));
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(!interceptor.apply_translated_diagnostics(
+            uri,
+            2,
+            &cancelled,
+            &mut sample_notif(),
+            &[0],
+            vec![batch_item("译文")],
+        ));
+        assert!(!interceptor.apply_translated_diagnostics(
+            "file:///tmp/missing.rs",
+            2,
+            &live_tok,
+            &mut sample_notif(),
+            &[0],
+            vec![batch_item("译文")],
+        ));
+
+        // Skipped, empty, or identical items leave changed = false.
+        let mut skipped = batch_item("译文");
+        skipped.skipped = true;
+        for item in [skipped, batch_item("  "), batch_item("orig")] {
+            assert!(!interceptor.apply_translated_diagnostics(
+                uri,
+                2,
+                &live_tok,
+                &mut sample_notif(),
+                &[0],
+                vec![item],
+            ));
+        }
+
+        // Valid diagnostic without `range` still updates message cleanly (just omits restore entry).
+        let mut no_range = sample_notif();
+        assert!(interceptor.apply_translated_diagnostics(
+            uri,
+            2,
+            &live_tok,
+            &mut no_range,
+            &[0],
+            vec![batch_item("译文")],
+        ));
+        assert_eq!(
+            no_range["params"]["diagnostics"][0]["message"],
+            "orig\n译文"
+        );
+        assert!(
+            interceptor
+                .diag_states
+                .get(uri)
+                .expect("uri")
+                .originals
+                .is_empty(),
+            "diagnostic without range must not panic or insert invalid restore entry"
+        );
+    }
+
+    #[test]
+    fn code_action_restores_multiple_diagnostics_prefers_exact_range_and_handles_malformed() {
+        let interceptor = make_interceptor("http://127.0.0.1:1/v1".to_owned(), 1500);
+        let uri = "file:///tmp/multi_ca.rs";
+        interceptor.diag_states.insert(
+            uri.to_owned(),
+            DiagUriState {
+                generation: 1,
+                seq: 1,
+                cancel: CancellationToken::new(),
+                originals: vec![
+                    DiagRestoreEntry {
+                        range: (1, 0, 1, 5),
+                        translated_message: "same translated".to_owned(),
+                        original_message: "orig-at-line-1".to_owned(),
+                    },
+                    DiagRestoreEntry {
+                        range: (5, 0, 5, 5),
+                        translated_message: "same translated".to_owned(),
+                        original_message: "orig-at-line-5".to_owned(),
+                    },
+                ],
+            },
+        );
+
+        let mut req = json!({
+            "jsonrpc": "2.0", "id": 10, "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": uri },
+                "context": {
+                    "diagnostics": [
+                        {
+                            "range": { "start": { "line": 5, "character": 0 }, "end": { "line": 5, "character": 5 } },
+                            "message": "same translated"
+                        },
+                        {
+                            "range": { "start": { "line": 9, "character": 0 }, "end": { "line": 9, "character": 2 } },
+                            "message": "unrelated diagnostic"
+                        },
+                        {
+                            "range": { "start": { "line": 10, "character": 0 }, "end": { "line": 10, "character": 1 } }
+                        }
+                    ]
+                }
+            }
+        });
+        assert!(interceptor.restore_code_action_diagnostics(&mut req));
+        assert_eq!(
+            req["params"]["context"]["diagnostics"][0]["message"], "orig-at-line-5",
+            "exact range match must disambiguate colliding translated messages"
+        );
+        assert_eq!(
+            req["params"]["context"]["diagnostics"][1]["message"],
+            "unrelated diagnostic"
+        );
+        assert!(
+            req["params"]["context"]["diagnostics"][2]
+                .get("message")
+                .is_none()
+        );
+
+        // Malformed requests and non-matching messages return false without mutating.
+        for mut bad in [
+            json!({ "jsonrpc": "2.0", "id": 1 }),
+            json!({ "params": {} }),
+            json!({ "params": { "textDocument": { "uri": "file:///tmp/unknown.rs" } } }),
+            json!({ "params": { "textDocument": { "uri": uri }, "context": {} } }),
+            json!({ "params": { "textDocument": { "uri": uri }, "context": { "diagnostics": "not-array" } } }),
+            json!({ "params": { "textDocument": { "uri": uri }, "context": { "diagnostics": [{ "message": "no match" }] } } }),
+        ] {
+            assert!(
+                !interceptor.restore_code_action_diagnostics(&mut bad),
+                "expected false for {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn config_reload_updates_attached_cache_and_workspace_switch_to_empty_resets_defaults() {
+        use rstrans_protocol::config::HoverDisplayMode;
+
+        let configured = tempfile::tempdir().expect("configured");
+        let empty_ws = tempfile::tempdir().expect("empty_ws");
+        std::fs::create_dir_all(configured.path().join(".zed")).expect("mkdir");
+        let cfg_file = configured.path().join(".zed").join("rstrans.json");
+        std::fs::write(
+            &cfg_file,
+            r#"{ "proxy": { "hoverContentMode": "replace" }, "cache": { "enabled": true } }"#,
+        )
+        .expect("write");
+
+        let mut paths = ConfigPaths::discover(Some(configured.path()));
+        paths.global_zed_settings = None;
+        let (cfg, _) = load_config_from_paths(&paths).expect("load");
+        let rt_cfg = cfg.to_runtime_config().expect("rt");
+        let cache = crate::test_support::make_test_cache(rt_cfg.cache.clone());
+        let engine = TranslationEngine::new(
+            rt_cfg,
+            Arc::new(crate::store::CacheStoreAdapter::new(cache.clone())),
+        )
+        .expect("eng");
+        let interceptor =
+            ProxyInterceptor::with_config_paths(engine, cfg, paths).with_cache(cache.clone());
+
+        let dbg_str = format!("{interceptor:?}");
+        assert!(dbg_str.contains("ProxyInterceptor") && dbg_str.contains("has_cache: true"));
+
+        // Reload updates attached cache config (disabling cache).
+        std::fs::write(
+            &cfg_file,
+            r#"{ "proxy": { "hoverContentMode": "appendBelow" }, "cache": { "enabled": false } }"#,
+        )
+        .expect("rewrite");
+        assert!(interceptor.reload_config());
+        assert_eq!(
+            interceptor.current_config().proxy.hover_content_mode,
+            HoverDisplayMode::AppendBelow
+        );
+        assert!(!interceptor.current_config().cache.enabled);
+
+        // Switching to an unconfigured workspace resets back to ZedConfig::default().
+        interceptor.set_workspace_root(empty_ws.path());
+        assert_eq!(
+            interceptor.current_config().proxy.hover_content_mode,
+            ZedConfig::default().proxy.hover_content_mode
+        );
+
+        // Interceptor without ConfigPaths returns false on reload_config().
+        let no_paths = ProxyInterceptor::test_with_config(ZedConfig::default(), None);
+        assert!(!no_paths.reload_config());
+        let _ = cache.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mid_flight_reload_disabling_diagnostics_cancels_and_drops_phase2() {
+        use tokio::sync::Notify;
+        use wiremock::{Request, Respond};
+
+        struct SlowNotify {
+            seen: Arc<Notify>,
+        }
+
+        impl Respond for SlowNotify {
+            fn respond(&self, _req: &Request) -> ResponseTemplate {
+                self.seen.notify_one();
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(200))
+                    .set_body_json(json!({
+                        "choices": [{ "message": { "content": "禁用后不应发出的诊断译文" } }]
+                    }))
+            }
+        }
+
+        let seen = Arc::new(Notify::new());
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(SlowNotify {
+                seen: Arc::clone(&seen),
+            })
+            .mount(&mock)
+            .await;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_file = dir.path().join("rstrans.json");
+        let write_diag_cfg = |enabled_str: &str| {
+            std::fs::write(
+                &cfg_file,
+                format!(
+                    r#"{{
+                        "providers": [{{ "id": "mock", "type": "openaiCompatible", "enabled": true, "baseUrl": "{}/v1", "model": "test", "apiKey": "k" }}],
+                        "proxy": {{ "translateDiagnostics": {enabled_str} }}
+                    }}"#,
+                    mock.uri()
+                ),
+            )
+            .expect("write cfg");
+        };
+        write_diag_cfg("true");
+        let paths = ConfigPaths {
+            project_standalone: Some(cfg_file.clone()),
+            project_zed_settings: None,
+            global_zed_settings: None,
+        };
+        let (cfg, _) = load_config_from_paths(&paths).expect("load");
+        let interceptor = Arc::new(ProxyInterceptor::test_with_config(cfg, Some(paths)));
+        let (tx, mut rx) = mpsc::channel(4);
+        let _keep_open = tx.clone();
+
+        interceptor.spawn_diagnostics_translation(
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/publishDiagnostics",
+                "params": {
+                    "uri": "file:///tmp/mid_toggle.rs",
+                    "diagnostics": [{
+                        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 2 } },
+                        "message": "slow error"
+                    }]
+                }
+            }),
+            tx,
+        );
+        seen.notified().await;
+
+        write_diag_cfg("false");
+        assert!(interceptor.reload_config());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(260), rx.recv())
+                .await
+                .is_err(),
+            "phase-2 diagnostic must be dropped when translateDiagnostics is disabled mid-flight"
         );
     }
 }

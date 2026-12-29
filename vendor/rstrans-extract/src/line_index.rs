@@ -579,4 +579,332 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn single_line_without_and_with_each_trailing_eol() {
+        let plain = LineIndex::new("single line");
+        assert_eq!(plain.line_count(), 1, "no trailing newline gives 1 line");
+        assert_eq!(plain.line_byte_range(0), Some(0..11), "line 0 byte range");
+        assert_eq!(plain.line_byte_range(1), None, "line 1 out of bounds");
+        assert_eq!(plain.line_byte_range(u32::MAX), None, "u32::MAX OOB");
+
+        for (src, expected_end) in [("hi\n", 2), ("hi\r\n", 2), ("hi\r", 2)] {
+            let idx = LineIndex::new(src);
+            assert_eq!(
+                idx.line_count(),
+                2,
+                "trailing EOL in {src:?} creates empty line 1"
+            );
+            assert_eq!(
+                idx.line_byte_range(0),
+                Some(0..expected_end),
+                "line 0 excludes EOL in {src:?}"
+            );
+            assert_eq!(
+                idx.line_byte_range(1),
+                Some(src.len()..src.len()),
+                "trailing empty line byte range in {src:?}"
+            );
+            assert_eq!(
+                idx.offset_to_position(src.len()),
+                Position {
+                    line: 1,
+                    character: 0,
+                },
+                "EOF after trailing EOL maps to line 1 col 0 in {src:?}"
+            );
+            assert_eq!(
+                idx.position_to_offset(Position {
+                    line: 1,
+                    character: 0,
+                }),
+                src.len(),
+                "line 1 col 0 maps back to EOF in {src:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn consecutive_blank_lines_across_mixed_eols() {
+        let text = "\n\r\n\r\n\r";
+        let idx = LineIndex::new(text);
+        // Byte layout: [0]='\n', [1..3]="\r\n", [3..5]="\r\n", [5]='\r' -> 5 empty lines
+        assert_eq!(idx.line_count(), 5, "four EOL sequences produce 5 lines");
+        let expected_starts = [0, 1, 3, 5, 6];
+        for (line, start) in expected_starts.into_iter().enumerate() {
+            let line_u32 = u32::try_from(line).expect("line fits u32");
+            assert_eq!(
+                idx.line_byte_range(line_u32),
+                Some(start..start),
+                "empty line {line_u32} range"
+            );
+            assert_eq!(
+                idx.position_to_offset(Position {
+                    line: line_u32,
+                    character: 0,
+                }),
+                start,
+                "empty line {line_u32} col 0 offset"
+            );
+            assert_eq!(
+                idx.position_to_offset(Position {
+                    line: line_u32,
+                    character: 99,
+                }),
+                start,
+                "empty line {line_u32} OOB col clamps to line start"
+            );
+        }
+    }
+
+    #[test]
+    fn supplementary_plane_cjk_ext_b_zwj_flags_and_bom_round_trip() {
+        // \u{FEFF} BOM (3B, 1 U16), \u{20000} CJK Ext B (4B, 2 U16),
+        // \u{1F1FA}\u{1F1F8} flag (4B+4B, 2+2 U16), \u{1F468}\u{200D}\u{1F4BB} ZWJ (4+3+4B, 2+1+2 U16)
+        let text = "\u{FEFF}𠀀x🇺🇸\n👨‍💻end";
+        let idx = LineIndex::new(text);
+
+        assert_eq!(
+            line_utf16_end(&idx, 0),
+            8,
+            "BOM(1) + 𠀀(2) + x(1) + 🇺(2) + 🇸(2) = 8 UTF-16 units"
+        );
+        assert_eq!(
+            line_utf16_end(&idx, 1),
+            8,
+            "👨(2) + ZWJ(1) + 💻(2) + end(3) = 8 UTF-16 units"
+        );
+
+        // Consecutive surrogate pairs on flag 🇺🇸: UTF-16 cols 4..8.
+        let flag_start = "\u{FEFF}𠀀x".len();
+        assert_eq!(
+            idx.position_to_offset(Position {
+                line: 0,
+                character: 4,
+            }),
+            flag_start,
+            "first regional indicator start"
+        );
+        assert_eq!(
+            idx.position_to_offset(Position {
+                line: 0,
+                character: 5,
+            }),
+            flag_start,
+            "mid first regional indicator clamps to its start"
+        );
+        assert_eq!(
+            idx.position_to_offset(Position {
+                line: 0,
+                character: 6,
+            }),
+            flag_start + 4,
+            "second regional indicator start"
+        );
+        assert_eq!(
+            idx.position_to_offset(Position {
+                line: 0,
+                character: 7,
+            }),
+            flag_start + 4,
+            "mid second regional indicator clamps to its start"
+        );
+        assert_eq!(
+            idx.position_to_offset(Position {
+                line: 0,
+                character: 8,
+            }),
+            flag_start + 8,
+            "line 0 end after flag"
+        );
+
+        // Mid-character byte offsets inside 4-byte CJK Ext B (bytes 3..7).
+        for mid in 4..=6 {
+            assert_eq!(
+                idx.offset_to_position(mid),
+                Position {
+                    line: 0,
+                    character: 1,
+                },
+                "mid-byte {mid} inside CJK Ext B clamps to col 1"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_char_only_and_ascii_around_wide_chars_and_clamping() {
+        let text = "abc😀def🚀ghi\n😀🚀中é\nplain";
+        let idx = LineIndex::new(text);
+
+        // Test ASCII before first wide char (wide partition idx == 0), between wide chars,
+        // after last wide char, and a line with zero ASCII characters.
+        for (line_no, line_str) in text.split('\n').enumerate() {
+            let line_u32 = u32::try_from(line_no).expect("line fits u32");
+            let line_range = idx.line_byte_range(line_u32).expect("line range");
+            let mut utf16 = 0_u32;
+            for (byte_rel, ch) in line_str.char_indices() {
+                let abs_byte = line_range.start + byte_rel;
+                let expected = Position {
+                    line: line_u32,
+                    character: utf16,
+                };
+                assert_eq!(
+                    idx.offset_to_position(abs_byte),
+                    expected,
+                    "offset_to_position line {line_u32} byte {abs_byte}"
+                );
+                assert_eq!(
+                    idx.position_to_offset(expected),
+                    abs_byte,
+                    "position_to_offset line {line_u32} col {utf16}"
+                );
+                for inner in 1..ch.len_utf8() {
+                    assert_eq!(
+                        idx.offset_to_position(abs_byte + inner),
+                        expected,
+                        "mid-char byte clamps to char start"
+                    );
+                }
+                if ch.len_utf16() == 2 {
+                    assert_eq!(
+                        idx.position_to_offset(Position {
+                            line: line_u32,
+                            character: utf16 + 1,
+                        }),
+                        abs_byte,
+                        "mid-surrogate clamps to char start"
+                    );
+                }
+                utf16 += u32::try_from(ch.len_utf16()).expect("utf16 len");
+            }
+            // Out-of-bounds character on each line clamps to that line's content end.
+            assert_eq!(
+                idx.position_to_offset(Position {
+                    line: line_u32,
+                    character: u32::MAX,
+                }),
+                line_range.end,
+                "u32::MAX character clamps to line {line_u32} end"
+            );
+        }
+
+        // Out-of-bounds offsets and lines clamp to EOF.
+        assert_eq!(
+            idx.offset_to_position(usize::MAX),
+            Position {
+                line: 2,
+                character: 5,
+            },
+            "usize::MAX byte offset clamps to EOF"
+        );
+        assert_eq!(
+            idx.position_to_offset(Position {
+                line: u32::MAX,
+                character: 0,
+            }),
+            text.len(),
+            "u32::MAX line clamps to total_bytes"
+        );
+    }
+
+    #[test]
+    fn byte_range_to_range_spans_multiline_wide_chars_and_clamps_oob() {
+        let text = "a😀\r\n中b\rc";
+        let idx = LineIndex::new(text);
+
+        let emoji_start = 1;
+        let b_end = text.find('\r').expect("first cr") + 2 + "中b".len();
+        let span = idx.byte_range_to_range(emoji_start..b_end);
+        assert_eq!(
+            span,
+            Range {
+                start: Position {
+                    line: 0,
+                    character: 1,
+                },
+                end: Position {
+                    line: 1,
+                    character: 2,
+                },
+            },
+            "multiline range across CRLF and wide chars"
+        );
+
+        let zero_width = idx.byte_range_to_range(emoji_start..emoji_start);
+        assert_eq!(
+            zero_width.start, zero_width.end,
+            "zero-width byte range yields empty Range"
+        );
+
+        let oob = idx.byte_range_to_range(0..text.len() + 500);
+        assert_eq!(
+            oob.end,
+            Position {
+                line: 2,
+                character: 1,
+            },
+            "OOB byte_range end clamps to EOF"
+        );
+    }
+
+    #[test]
+    fn exhaustive_byte_and_utf16_round_trip_across_all_scripts_and_eols() {
+        let text = "\u{FEFF}aé中😀\r\nПривет𠀀!\r\n\rαβγ\n한글カタカナ\r😀\n";
+        let idx = LineIndex::new(text);
+        let expected_lines: Vec<&str> = crate::split_lines_all_eols(text).collect();
+        assert_eq!(
+            idx.line_count(),
+            expected_lines.len(),
+            "LineIndex line count matches split_lines_all_eols"
+        );
+
+        let mut prev_pos = Position {
+            line: 0,
+            character: 0,
+        };
+        for offset in 0..=text.len() {
+            let pos = idx.offset_to_position(offset);
+            assert!(
+                pos >= prev_pos,
+                "offset_to_position must be monotonic at byte {offset}: {pos:?} < {prev_pos:?}"
+            );
+            prev_pos = pos;
+        }
+
+        for (line_idx, line_str) in expected_lines.iter().enumerate() {
+            let line_u32 = u32::try_from(line_idx).expect("line u32");
+            let byte_range = idx.line_byte_range(line_u32).expect("line range");
+            assert_eq!(
+                &text[byte_range.clone()],
+                *line_str,
+                "line {line_u32} slice matches split_lines_all_eols"
+            );
+
+            let mut utf16 = 0_u32;
+            for (rel, ch) in line_str.char_indices() {
+                let abs = byte_range.start + rel;
+                let pos = Position {
+                    line: line_u32,
+                    character: utf16,
+                };
+                assert_eq!(idx.offset_to_position(abs), pos, "exact char start");
+                assert_eq!(idx.position_to_offset(pos), abs, "exact round-trip");
+                utf16 += u32::try_from(ch.len_utf16()).expect("u16 len");
+            }
+            let end_pos = Position {
+                line: line_u32,
+                character: utf16,
+            };
+            assert_eq!(
+                idx.offset_to_position(byte_range.end),
+                end_pos,
+                "line end pos"
+            );
+            assert_eq!(
+                idx.position_to_offset(end_pos),
+                byte_range.end,
+                "line end round-trip"
+            );
+        }
+    }
 }

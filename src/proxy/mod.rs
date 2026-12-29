@@ -1232,4 +1232,409 @@ mod tests {
             .expect("join ok")
             .expect("run_proxy_io ok");
     }
+
+    struct ChunkedReader<'a> {
+        data: &'a [u8],
+        chunk_size: usize,
+    }
+
+    impl tokio::io::AsyncRead for ChunkedReader<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.data.is_empty() {
+                return std::task::Poll::Ready(Ok(()));
+            }
+            let take = self.data.len().min(self.chunk_size).min(buf.remaining());
+            buf.put_slice(&self.data[..take]);
+            self.data = &self.data[take..];
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn read_lsp_frame_handles_chunked_single_byte_reads_and_multiframe_utf8_roundtrip() {
+        let p1 = br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
+        let p2 = "{\"jsonrpc\":\"2.0\",\"msg\":\"中文多字节负载🚀\"}".as_bytes();
+        let p3 = br#"{"jsonrpc":"2.0","method":"exit"}"#;
+
+        let mut wire = Vec::new();
+        // Frame 1: mixed-case header + tabs + extra header.
+        wire.extend_from_slice(
+            format!("X-Trace: 1\r\ncOnTeNt-LeNgTh:\t {} \t\r\n\r\n", p1.len()).as_bytes(),
+        );
+        wire.extend_from_slice(p1);
+        // Frames 2 and 3 written via write_lsp_frame.
+        write_lsp_frame(&mut wire, p2).await.expect("write p2");
+        write_lsp_frame(&mut wire, p3).await.expect("write p3");
+
+        let mut reader = BufReader::with_capacity(
+            4,
+            ChunkedReader {
+                data: &wire,
+                chunk_size: 1,
+            },
+        );
+        assert_eq!(
+            read_lsp_frame(&mut reader)
+                .await
+                .expect("f1")
+                .expect("some"),
+            p1
+        );
+        assert_eq!(
+            read_lsp_frame(&mut reader)
+                .await
+                .expect("f2")
+                .expect("some"),
+            p2
+        );
+        assert_eq!(
+            read_lsp_frame(&mut reader)
+                .await
+                .expect("f3")
+                .expect("some"),
+            p3
+        );
+        assert!(read_lsp_frame(&mut reader).await.expect("eof").is_none());
+    }
+
+    #[tokio::test]
+    async fn read_lsp_frame_rejects_negative_empty_overflow_and_enforces_exact_header_bounds() {
+        for bad in [
+            &b"Content-Length: -5\r\n\r\n"[..],
+            &b"Content-Length:   \r\n\r\n"[..],
+            &b"Content-Length: 99999999999999999999999999999\r\n\r\n"[..],
+        ] {
+            let err = read_lsp_frame(&mut BufReader::new(bad))
+                .await
+                .expect_err("invalid Content-Length must error");
+            assert!(
+                err.to_string().contains("invalid Content-Length"),
+                "unexpected err for {bad:?}: {err}"
+            );
+        }
+
+        // Exact MAX_HEADER_LINES (62 extra + Content-Length + empty separator = 64) succeeds.
+        let mut exact_headers = Vec::new();
+        for _ in 0..(MAX_HEADER_LINES - 2) {
+            exact_headers.extend_from_slice(b"X-H: 1\r\n");
+        }
+        exact_headers.extend_from_slice(b"Content-Length: 2\r\n\r\n{}");
+        let ok_frame = read_lsp_frame(&mut BufReader::new(exact_headers.as_slice()))
+            .await
+            .expect("exact 64 header lines must succeed")
+            .expect("some frame");
+        assert_eq!(ok_frame, b"{}");
+
+        // Exact MAX_HEADER_LINE_BYTES header line (including `\r\n`) succeeds; +1 byte fails.
+        let exact_val_len = MAX_HEADER_LINE_BYTES - b"X-Pad: ".len() - b"\r\n".len();
+        let mut exact_line = b"X-Pad: ".to_vec();
+        exact_line.extend(std::iter::repeat_n(b'a', exact_val_len));
+        exact_line.extend_from_slice(b"\r\nContent-Length: 2\r\n\r\n{}");
+        let ok_line = read_lsp_frame(&mut BufReader::new(exact_line.as_slice()))
+            .await
+            .expect("exact max header line must succeed")
+            .expect("some frame");
+        assert_eq!(ok_line, b"{}");
+
+        let mut over_line = b"X-Pad: ".to_vec();
+        over_line.extend(std::iter::repeat_n(b'a', exact_val_len + 1));
+        over_line.extend_from_slice(b"\r\nContent-Length: 2\r\n\r\n{}");
+        assert!(
+            read_lsp_frame(&mut BufReader::new(over_line.as_slice()))
+                .await
+                .is_err(),
+            "header line exceeding MAX_HEADER_LINE_BYTES by 1 must fail"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_utf8_and_invalid_json_frames_pass_through_unchanged() {
+        let non_utf8_body = b"\xff\xfe\"textDocument/hover\"publishDiagnostics\"id\"";
+        let mut wire = Vec::new();
+        write_lsp_frame(&mut wire, non_utf8_body)
+            .await
+            .expect("write");
+        let decoded = read_lsp_frame(&mut BufReader::new(wire.as_slice()))
+            .await
+            .expect("read non-utf8 payload")
+            .expect("some");
+        assert_eq!(decoded, non_utf8_body);
+
+        let interceptor = Arc::new(make_default_interceptor(ZedConfig::default()));
+        interceptor.register_hover(RpcId::Num(1));
+
+        // Invalid JSON matching uplink needles passes through untouched.
+        let bad_uplink = br#"{"method":"textDocument/hover", broken"#.to_vec();
+        assert_eq!(
+            handle_uplink_frame(&interceptor, bad_uplink.clone()).await,
+            bad_uplink
+        );
+        assert_eq!(
+            handle_uplink_frame(&interceptor, non_utf8_body.to_vec()).await,
+            non_utf8_body
+        );
+
+        // Invalid JSON and non-UTF-8 frames matching downlink needles pass through untouched.
+        let (tx, mut rx) = mpsc::channel(4);
+        let bad_downlink =
+            br#"{"method":"textDocument/publishDiagnostics","id":1, broken"#.to_vec();
+        handle_downlink_frame(&interceptor, bad_downlink.clone(), &tx).await;
+        assert_eq!(rx.recv().await.expect("bad downlink"), bad_downlink);
+
+        handle_downlink_frame(&interceptor, non_utf8_body.to_vec(), &tx).await;
+        assert_eq!(rx.recv().await.expect("non-utf8 downlink"), non_utf8_body);
+    }
+
+    #[test]
+    fn contains_bytes_handles_edge_cases() {
+        assert!(!contains_bytes(b"hello", b""));
+        assert!(!contains_bytes(b"hi", b"hello"));
+        assert!(contains_bytes(b"hello", b"hello"));
+        assert!(contains_bytes(b"hello", b"he"));
+        assert!(contains_bytes(b"hello", b"lo"));
+        assert!(contains_bytes(b"aaab", b"aab"));
+        assert!(!contains_bytes(b"aaac", b"aab"));
+    }
+
+    #[tokio::test]
+    async fn uplink_initialize_root_variants_percent_encoded_non_file_and_once_guard() {
+        use rstrans_protocol::config::HoverDisplayMode;
+
+        let base = tempfile::tempdir().expect("tempdir");
+        let spaced = base.path().join("my workspace");
+        std::fs::create_dir_all(spaced.join(".zed")).expect("mkdir spaced");
+        std::fs::write(
+            spaced.join(".zed").join("rstrans.json"),
+            r#"{ "proxy": { "hoverContentMode": "replace" } }"#,
+        )
+        .expect("write spaced");
+
+        let other = base.path().join("other");
+        std::fs::create_dir_all(other.join(".zed")).expect("mkdir other");
+        std::fs::write(
+            other.join(".zed").join("rstrans.json"),
+            r#"{ "proxy": { "hoverContentMode": "appendBelow" } }"#,
+        )
+        .expect("write other");
+
+        let encoded_spaced_uri = format!(
+            "file://{}",
+            spaced.display().to_string().replace(' ', "%20")
+        );
+
+        // 1. workspaceFolders skips non-file URI and decodes percent-encoded space; second initialize ignored.
+        let i_folders = make_default_interceptor(ZedConfig::default());
+        let init1 = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "workspaceFolders": [
+                    { "uri": "untitled://scratch", "name": "scratch" },
+                    { "uri": encoded_spaced_uri, "name": "spaced" }
+                ]
+            }
+        }))
+        .expect("json");
+        let _ = handle_uplink_frame(&i_folders, init1).await;
+        assert_eq!(
+            i_folders.current_config().proxy.hover_content_mode,
+            HoverDisplayMode::Replace
+        );
+        let init2 = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "initialize",
+            "params": { "rootUri": format!("file://{}", other.display()) }
+        }))
+        .expect("json");
+        let _ = handle_uplink_frame(&i_folders, init2).await;
+        assert_eq!(
+            i_folders.current_config().proxy.hover_content_mode,
+            HoverDisplayMode::Replace,
+            "second initialize must be ignored once initialized_seen is set"
+        );
+
+        // 2. rootUri fallback with percent-encoded space.
+        let i_root_uri = make_default_interceptor(ZedConfig::default());
+        let init_uri = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "rootUri": encoded_spaced_uri }
+        }))
+        .expect("json");
+        let _ = handle_uplink_frame(&i_root_uri, init_uri).await;
+        assert_eq!(
+            i_root_uri.current_config().proxy.hover_content_mode,
+            HoverDisplayMode::Replace
+        );
+
+        // 3. rootPath fallback when rootUri is non-file.
+        let i_root_path = make_default_interceptor(ZedConfig::default());
+        let init_path = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "rootUri": "https://example.com/ws",
+                "rootPath": other.display().to_string()
+            }
+        }))
+        .expect("json");
+        let _ = handle_uplink_frame(&i_root_path, init_path).await;
+        assert_eq!(
+            i_root_path.current_config().proxy.hover_content_mode,
+            HoverDisplayMode::AppendBelow
+        );
+
+        // 4. Non-file URI with no rootPath leaves defaults intact.
+        let i_non_file = make_default_interceptor(ZedConfig::default());
+        let init_non_file = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "rootUri": "https://example.com/ws" }
+        }))
+        .expect("json");
+        let _ = handle_uplink_frame(&i_non_file, init_non_file).await;
+        assert_eq!(
+            i_non_file.current_config().proxy.hover_content_mode,
+            ZedConfig::default().proxy.hover_content_mode
+        );
+    }
+
+    #[tokio::test]
+    async fn downlink_error_response_string_id_and_server_request_id_collision() {
+        let interceptor = Arc::new(make_default_interceptor(ZedConfig::default()));
+        interceptor.register_hover(RpcId::Num(77));
+        interceptor.register_hover(RpcId::Num(88));
+        interceptor.register_hover(RpcId::Str("str-hover".to_owned()));
+
+        let (tx, mut rx) = mpsc::channel(8);
+
+        // 1. Hover error response cleans up tracking and forwards unchanged.
+        let err_resp =
+            br#"{"jsonrpc":"2.0","id":77,"error":{"code":-32603,"message":"internal error"}}"#
+                .to_vec();
+        handle_downlink_frame(&interceptor, err_resp.clone(), &tx).await;
+        assert_eq!(rx.recv().await.expect("err"), err_resp);
+        assert!(!interceptor.hover_cancels.contains_key(&RpcId::Num(77)));
+
+        // 2. Server-initiated request with colliding ID 88 MUST NOT evict pending hover 88.
+        let srv_req =
+            br#"{"jsonrpc":"2.0","id":88,"method":"window/showMessageRequest","params":{}}"#
+                .to_vec();
+        handle_downlink_frame(&interceptor, srv_req.clone(), &tx).await;
+        assert_eq!(rx.recv().await.expect("srv_req"), srv_req);
+        assert!(
+            interceptor.hover_cancels.contains_key(&RpcId::Num(88)),
+            "server-to-client request sharing numeric ID must not evict pending hover"
+        );
+
+        // 3. Unrelated response ID passes through without touching remaining hovers.
+        let other_resp = br#"{"jsonrpc":"2.0","id":999,"result":[]}"#.to_vec();
+        handle_downlink_frame(&interceptor, other_resp.clone(), &tx).await;
+        assert_eq!(rx.recv().await.expect("other"), other_resp);
+        assert!(interceptor.hover_cancels.contains_key(&RpcId::Num(88)));
+
+        // 4. String RpcId null hover response cleans up cleanly.
+        let str_null = br#"{"jsonrpc":"2.0","id":"str-hover","result":null}"#.to_vec();
+        handle_downlink_frame(&interceptor, str_null.clone(), &tx).await;
+        assert_eq!(rx.recv().await.expect("str_null"), str_null);
+        assert!(
+            !interceptor
+                .hover_cancels
+                .contains_key(&RpcId::Str("str-hover".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn uplink_code_action_rewrites_matching_and_passes_unmatched_unchanged() {
+        let interceptor = make_default_interceptor(ZedConfig::default());
+        let uri = "file:///tmp/uplink_ca.rs";
+        interceptor.diag_states.insert(
+            uri.to_owned(),
+            crate::proxy::intercept::DiagUriState {
+                generation: 1,
+                seq: 1,
+                cancel: CancellationToken::new(),
+                originals: vec![crate::proxy::intercept::DiagRestoreEntry {
+                    range: (1, 0, 1, 4),
+                    translated_message: "missing semicolon\n缺少分号".to_owned(),
+                    original_message: "missing semicolon".to_owned(),
+                }],
+            },
+        );
+
+        let matching = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 5, "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": uri },
+                "context": {
+                    "diagnostics": [{
+                        "range": { "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 4 } },
+                        "message": "missing semicolon\n缺少分号"
+                    }]
+                }
+            }
+        }))
+        .expect("json");
+        let patched_bytes = handle_uplink_frame(&interceptor, matching).await;
+        let patched: Value = serde_json::from_slice(&patched_bytes).expect("parsed");
+        assert_eq!(
+            patched["params"]["context"]["diagnostics"][0]["message"],
+            "missing semicolon"
+        );
+
+        let unmatched = br#"{"jsonrpc":"2.0","id":6,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///tmp/uplink_ca.rs"},"context":{"diagnostics":[{"message":"other"}]}}}"#.to_vec();
+        assert_eq!(
+            handle_uplink_frame(&interceptor, unmatched.clone()).await,
+            unmatched
+        );
+    }
+
+    #[tokio::test]
+    async fn run_proxy_nonexistent_program_errors_and_run_proxy_io_stops_on_server_early_eof() {
+        let err = run_proxy(vec![OsString::from(
+            "/nonexistent-rstrans-proxy-target-binary",
+        )])
+        .await
+        .expect_err("nonexistent binary must fail to spawn");
+        assert!(
+            err.to_string().contains("failed to spawn target LSP"),
+            "unexpected error: {err}"
+        );
+
+        // Backend closes stdout early while client stdin remains open -> clean prompt exit.
+        let interceptor = Arc::new(make_default_interceptor(ZedConfig::default()));
+        let (_client_in_w, client_in_r) = tokio::io::duplex(4096);
+        let (client_out_w, _client_out_r) = tokio::io::duplex(4096);
+        let (server_in_w, _server_in_r) = tokio::io::duplex(4096);
+        let (server_out_w, server_out_r) = tokio::io::duplex(4096);
+
+        interceptor.register_hover(RpcId::Num(42));
+        let hover_tok = interceptor
+            .hover_cancels
+            .get(&RpcId::Num(42))
+            .expect("tracked")
+            .value()
+            .1
+            .clone();
+
+        let task = tokio::spawn(run_proxy_io(
+            client_in_r,
+            client_out_w,
+            server_in_w,
+            server_out_r,
+            Arc::clone(&interceptor),
+        ));
+
+        drop(server_out_w);
+
+        tokio::time::timeout(Duration::from_millis(250), task)
+            .await
+            .expect("run_proxy_io must terminate promptly on backend EOF")
+            .expect("join ok")
+            .expect("run_proxy_io ok");
+        assert!(hover_tok.is_cancelled());
+        assert!(
+            interceptor.hover_cancels.is_empty(),
+            "hover_cancels must be cleared on backend EOF"
+        );
+    }
 }

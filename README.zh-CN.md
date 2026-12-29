@@ -367,14 +367,15 @@ cargo fmt --check
 cargo check --workspace
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-# 运行全工作区单元测试、CLI 测试与端到端测试（449 项）
+# 运行全工作区单元测试、CLI 测试与端到端测试（781 项）
 cargo test --workspace
 
 # 生成全工作区文档（无警告）
 cargo doc --workspace --no-deps
 
-# 检查并构建 Zed Wasm 扩展
+# 检查、测试（4 项）并构建 Zed Wasm 扩展
 cargo clippy --manifest-path zed-extension/Cargo.toml --all-targets -- -W clippy::pedantic -D warnings
+cargo test --manifest-path zed-extension/Cargo.toml
 cargo build --manifest-path zed-extension/Cargo.toml --target wasm32-wasip2 --release
 ```
 

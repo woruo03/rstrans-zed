@@ -725,3 +725,461 @@ fn random_unit_signed() -> f64 {
     let normalized = f64::from(raw) / f64::from(u32::MAX);
     normalized.mul_add(2.0, -1.0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct TestClock {
+        now: Mutex<Instant>,
+    }
+
+    impl TestClock {
+        fn new() -> Self {
+            Self {
+                now: Mutex::new(Instant::now()),
+            }
+        }
+
+        fn advance(&self, delta: Duration) {
+            let mut guard = self.now.lock().expect("test clock mutex");
+            *guard += delta;
+        }
+    }
+
+    impl Clock for TestClock {
+        fn now(&self) -> Instant {
+            *self.now.lock().expect("test clock mutex")
+        }
+    }
+
+    fn cb_config(
+        base_cooldown_secs: u64,
+        captcha_base_cooldown_secs: u64,
+        max_cooldown_secs: u64,
+        failure_threshold: u32,
+        jitter_ratio: f64,
+    ) -> CircuitBreakerConfig {
+        CircuitBreakerConfig {
+            base_cooldown_secs,
+            captcha_base_cooldown_secs,
+            max_cooldown_secs,
+            failure_threshold,
+            jitter_ratio,
+        }
+    }
+
+    fn current_kind(cb: &CircuitBreaker) -> CircuitBreakerStateKind {
+        lock_circuit(&cb.inner).state.kind()
+    }
+
+    fn current_trips(cb: &CircuitBreaker) -> u32 {
+        match &lock_circuit(&cb.inner).state {
+            CircuitState::Closed { .. } => 0,
+            CircuitState::Open {
+                consecutive_trips, ..
+            }
+            | CircuitState::HalfOpen {
+                consecutive_trips, ..
+            } => *consecutive_trips,
+        }
+    }
+
+    fn current_last_error(cb: &CircuitBreaker) -> Option<String> {
+        lock_circuit(&cb.inner).last_error.clone()
+    }
+
+    #[test]
+    fn closed_to_open_to_half_open_to_closed_full_lifecycle() {
+        let clock = Arc::new(TestClock::new());
+        let clock_dyn: Arc<dyn Clock> = Arc::<TestClock>::clone(&clock);
+        let cb = CircuitBreaker::with_clock(cb_config(20, 60, 200, 3, 0.0), clock_dyn);
+
+        assert_eq!(current_kind(&cb), CircuitBreakerStateKind::Closed);
+        assert_eq!(cb.retry_after_secs(), None);
+
+        let permit = cb.acquire().expect("Closed must issue Normal permit");
+        assert!(matches!(permit, AcquirePermit::Normal { epoch: 0 }));
+        let tr = permit.record_failure(
+            &cb,
+            TripReason::RateLimited429,
+            None,
+            Some("429 hit".to_owned()),
+        );
+        assert_eq!(tr, Transition::Changed(CircuitBreakerStateKind::Open));
+        assert_eq!(current_kind(&cb), CircuitBreakerStateKind::Open);
+        assert_eq!(current_trips(&cb), 1);
+        assert_eq!(cb.retry_after_secs(), Some(20));
+        assert_eq!(current_last_error(&cb).as_deref(), Some("429 hit"));
+
+        assert_eq!(cb.acquire().expect_err("Open rejects calls"), 20);
+
+        clock.advance(Duration::from_millis(19_500));
+        assert_eq!(cb.acquire().expect_err("sub-second remaining rounds up"), 1);
+
+        clock.advance(Duration::from_millis(500));
+        assert_eq!(cb.retry_after_secs(), None);
+        let probe = cb
+            .acquire()
+            .expect("elapsed cooldown transitions to HalfOpen");
+        assert!(matches!(probe, AcquirePermit::Probe(_)));
+        assert_eq!(current_kind(&cb), CircuitBreakerStateKind::HalfOpen);
+        assert_eq!(cb.retry_after_secs(), Some(1));
+        assert_eq!(
+            cb.acquire().expect_err("second caller blocked in HalfOpen"),
+            1
+        );
+
+        let closed = probe.record_success(&cb);
+        assert_eq!(closed, Transition::Changed(CircuitBreakerStateKind::Closed));
+        assert_eq!(current_kind(&cb), CircuitBreakerStateKind::Closed);
+        assert_eq!(current_trips(&cb), 0);
+        assert_eq!(cb.retry_after_secs(), None);
+        assert_eq!(current_last_error(&cb), None);
+    }
+
+    #[test]
+    fn half_open_failure_reopens_with_exponential_backoff_and_max_cap() {
+        let clock = Arc::new(TestClock::new());
+        let clock_dyn: Arc<dyn Clock> = Arc::<TestClock>::clone(&clock);
+        let cb = CircuitBreaker::with_clock(cb_config(10, 40, 50, 2, 0.0), clock_dyn);
+
+        assert_eq!(
+            cb.record_failure(TripReason::RateLimited429, None),
+            Transition::Changed(CircuitBreakerStateKind::Open)
+        );
+        assert_eq!(current_trips(&cb), 1);
+        assert_eq!(cb.retry_after_secs(), Some(10));
+
+        // 1st HalfOpen probe fails -> 10 * 2^1 = 20s
+        clock.advance(Duration::from_secs(10));
+        let p1 = cb.acquire().expect("probe 1");
+        assert_eq!(
+            p1.record_failure(&cb, TripReason::ConsecutiveFailures, None, None),
+            Transition::Changed(CircuitBreakerStateKind::Open)
+        );
+        assert_eq!(current_trips(&cb), 2);
+        assert_eq!(cb.retry_after_secs(), Some(20));
+
+        // 2nd HalfOpen probe fails -> 10 * 2^2 = 40s
+        clock.advance(Duration::from_secs(20));
+        let p2 = cb.acquire().expect("probe 2");
+        assert_eq!(
+            p2.record_failure(&cb, TripReason::ConsecutiveFailures, None, None),
+            Transition::Changed(CircuitBreakerStateKind::Open)
+        );
+        assert_eq!(current_trips(&cb), 3);
+        assert_eq!(cb.retry_after_secs(), Some(40));
+
+        // 3rd HalfOpen probe fails -> 10 * 2^3 = 80s capped at 50s
+        clock.advance(Duration::from_secs(40));
+        let p3 = cb.acquire().expect("probe 3");
+        assert_eq!(
+            p3.record_failure(&cb, TripReason::RateLimited429, None, None),
+            Transition::Changed(CircuitBreakerStateKind::Open)
+        );
+        assert_eq!(current_trips(&cb), 4);
+        assert_eq!(cb.retry_after_secs(), Some(50));
+    }
+
+    #[test]
+    fn failure_threshold_boundaries_and_success_resetting_streak() {
+        let clock = Arc::new(TestClock::new());
+        let clock_dyn: Arc<dyn Clock> = Arc::<TestClock>::clone(&clock);
+        let cb = CircuitBreaker::with_clock(cb_config(15, 60, 120, 3, 0.0), clock_dyn);
+
+        assert_eq!(
+            cb.record_failure(TripReason::ConsecutiveFailures, None),
+            Transition::Unchanged
+        );
+        assert_eq!(
+            cb.record_failure(TripReason::ConsecutiveFailures, None),
+            Transition::Unchanged
+        );
+        assert_eq!(current_kind(&cb), CircuitBreakerStateKind::Closed);
+
+        // Success in Closed resets consecutive_failures back to 0 without changing state.
+        let p = cb.acquire().expect("closed permit");
+        assert_eq!(p.record_success(&cb), Transition::Unchanged);
+        assert_eq!(current_kind(&cb), CircuitBreakerStateKind::Closed);
+
+        // Need a fresh full streak of 3 failures to trip now.
+        assert_eq!(
+            cb.record_failure(TripReason::ConsecutiveFailures, None),
+            Transition::Unchanged
+        );
+        assert_eq!(
+            cb.record_failure(TripReason::ConsecutiveFailures, None),
+            Transition::Unchanged
+        );
+        assert_eq!(current_kind(&cb), CircuitBreakerStateKind::Closed);
+        assert_eq!(
+            cb.record_failure(TripReason::ConsecutiveFailures, None),
+            Transition::Changed(CircuitBreakerStateKind::Open)
+        );
+        assert_eq!(cb.retry_after_secs(), Some(15));
+
+        // failure_threshold == 0 clamps safely to 1.
+        let clock_dyn2: Arc<dyn Clock> = Arc::<TestClock>::clone(&clock);
+        let cb_zero = CircuitBreaker::with_clock(cb_config(10, 30, 60, 0, 0.0), clock_dyn2);
+        assert_eq!(
+            cb_zero.record_failure(TripReason::ConsecutiveFailures, None),
+            Transition::Changed(CircuitBreakerStateKind::Open)
+        );
+    }
+
+    #[test]
+    fn captcha_vs_normal_cooldown_and_immediate_trip_reasons() {
+        let clock = Arc::new(TestClock::new());
+        let mk = |c: &Arc<TestClock>| {
+            let dyn_c: Arc<dyn Clock> = Arc::<TestClock>::clone(c);
+            CircuitBreaker::with_clock(cb_config(15, 90, 300, 5, 0.0), dyn_c)
+        };
+
+        let cb_429 = mk(&clock);
+        assert_eq!(
+            cb_429.record_failure(TripReason::RateLimited429, None),
+            Transition::Changed(CircuitBreakerStateKind::Open)
+        );
+        assert_eq!(cb_429.retry_after_secs(), Some(15));
+
+        let cb_403 = mk(&clock);
+        assert_eq!(
+            cb_403.record_failure(TripReason::QuotaForbidden403, None),
+            Transition::Changed(CircuitBreakerStateKind::Open)
+        );
+        assert_eq!(cb_403.retry_after_secs(), Some(15));
+
+        let cb_cap = mk(&clock);
+        assert_eq!(
+            cb_cap.record_failure(TripReason::CaptchaDetected, None),
+            Transition::Changed(CircuitBreakerStateKind::Open)
+        );
+        assert_eq!(cb_cap.retry_after_secs(), Some(90));
+
+        // Explicit failure while already Open escalates cooldown and returns Unchanged.
+        assert_eq!(
+            cb_cap.record_failure(TripReason::CaptchaDetected, None),
+            Transition::Unchanged
+        );
+        assert_eq!(current_trips(&cb_cap), 2);
+        assert_eq!(cb_cap.retry_after_secs(), Some(180));
+    }
+
+    #[test]
+    fn jitter_bounds_and_high_shift_saturation() {
+        let clock = Arc::new(TestClock::new());
+        let clock_dyn: Arc<dyn Clock> = Arc::<TestClock>::clone(&clock);
+        // jitter_ratio > 0.5 clamps to 0.5; base=100 -> [50, 150].
+        let cb = CircuitBreaker::with_clock(cb_config(100, 100, 500, 1, 0.9), clock_dyn);
+        for _ in 0..32 {
+            cb.reset();
+            cb.record_failure(TripReason::RateLimited429, None);
+            let secs = cb.retry_after_secs().expect("open cooldown");
+            assert!(
+                (50..=150).contains(&secs),
+                "jittered cooldown must stay within +/-50% of 100s, got {secs}"
+            );
+        }
+
+        // Negative jitter_ratio clamps to 0.0 (exact deterministic cooldown) and shift >= 30 caps cleanly.
+        let clock_dyn2: Arc<dyn Clock> = Arc::<TestClock>::clone(&clock);
+        let cb_neg = CircuitBreaker::with_clock(cb_config(10, 10, 120, 1, -0.5), clock_dyn2);
+        for _ in 0..35 {
+            cb_neg.record_failure(TripReason::RateLimited429, None);
+        }
+        assert_eq!(cb_neg.retry_after_secs(), Some(120));
+    }
+
+    #[test]
+    fn reset_semantics_and_stale_probe_guard_drop_safety() {
+        let clock = Arc::new(TestClock::new());
+        let clock_dyn: Arc<dyn Clock> = Arc::<TestClock>::clone(&clock);
+        let cb = CircuitBreaker::with_clock(cb_config(10, 30, 60, 3, 0.0), clock_dyn);
+
+        // Clean Closed reset returns Unchanged.
+        assert_eq!(cb.reset(), Transition::Unchanged);
+
+        // Closed with partial failure streak returns Changed(Closed) on reset.
+        cb.record_failure(TripReason::ConsecutiveFailures, None);
+        assert_eq!(
+            cb.reset(),
+            Transition::Changed(CircuitBreakerStateKind::Closed)
+        );
+
+        // Open -> HalfOpen -> acquire stale probe -> reset -> re-open -> HalfOpen -> acquire new probe.
+        cb.record_failure(TripReason::RateLimited429, None);
+        clock.advance(Duration::from_secs(10));
+        let stale_probe = cb.acquire().expect("stale probe");
+        assert_eq!(
+            cb.reset(),
+            Transition::Changed(CircuitBreakerStateKind::Closed)
+        );
+
+        cb.record_failure(TripReason::RateLimited429, None);
+        clock.advance(Duration::from_secs(10));
+        let active_probe = cb.acquire().expect("active probe");
+
+        // Dropping stale_probe must NOT clear active_probe's probe_in_flight flag!
+        drop(stale_probe);
+        assert_eq!(
+            cb.acquire().expect_err("active probe must still hold gate"),
+            1
+        );
+        assert_eq!(cb.retry_after_secs(), Some(1));
+
+        // Stale probe record_success after reset returns Unchanged.
+        cb.record_failure(TripReason::RateLimited429, None);
+        clock.advance(Duration::from_secs(20));
+        let probe_for_stale_ok = cb.acquire().expect("probe before reset");
+        cb.reset();
+        assert_eq!(
+            probe_for_stale_ok.record_success(&cb),
+            Transition::Unchanged
+        );
+
+        drop(active_probe);
+    }
+
+    #[test]
+    fn update_config_applies_in_place_without_losing_state() {
+        let clock = Arc::new(TestClock::new());
+        let clock_dyn: Arc<dyn Clock> = Arc::<TestClock>::clone(&clock);
+        let cb = CircuitBreaker::with_clock(cb_config(10, 30, 60, 5, 0.0), clock_dyn);
+
+        cb.record_failure(TripReason::ConsecutiveFailures, None);
+        assert_eq!(current_kind(&cb), CircuitBreakerStateKind::Closed);
+
+        // Lower failure_threshold to 2 while keeping existing 1 failure -> next failure trips!
+        cb.update_config(cb_config(25, 60, 100, 2, 0.0));
+        assert_eq!(
+            cb.record_failure(TripReason::ConsecutiveFailures, None),
+            Transition::Changed(CircuitBreakerStateKind::Open)
+        );
+        assert_eq!(cb.retry_after_secs(), Some(25));
+    }
+
+    #[tokio::test]
+    async fn concurrent_half_open_probe_gating_and_retry_after_drop() {
+        let clock = Arc::new(TestClock::new());
+        let clock_dyn: Arc<dyn Clock> = Arc::<TestClock>::clone(&clock);
+        let cb = Arc::new(CircuitBreaker::with_clock(
+            cb_config(5, 20, 60, 1, 0.0),
+            clock_dyn,
+        ));
+        cb.record_failure(TripReason::RateLimited429, None);
+        clock.advance(Duration::from_secs(5));
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let winners = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let cb_c = Arc::clone(&cb);
+            let bar = Arc::clone(&barrier);
+            let w = Arc::clone(&winners);
+            tasks.push(tokio::spawn(async move {
+                bar.wait().await;
+                if let Ok(permit) = cb_c.acquire() {
+                    w.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    // Drop without resolving so the probe slot releases cleanly.
+                    drop(permit);
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.expect("join probe waiter");
+        }
+        assert_eq!(winners.load(Ordering::SeqCst), 1);
+        assert_eq!(current_kind(&cb), CircuitBreakerStateKind::HalfOpen);
+        let next_probe = cb
+            .acquire()
+            .expect("released HalfOpen slot must accept next probe");
+        assert_eq!(
+            next_probe.record_success(&cb),
+            Transition::Changed(CircuitBreakerStateKind::Closed)
+        );
+    }
+
+    #[test]
+    fn parse_retry_after_at_handles_integers_http_dates_leap_years_and_invalid() {
+        // 2024-02-28 23:59:59.200 UTC
+        let now = UNIX_EPOCH + Duration::new(1_709_164_799, 200_000_000);
+
+        assert_eq!(
+            parse_retry_after_at("  45  ", now),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(parse_retry_after_at("", now), None);
+        assert_eq!(parse_retry_after_at("   ", now), None);
+        assert_eq!(parse_retry_after_at("0", now), None);
+        assert_eq!(parse_retry_after_at("-10", now), None);
+
+        // Sub-second future IMF-fixdate (0.8s ahead -> rounds up to 1s).
+        assert_eq!(
+            parse_retry_after_at("Thu, 29 Feb 2024 00:00:00 gmt", now),
+            Some(Duration::from_secs(1))
+        );
+        // Past date returns None.
+        assert_eq!(
+            parse_retry_after_at("Wed, 28 Feb 2024 23:59:59 GMT", now),
+            None
+        );
+        // RFC 850 2-digit year < 70 -> 20xx, >= 70 -> 19xx.
+        let y1994 = UNIX_EPOCH + Duration::from_secs(784_111_700); // 1994-11-06 08:48:20 UTC
+        assert_eq!(
+            parse_retry_after_at("Sunday, 06-Nov-94 08:49:37 GMT", y1994),
+            Some(Duration::from_secs(77))
+        );
+        assert_eq!(
+            parse_retry_after_at("Sunday, 06-Nov-94 08:49:37 GMT", now),
+            None
+        );
+        // ANSI C asctime format.
+        assert_eq!(
+            parse_retry_after_at("Thu Feb 29 00:01:00 2024", now),
+            Some(Duration::from_secs(61))
+        );
+
+        // Leap year rules: 2000 (leap), 2100 (century non-leap), Apr 31, invalid timezone/tokens.
+        assert!(is_leap_year(2000));
+        assert!(!is_leap_year(2100));
+        assert_eq!(days_in_month(2024, 2), 29);
+        assert_eq!(days_in_month(2100, 2), 28);
+        assert_eq!(days_in_month(2024, 13), 0);
+
+        for invalid in [
+            "Thu, 29 Feb 2100 00:00:00 GMT",
+            "Tue, 31 Apr 2030 00:00:00 GMT",
+            "Tue, 00 Jan 2030 00:00:00 GMT",
+            "Tue, 01 Foo 2030 00:00:00 GMT",
+            "Tue, 01 Jan 2030 00:00:00 UTC",
+            "Tue, 01 Jan 2030 00:60:00 GMT",
+            "Tue, 01 Jan 2030 00:00:60 GMT",
+            "Tue, 01 Jan 2030 00:00:00:00 GMT",
+            "Sunday, 06-Nov-94-extra 08:49:37 GMT",
+            "too many tokens a b c d e f g",
+        ] {
+            assert_eq!(
+                parse_retry_after_at(invalid, now),
+                None,
+                "invalid Retry-After {invalid:?} must return None"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_enabled_and_u64_to_f64_lossy_conversions() {
+        assert_eq!(ProviderEnabled::from(true), ProviderEnabled::Enabled);
+        assert_eq!(ProviderEnabled::from(false), ProviderEnabled::Disabled);
+        assert!(ProviderEnabled::Enabled.as_flag());
+        assert!(!ProviderEnabled::Disabled.as_flag());
+
+        assert!((u64_to_f64_lossy(0) - 0.0).abs() < f64::EPSILON);
+        assert!((u64_to_f64_lossy(42) - 42.0).abs() < f64::EPSILON);
+        assert!((u64_to_f64_lossy(1u64 << 32) - 4_294_967_296.0).abs() < f64::EPSILON);
+        assert!(u64_to_f64_lossy(u64::MAX).is_finite());
+    }
+}

@@ -362,3 +362,657 @@ async fn proxy_e2e_replace_mode_and_disabled_passthrough() {
     );
     disabled_harness.finish().await;
 }
+
+#[derive(Clone, Copy)]
+enum ToggleState {
+    Enabled,
+    Disabled,
+}
+
+impl ToggleState {
+    const fn as_flag(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
+fn write_proxy_toggles(
+    cfg_file: &std::path::Path,
+    mock_uri: &str,
+    hover: ToggleState,
+    diagnostics: ToggleState,
+) {
+    std::fs::write(
+        cfg_file,
+        serde_json::to_string(&json!({
+            "providers": [{
+                "id": "mock",
+                "type": "openaiCompatible",
+                "enabled": true,
+                "baseUrl": format!("{mock_uri}/v1"),
+                "model": "test",
+                "apiKey": "k"
+            }],
+            "proxy": {
+                "translateHover": hover.as_flag(),
+                "translateDiagnostics": diagnostics.as_flag()
+            }
+        }))
+        .expect("json"),
+    )
+    .expect("write cfg");
+}
+
+#[tokio::test]
+async fn proxy_e2e_hover_marked_string_variants_plaintext_and_non_hover_passthrough() {
+    let mock_server = MockServer::start().await;
+    mount_openai_translation(&mock_server, "悬停文档译文", 0).await;
+
+    let cfg = mock_openai_config(format!("{}/v1", mock_server.uri()));
+    let mut harness = TestProxyHarness::spawn(cfg);
+
+    // 1. Plain string MarkedString.
+    let req1 = json!({ "jsonrpc": "2.0", "id": 1, "method": "textDocument/hover", "params": {} });
+    harness.send_from_zed(&req1).await;
+    assert_eq!(harness.recv_at_server().await, req1);
+    harness
+        .send_from_server(
+            &json!({ "jsonrpc": "2.0", "id": 1, "result": { "contents": "Plain marked string." } }),
+        )
+        .await;
+    let r1 = harness.recv_at_zed().await;
+    assert_eq!(r1["result"]["contents"]["kind"], "markdown");
+    assert!(
+        r1["result"]["contents"]["value"]
+            .as_str()
+            .expect("v")
+            .contains("悬停文档译文")
+    );
+
+    // 2. MarkedString array with `{language, value}` + prose.
+    let req2 = json!({ "jsonrpc": "2.0", "id": 2, "method": "textDocument/hover", "params": {} });
+    harness.send_from_zed(&req2).await;
+    let _ = harness.recv_at_server().await;
+    harness
+        .send_from_server(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+                "contents": [
+                    { "language": "rust", "value": "fn compute() -> usize" },
+                    "Computes the total size."
+                ]
+            }
+        }))
+        .await;
+    let r2 = harness.recv_at_zed().await;
+    let v2 = r2["result"]["contents"]["value"].as_str().expect("v2");
+    assert!(v2.contains("fn compute() -> usize") && v2.contains("悬停文档译文"));
+
+    // 3. MarkupContent with plaintext kind stays plaintext.
+    let req3 = json!({ "jsonrpc": "2.0", "id": 3, "method": "textDocument/hover", "params": {} });
+    harness.send_from_zed(&req3).await;
+    let _ = harness.recv_at_server().await;
+    harness
+        .send_from_server(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": { "contents": { "kind": "plaintext", "value": "Plaintext hover." } }
+        }))
+        .await;
+    let r3 = harness.recv_at_zed().await;
+    assert_eq!(r3["result"]["contents"]["kind"], "plaintext");
+    assert!(
+        r3["result"]["contents"]["value"]
+            .as_str()
+            .expect("v3")
+            .contains("悬停文档译文")
+    );
+
+    // 4. Null hover, error hover, and non-hover traffic pass through untouched without calling mock.
+    let reqs_before = mock_server.received_requests().await.expect("reqs").len();
+    let def_req =
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "textDocument/definition", "params": {} });
+    harness.send_from_zed(&def_req).await;
+    assert_eq!(harness.recv_at_server().await, def_req);
+    let def_resp = json!({ "jsonrpc": "2.0", "id": 4, "result": [{ "uri": "file:///tmp/a.rs" }] });
+    harness.send_from_server(&def_resp).await;
+    assert_eq!(harness.recv_at_zed().await, def_resp);
+
+    let log_notif = json!({ "jsonrpc": "2.0", "method": "window/logMessage", "params": { "type": 3, "message": "ready" } });
+    harness.send_from_server(&log_notif).await;
+    assert_eq!(harness.recv_at_zed().await, log_notif);
+
+    let req5 = json!({ "jsonrpc": "2.0", "id": 5, "method": "textDocument/hover", "params": {} });
+    harness.send_from_zed(&req5).await;
+    let _ = harness.recv_at_server().await;
+    let null_resp = json!({ "jsonrpc": "2.0", "id": 5, "result": null });
+    harness.send_from_server(&null_resp).await;
+    assert_eq!(harness.recv_at_zed().await, null_resp);
+
+    assert_eq!(
+        mock_server.received_requests().await.expect("reqs").len(),
+        reqs_before,
+        "non-hover and null hover must not invoke translation provider"
+    );
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn proxy_e2e_numeric_id_concurrent_hovers_cancel_only_target() {
+    let mock_server = MockServer::start().await;
+    mount_openai_translation(&mock_server, "并发悬停译文", 250).await;
+
+    let mut cfg = mock_openai_config(format!("{}/v1", mock_server.uri()));
+    cfg.proxy.hover_timeout_ms = 2_000;
+    let mut harness = TestProxyHarness::spawn(cfg);
+
+    for id in [100, 101] {
+        let req =
+            json!({ "jsonrpc": "2.0", "id": id, "method": "textDocument/hover", "params": {} });
+        harness.send_from_zed(&req).await;
+        assert_eq!(harness.recv_at_server().await, req);
+    }
+
+    harness
+        .send_from_server(&json!({
+            "jsonrpc": "2.0", "id": 100,
+            "result": { "contents": { "kind": "markdown", "value": "First hover text." } }
+        }))
+        .await;
+    harness
+        .send_from_server(&json!({
+            "jsonrpc": "2.0", "id": 101,
+            "result": { "contents": { "kind": "markdown", "value": "Second hover text." } }
+        }))
+        .await;
+
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let cancel_100 =
+        json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": 100 } });
+    harness.send_from_zed(&cancel_100).await;
+    assert_eq!(harness.recv_at_server().await, cancel_100);
+
+    let first = harness.recv_at_zed().await;
+    let second = harness.recv_at_zed().await;
+    let (resp_100, resp_101) = if first["id"] == 100 {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(resp_100["id"], 100);
+    assert_eq!(resp_100["result"]["contents"]["value"], "First hover text.");
+    assert_eq!(resp_101["id"], 101);
+    let val_101 = resp_101["result"]["contents"]["value"]
+        .as_str()
+        .expect("v101");
+    assert!(
+        val_101.contains("并发悬停译文") && val_101.contains("Second hover text."),
+        "uncancelled hover 101 must complete with translation: {val_101}"
+    );
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn proxy_e2e_code_action_multiple_diagnostics_selective_restore_and_empty_clear() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{ "message": { "content": "[\"未使用的导入\", \"缺少分号\"]" } }]
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let cfg = mock_openai_config(format!("{}/v1", mock_server.uri()));
+    let mut harness = TestProxyHarness::spawn(cfg);
+
+    let uri = "file:///tmp/multi_diag.rs";
+    let r1 =
+        json!({ "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 5 } });
+    let r2 =
+        json!({ "start": { "line": 4, "character": 2 }, "end": { "line": 4, "character": 8 } });
+    let r3 =
+        json!({ "start": { "line": 9, "character": 0 }, "end": { "line": 9, "character": 3 } });
+
+    harness
+        .send_from_server(&json!({
+            "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": uri,
+                "diagnostics": [
+                    { "range": r1, "message": "unused import" },
+                    { "range": r2, "message": "expected semicolon" }
+                ]
+            }
+        }))
+        .await;
+
+    let p1 = harness.recv_at_zed().await;
+    assert_eq!(p1["params"]["diagnostics"][0]["message"], "unused import");
+    assert_eq!(
+        p1["params"]["diagnostics"][1]["message"],
+        "expected semicolon"
+    );
+
+    let p2 = harness.recv_at_zed().await;
+    let m1 = p2["params"]["diagnostics"][0]["message"]
+        .as_str()
+        .expect("m1")
+        .to_owned();
+    let m2 = p2["params"]["diagnostics"][1]["message"]
+        .as_str()
+        .expect("m2")
+        .to_owned();
+    assert!(m1.contains("未使用的导入") && m2.contains("缺少分号"));
+
+    // Send codeAction carrying both translated diagnostics plus an unrelated 3rd diagnostic.
+    harness
+        .send_from_zed(&json!({
+            "jsonrpc": "2.0", "id": 30, "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": uri },
+                "range": r1,
+                "context": {
+                    "diagnostics": [
+                        { "range": r1, "message": m1 },
+                        { "range": r2, "message": m2 },
+                        { "range": r3, "message": "other linter hint" }
+                    ]
+                }
+            }
+        }))
+        .await;
+    let srv_ca = harness.recv_at_server().await;
+    assert_eq!(
+        srv_ca["params"]["context"]["diagnostics"][0]["message"],
+        "unused import"
+    );
+    assert_eq!(
+        srv_ca["params"]["context"]["diagnostics"][1]["message"],
+        "expected semicolon"
+    );
+    assert_eq!(
+        srv_ca["params"]["context"]["diagnostics"][2]["message"],
+        "other linter hint"
+    );
+
+    // Empty diagnostics clear resets restore table so old translated messages stay untouched.
+    let clear = json!({
+        "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+        "params": { "uri": uri, "diagnostics": [] }
+    });
+    harness.send_from_server(&clear).await;
+    assert_eq!(harness.recv_at_zed().await, clear);
+
+    harness
+        .send_from_zed(&json!({
+            "jsonrpc": "2.0", "id": 31, "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": uri },
+                "range": r1,
+                "context": { "diagnostics": [{ "range": r1, "message": m1 }] }
+            }
+        }))
+        .await;
+    let srv_ca2 = harness.recv_at_server().await;
+    assert_eq!(
+        srv_ca2["params"]["context"]["diagnostics"][0]["message"], m1,
+        "after empty diagnostics clear, old restore entries must be dropped"
+    );
+    harness.finish().await;
+}
+
+struct DiagnosticResponder {
+    gen1_seen: std::sync::Arc<tokio::sync::Notify>,
+    closing_seen: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl wiremock::Respond for DiagnosticResponder {
+    fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+        let body = String::from_utf8_lossy(&req.body);
+        if body.contains("gen1 msg") {
+            self.gen1_seen.notify_one();
+            wiremock::ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(220))
+                .set_body_json(json!({ "choices": [{ "message": { "content": "过期旧译文" } }] }))
+        } else if body.contains("closing msg") {
+            self.closing_seen.notify_one();
+            wiremock::ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(220))
+                .set_body_json(json!({ "choices": [{ "message": { "content": "已关闭旧译文" } }] }))
+        } else {
+            wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "最新二代译文" } }]
+            }))
+        }
+    }
+}
+
+#[tokio::test]
+async fn proxy_e2e_rapid_diagnostics_supersede_and_did_close_drops_stale_phase2() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+    use wiremock::Mock;
+    use wiremock::matchers::{method, path};
+
+    let gen1_seen = Arc::new(Notify::new());
+    let closing_seen = Arc::new(Notify::new());
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(DiagnosticResponder {
+            gen1_seen: Arc::clone(&gen1_seen),
+            closing_seen: Arc::clone(&closing_seen),
+        })
+        .mount(&mock_server)
+        .await;
+
+    let cfg = mock_openai_config(format!("{}/v1", mock_server.uri()));
+    let mut harness = TestProxyHarness::spawn(cfg);
+    let range =
+        json!({ "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 4 } });
+
+    // Case A: Rapid supersede while gen1 is in flight -> gen2 wins, stale gen1 never emitted.
+    let uri_a = "file:///tmp/rapid_a.rs";
+    harness
+        .send_from_server(&json!({
+            "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+            "params": { "uri": uri_a, "diagnostics": [{ "range": range, "message": "gen1 msg" }] }
+        }))
+        .await;
+    assert_eq!(
+        harness.recv_at_zed().await["params"]["diagnostics"][0]["message"],
+        "gen1 msg"
+    );
+    gen1_seen.notified().await;
+
+    harness
+        .send_from_server(&json!({
+            "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+            "params": { "uri": uri_a, "diagnostics": [{ "range": range, "message": "gen2 msg" }] }
+        }))
+        .await;
+    assert_eq!(
+        harness.recv_at_zed().await["params"]["diagnostics"][0]["message"],
+        "gen2 msg"
+    );
+    let gen2_p2 = harness.recv_at_zed().await;
+    assert_eq!(
+        gen2_p2["params"]["diagnostics"][0]["message"],
+        "gen2 msg\n最新二代译文"
+    );
+
+    // Case B: Slow publish on uri_b followed by didClose while in flight -> stale phase-2 dropped.
+    let uri_b = "file:///tmp/rapid_b.rs";
+    harness
+        .send_from_server(&json!({
+            "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+            "params": { "uri": uri_b, "diagnostics": [{ "range": range, "message": "closing msg" }] }
+        }))
+        .await;
+    assert_eq!(
+        harness.recv_at_zed().await["params"]["diagnostics"][0]["message"],
+        "closing msg"
+    );
+    closing_seen.notified().await;
+
+    let did_close = json!({
+        "jsonrpc": "2.0", "method": "textDocument/didClose",
+        "params": { "textDocument": { "uri": uri_b } }
+    });
+    harness.send_from_zed(&did_close).await;
+    assert_eq!(harness.recv_at_server().await, did_close);
+
+    // Wait past the 220ms slow delay and send a sentinel frame to prove no stale phase-2 arrived.
+    tokio::time::sleep(std::time::Duration::from_millis(280)).await;
+    let sentinel = json!({ "jsonrpc": "2.0", "method": "window/logMessage", "params": { "message": "sentinel" } });
+    harness.send_from_server(&sentinel).await;
+    assert_eq!(
+        harness.recv_at_zed().await,
+        sentinel,
+        "stale phase-2 from superseded gen1 or closed uri_b must never reach Zed"
+    );
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn proxy_e2e_hot_reload_toggles_hover_and_diagnostics_mid_session() {
+    let mock_server = MockServer::start().await;
+    mount_openai_translation(&mock_server, "动态开关译文", 0).await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let zed_dir = dir.path().join(".zed");
+    std::fs::create_dir_all(&zed_dir).expect("mkdir .zed");
+    let cfg_file = zed_dir.join("rstrans.json");
+    write_proxy_toggles(
+        &cfg_file,
+        &mock_server.uri(),
+        ToggleState::Enabled,
+        ToggleState::Enabled,
+    );
+
+    let cfg = mock_openai_config(format!("{}/v1", mock_server.uri()));
+    let mut harness = TestProxyHarness::spawn(cfg);
+
+    let init = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "workspaceFolders": [{ "uri": format!("file://{}", dir.path().display()), "name": "ws" }] }
+    });
+    harness.send_from_zed(&init).await;
+    let _ = harness.recv_at_server().await;
+
+    // 1. Toggle both features OFF mid-session via didChangeConfiguration.
+    write_proxy_toggles(
+        &cfg_file,
+        &mock_server.uri(),
+        ToggleState::Disabled,
+        ToggleState::Disabled,
+    );
+    let dcc = json!({ "jsonrpc": "2.0", "method": "workspace/didChangeConfiguration", "params": { "settings": {} } });
+    harness.send_from_zed(&dcc).await;
+    let _ = harness.recv_at_server().await;
+
+    let h_off = json!({ "jsonrpc": "2.0", "id": 10, "method": "textDocument/hover", "params": {} });
+    harness.send_from_zed(&h_off).await;
+    let _ = harness.recv_at_server().await;
+    let h_off_resp = json!({ "jsonrpc": "2.0", "id": 10, "result": { "contents": { "kind": "markdown", "value": "Off hover." } } });
+    harness.send_from_server(&h_off_resp).await;
+    assert_eq!(harness.recv_at_zed().await, h_off_resp);
+
+    let range =
+        json!({ "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 2 } });
+    let d_off = json!({
+        "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+        "params": { "uri": "file:///tmp/toggle.rs", "diagnostics": [{ "range": range, "message": "off diag" }] }
+    });
+    harness.send_from_server(&d_off).await;
+    assert_eq!(harness.recv_at_zed().await, d_off);
+    assert_eq!(
+        mock_server.received_requests().await.expect("reqs").len(),
+        0,
+        "disabled proxy must not contact upstream provider"
+    );
+
+    // 2. Toggle both features back ON mid-session and confirm live translation resumes.
+    write_proxy_toggles(
+        &cfg_file,
+        &mock_server.uri(),
+        ToggleState::Enabled,
+        ToggleState::Enabled,
+    );
+    harness.send_from_zed(&dcc).await;
+    let _ = harness.recv_at_server().await;
+
+    let h_on = json!({ "jsonrpc": "2.0", "id": 11, "method": "textDocument/hover", "params": {} });
+    harness.send_from_zed(&h_on).await;
+    let _ = harness.recv_at_server().await;
+    harness
+        .send_from_server(&json!({ "jsonrpc": "2.0", "id": 11, "result": { "contents": { "kind": "markdown", "value": "Resumed hover." } } }))
+        .await;
+    let resumed_hover = harness.recv_at_zed().await;
+    assert!(
+        resumed_hover["result"]["contents"]["value"]
+            .as_str()
+            .expect("v")
+            .contains("动态开关译文")
+    );
+
+    harness
+        .send_from_server(&json!({
+            "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+            "params": { "uri": "file:///tmp/toggle.rs", "diagnostics": [{ "range": range, "message": "resumed diag" }] }
+        }))
+        .await;
+    assert_eq!(
+        harness.recv_at_zed().await["params"]["diagnostics"][0]["message"],
+        "resumed diag"
+    );
+    let p2 = harness.recv_at_zed().await;
+    assert!(
+        p2["params"]["diagnostics"][0]["message"]
+            .as_str()
+            .expect("p2")
+            .contains("动态开关译文")
+    );
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn proxy_e2e_shutdown_exit_direct_exit_and_early_backend_eof() {
+    use rstrans_cache::{CacheBackend, TranslationCache};
+    use rstrans_engine::TranslationEngine;
+    use rstrans_lsp::proxy::intercept::ProxyInterceptor;
+    use rstrans_lsp::proxy::{read_lsp_frame, run_proxy_io, write_lsp_frame};
+    use rstrans_lsp::store::CacheStoreAdapter;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{BufReader, duplex};
+
+    // A: Clean shutdown + exit sequence.
+    let mock_a = MockServer::start().await;
+    let mut harness_a = TestProxyHarness::spawn(mock_openai_config(format!("{}/v1", mock_a.uri())));
+    let shutdown_req = json!({ "jsonrpc": "2.0", "id": 1, "method": "shutdown", "params": null });
+    harness_a.send_from_zed(&shutdown_req).await;
+    assert_eq!(harness_a.recv_at_server().await, shutdown_req);
+    let shutdown_resp = json!({ "jsonrpc": "2.0", "id": 1, "result": null });
+    harness_a.send_from_server(&shutdown_resp).await;
+    assert_eq!(harness_a.recv_at_zed().await, shutdown_resp);
+    let exit_notif = json!({ "jsonrpc": "2.0", "method": "exit", "params": null });
+    harness_a.send_from_zed(&exit_notif).await;
+    assert_eq!(harness_a.recv_at_server().await, exit_notif);
+    harness_a.finish().await;
+
+    // B: Direct exit without prior shutdown.
+    let mock_b = MockServer::start().await;
+    let mut harness_b = TestProxyHarness::spawn(mock_openai_config(format!("{}/v1", mock_b.uri())));
+    harness_b.send_from_zed(&exit_notif).await;
+    assert_eq!(harness_b.recv_at_server().await, exit_notif);
+    harness_b.finish().await;
+
+    // C: Backend early EOF while client stdin remains open and a slow hover is in flight.
+    let mock_c = MockServer::start().await;
+    mount_openai_translation(&mock_c, "不应卡死", 500).await;
+    let cfg = mock_openai_config(format!("{}/v1", mock_c.uri()));
+    let rt_cfg = cfg.to_runtime_config().expect("rt");
+    let cache =
+        TranslationCache::open(CacheBackend::InMemory, rt_cfg.cache.clone()).expect("cache");
+    let engine =
+        TranslationEngine::new(rt_cfg, Arc::new(CacheStoreAdapter::new(cache))).expect("eng");
+    let interceptor = Arc::new(ProxyInterceptor::new(engine, cfg));
+
+    let (mut zed_w, proxy_in_r) = duplex(8192);
+    let (proxy_out_w, _zed_r) = duplex(8192);
+    let (proxy_to_srv_w, srv_in_r) = duplex(8192);
+    let (mut srv_w, proxy_from_srv_r) = duplex(8192);
+    let proxy_task = tokio::spawn(run_proxy_io(
+        proxy_in_r,
+        proxy_out_w,
+        proxy_to_srv_w,
+        proxy_from_srv_r,
+        interceptor,
+    ));
+
+    let h_req = br#"{"jsonrpc":"2.0","id":9,"method":"textDocument/hover","params":{}}"#;
+    write_lsp_frame(&mut zed_w, h_req).await.expect("zed write");
+    let mut srv_reader = BufReader::new(srv_in_r);
+    assert_eq!(
+        read_lsp_frame(&mut srv_reader)
+            .await
+            .expect("r")
+            .expect("f"),
+        h_req
+    );
+    let h_resp = br#"{"jsonrpc":"2.0","id":9,"result":{"contents":{"kind":"markdown","value":"Slow hover."}}}"#;
+    write_lsp_frame(&mut srv_w, h_resp)
+        .await
+        .expect("srv write");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // Backend abruptly exits (EOF) while zed_w is still held open!
+    drop(srv_w);
+
+    tokio::time::timeout(Duration::from_millis(400), proxy_task)
+        .await
+        .expect("proxy must terminate promptly on backend early EOF")
+        .expect("join ok")
+        .expect("proxy ok");
+    drop(zed_w);
+}
+
+#[tokio::test]
+async fn proxy_e2e_hover_timeout_returns_original_then_second_hover_hits_warmed_cache() {
+    use std::time::Duration;
+
+    let mock_server = MockServer::start().await;
+    mount_openai_translation(&mock_server, "预热缓存后的悬停译文。", 220).await;
+
+    let mut cfg = mock_openai_config(format!("{}/v1", mock_server.uri()));
+    cfg.proxy.hover_timeout_ms = 100;
+    let mut harness = TestProxyHarness::spawn(cfg);
+
+    let hover_resp = |id: u64| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "contents": { "kind": "markdown", "value": "Allocates a new vector on the heap." }
+            }
+        })
+    };
+
+    // 1. First hover times out at 100ms -> Zed promptly receives original untranslated markdown.
+    let req1 = json!({ "jsonrpc": "2.0", "id": 50, "method": "textDocument/hover", "params": {} });
+    harness.send_from_zed(&req1).await;
+    assert_eq!(harness.recv_at_server().await, req1);
+    harness.send_from_server(&hover_resp(50)).await;
+
+    let first = harness.recv_at_zed().await;
+    assert_eq!(
+        first["result"]["contents"]["value"],
+        "Allocates a new vector on the heap."
+    );
+
+    // Wait for detached background translation to finish warming the shared cache.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // 2. Second identical hover hits cache immediately (< 100ms) without hitting upstream again.
+    let req2 = json!({ "jsonrpc": "2.0", "id": 51, "method": "textDocument/hover", "params": {} });
+    harness.send_from_zed(&req2).await;
+    assert_eq!(harness.recv_at_server().await, req2);
+    harness.send_from_server(&hover_resp(51)).await;
+
+    let second = harness.recv_at_zed().await;
+    let md = second["result"]["contents"]["value"].as_str().expect("md");
+    assert!(
+        md.contains("预热缓存后的悬停译文。"),
+        "second hover must serve warmed translation from cache: {md}"
+    );
+    assert_eq!(
+        mock_server.received_requests().await.expect("reqs").len(),
+        1,
+        "warmed cache must satisfy second hover without a second upstream request"
+    );
+    harness.finish().await;
+}

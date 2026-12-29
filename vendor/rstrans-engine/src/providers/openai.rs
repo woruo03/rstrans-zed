@@ -844,4 +844,207 @@ mod tests {
             "Pass 2 must skip valid non-matching JSON object span and still extract following bare array"
         );
     }
+
+    fn openai_test_cfg(
+        base_url: &str,
+        model: Option<&str>,
+        api_key: Option<&str>,
+    ) -> ProviderConfig {
+        ProviderConfig {
+            id: "oa-test".to_owned(),
+            r#type: ProviderType::OpenaiCompatible,
+            enabled: true,
+            mirror: None,
+            base_url: Some(base_url.to_owned()),
+            model: model.map(str::to_owned),
+            api_key_env: None,
+            api_key: api_key.map(str::to_owned),
+            rate_limit: None,
+            batch: None,
+            timeout_ms: Some(5_000),
+        }
+    }
+
+    #[test]
+    fn from_config_validates_control_chars_normalizes_urls_defaults_model_and_redacts_debug() {
+        for bad_key in ["sk-a\nb", "sk-a\rb", "sk-a\0b", "sk-\x1fbad"] {
+            let cfg = openai_test_cfg("https://api.example.com/v1", Some("gpt-4o"), Some(bad_key));
+            assert!(matches!(
+                OpenAiProvider::from_config(&cfg, None, 5_000),
+                Err(EngineError::Config(_))
+            ));
+        }
+
+        // Custom base_url with trailing slash, query string, blank model -> default deepseek-chat.
+        let cfg = openai_test_cfg(
+            "api.example.com/v1/?api-version=2024-06",
+            Some("   "),
+            Some("sk-super-secret"),
+        );
+        let p = OpenAiProvider::from_config(&cfg, None, 5_000).expect("build openai");
+        assert_eq!(
+            p.endpoint,
+            "https://api.example.com/v1/chat/completions?api-version=2024-06"
+        );
+        assert_eq!(p.model, DEFAULT_MODEL);
+        let dbg = format!("{p:?}");
+        assert!(dbg.contains("[REDACTED]") && !dbg.contains("sk-super-secret"));
+
+        // Localhost IPv6 without key succeeds.
+        let local_cfg = openai_test_cfg("http://[::1]:11434/v1", Some("gpt-5.1"), None);
+        let local_p = OpenAiProvider::from_config(&local_cfg, None, 5_000).expect("ipv6 local");
+        assert!(local_p.auth_header.is_none());
+        assert!(local_p.force_minimal.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn think_blocks_multimodal_content_and_fence_header_stripping_edge_cases() {
+        // Multiple consecutive mixed-case <think> blocks stripped; unclosed <think> preserved.
+        assert_eq!(
+            strip_leading_think_blocks("  <think>a</think>\n<THINK>b</THINK>  final"),
+            "final"
+        );
+        assert_eq!(
+            strip_leading_think_blocks("<think>unclosed reasoning"),
+            "<think>unclosed reasoning"
+        );
+
+        // Multimodal content skips non-text parts and rejects arrays with no text.
+        let multi = r#"{"choices":[{"message":{"content":[{"type":"image_url","url":"x"},{"type":"text","text":"A"},{"text":"B"}]}}]}"#;
+        assert_eq!(extract_assistant_content(multi).expect("multimodal"), "AB");
+        let no_text = r#"{"choices":[{"message":{"content":[{"type":"image_url","url":"x"}]}}]}"#;
+        assert!(extract_assistant_content(no_text).is_err());
+        assert!(extract_assistant_content("not json").is_err());
+        assert!(
+            extract_assistant_content(r#"{"choices":[{"message":{"content":null}}]}"#).is_err()
+        );
+
+        // Single-line and multi-line fence headers.
+        assert_eq!(strip_code_fence("```json[\"a\"]```"), "[\"a\"]");
+        assert_eq!(
+            strip_code_fence("```{\"translations\":[\"a\"]}\n```"),
+            "{\"translations\":[\"a\"]}"
+        );
+        assert_eq!(strip_code_fence("```\n[\"x\"]\n```"), "[\"x\"]");
+    }
+
+    #[tokio::test]
+    async fn openai_empty_batch_non_param_400_auth_and_error_classification() {
+        use std::time::Duration;
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        let provider = OpenAiProvider::from_config(
+            &openai_test_cfg(
+                &format!("{}/v1?api-version=2024", srv.uri()),
+                Some("gpt-4o"),
+                Some("sk-token"),
+            ),
+            None,
+            5_000,
+        )
+        .expect("provider");
+        let mode = TranslateMode::Standard;
+
+        // Empty batch makes 0 HTTP requests.
+        assert_eq!(
+            provider
+                .translate_batch(&[], "en", "zh-CN", None, mode, CancellationToken::new())
+                .await
+                .expect("empty"),
+            Vec::<String>::new()
+        );
+
+        // Non-parameter HTTP 400 (e.g. invalid model) must NOT retry minimal or flip force_minimal.
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(query_param("api-version", "2024"))
+            .and(header("authorization", "Bearer sk-token"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("model does not exist"))
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let err_400 = provider
+            .translate_batch(&["hi"], "en", "zh-CN", None, mode, CancellationToken::new())
+            .await
+            .expect_err("non-param 400 must fail without retry");
+        assert!(matches!(
+            err_400,
+            EngineError::HttpStatus { status: 400, .. }
+        ));
+        assert!(!provider.force_minimal.load(Ordering::Relaxed));
+
+        // 429 with Retry-After and 503 classification.
+        srv.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "22"))
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let err_429 = provider
+            .translate_batch(&["hi"], "en", "zh-CN", None, mode, CancellationToken::new())
+            .await
+            .expect_err("429");
+        assert!(matches!(
+            err_429,
+            EngineError::RateLimited429 {
+                retry_after: Some(d)
+            } if d == Duration::from_secs(22)
+        ));
+
+        srv.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("unavailable"))
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let err_503 = provider
+            .translate_batch(&["hi"], "en", "zh-CN", None, mode, CancellationToken::new())
+            .await
+            .expect_err("503");
+        assert!(matches!(
+            err_503,
+            EngineError::HttpStatus { status: 503, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn openai_single_item_rejects_unclosed_think_and_bracketed_malformed_json() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mode = TranslateMode::Standard;
+        for bad_content in [
+            "<think>unclosed reasoning without closing tag",
+            "[unclosed json array",
+            "   ",
+        ] {
+            let srv = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{ "message": { "content": bad_content } }]
+                })))
+                .expect(1)
+                .mount(&srv)
+                .await;
+            let p = OpenAiProvider::from_config(
+                &openai_test_cfg(&format!("{}/v1", srv.uri()), Some("gpt-4o"), Some("k")),
+                None,
+                5_000,
+            )
+            .expect("provider");
+            let err = p
+                .translate_batch(&["hi"], "en", "zh-CN", None, mode, CancellationToken::new())
+                .await
+                .expect_err("malformed single-item output must fail");
+            assert!(
+                matches!(err, EngineError::InvalidResponse(_)),
+                "content {bad_content:?} should fail with InvalidResponse, got {err:?}"
+            );
+        }
+    }
 }

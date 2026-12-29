@@ -1421,4 +1421,429 @@ mod tests {
             "double-bracket argument quotes stripped cleanly"
         );
     }
+
+    #[test]
+    fn covers_all_markup_and_data_profiles_and_aliases() {
+        // HTML-family aliases: only <!-- -->, unclosed quotes and apostrophes never swallow comments.
+        let markup = "<div data-x=\"unclosed>It's fine<!-- keep me --></div>\n";
+        for lang in ["html", "xml", "svg", "vue", "svelte", "markdown", "md"] {
+            let ext = extract_with_fallback(lang, markup, &LineIndex::new(markup));
+            assert_eq!(
+                ext.comments.len(),
+                1,
+                "{lang}: expected single HTML block comment: {:?}",
+                ext.comments
+            );
+            assert_eq!(
+                raw_text(markup, &ext.comments[0]),
+                "<!-- keep me -->",
+                "{lang}: exact block comment"
+            );
+            assert_eq!(
+                ext.strings,
+                Vec::<StringSpan>::new(),
+                "{lang}: markup profile does not scan strings"
+            );
+        }
+
+        // CSS: /* */ ignored inside double and single strings.
+        let css = "a { content: \"/* fake */\"; font-family: '/* fake2 */'; } /* real css */\n";
+        let css_ext = extract_with_fallback("css", css, &LineIndex::new(css));
+        assert_eq!(css_ext.comments.len(), 1, "only real css comment");
+        assert_eq!(raw_text(css, &css_ext.comments[0]), "/* real css */");
+        assert_eq!(css_ext.strings.len(), 2, "both css strings extracted");
+
+        // YAML alias `yml` with tab-preceded # and doubled single-quote escape.
+        let yml = "k: 'it''s # inside'\t# after tab\nid: foo#bar\n";
+        let yml_ext = extract_with_fallback("yml", yml, &LineIndex::new(yml));
+        assert_eq!(yml_ext.comments.len(), 1, "only tab-preceded # comment");
+        assert_eq!(raw_text(yml, &yml_ext.comments[0]), "# after tab");
+
+        // TOML literal triple-single with trailing backslash and 5-quote closing run.
+        let toml = concat!(
+            "p = '''C:\\dir\\''' # after literal triple single\n",
+            "q = \"\"\"hello\"\"\"\"\" # after five quotes\n",
+        );
+        let t_ext = extract_with_fallback("toml", toml, &LineIndex::new(toml));
+        let t_comments: Vec<&str> = t_ext.comments.iter().map(|c| raw_text(toml, c)).collect();
+        assert_eq!(
+            t_comments,
+            vec!["# after literal triple single", "# after five quotes"],
+            "TOML triple-single literal and 5-quote closing preserved"
+        );
+
+        // INI and properties: `;` anywhere, `#` only at start/BOM/space/tab.
+        let ini =
+            "\u{FEFF}# bom hash\nkey=val#notcomment ; inline semi\nkey2=\"a;b #c\" # spaced hash\n";
+        for lang in ["ini", "properties"] {
+            let ext = extract_with_fallback(lang, ini, &LineIndex::new(ini));
+            let comments: Vec<&str> = ext.comments.iter().map(|c| raw_text(ini, c)).collect();
+            assert_eq!(
+                comments,
+                vec!["# bom hash", "; inline semi", "# spaced hash"],
+                "{lang}: respects # boundary and ; anywhere"
+            );
+        }
+    }
+
+    #[test]
+    fn covers_hash_semicolon_and_percent_profiles() {
+        // Elixir (triple double + triple single with backslash) and Julia (triple double only).
+        let ex = "a = '''escaped \\''' # inside'''\nb = `cmd # in backtick`\n# real ex\n";
+        for lang in ["elixir", "ex"] {
+            let ext = extract_with_fallback(lang, ex, &LineIndex::new(ex));
+            assert_eq!(ext.comments.len(), 1, "{lang}: only real comment");
+            assert_eq!(raw_text(ex, &ext.comments[0]), "# real ex");
+        }
+        let jl = "s = \"\"\"multi\n# fake\n\"\"\"\n# real julia\n";
+        let jl_ext = extract_with_fallback("julia", jl, &LineIndex::new(jl));
+        assert_eq!(jl_ext.comments.len(), 1, "julia triple-double shields #");
+        assert_eq!(raw_text(jl, &jl_ext.comments[0]), "# real julia");
+
+        // Ruby/Perl/R/Nix/GraphQL hash + double/single/backtick strings.
+        let hash_src = "a = \"# no\"\nb = '# no'\nc = `# no`\n# real hash\n";
+        for lang in ["ruby", "rb", "perl", "pl", "r", "nix", "graphql"] {
+            let ext = extract_with_fallback(lang, hash_src, &LineIndex::new(hash_src));
+            assert_eq!(ext.comments.len(), 1, "{lang}: only real # comment");
+            assert_eq!(raw_text(hash_src, &ext.comments[0]), "# real hash");
+            assert_eq!(ext.strings.len(), 3, "{lang}: all 3 quote styles");
+        }
+
+        // Lisp/Scheme/Elisp: quoted symbol `'sym` does not open a string, nested #| |# works.
+        let lisp = "(setq x 'foo) ;; double semi\n#| outer #| inner |# end |#\n; single\n";
+        for lang in ["lisp", "scheme", "elisp"] {
+            let ext = extract_with_fallback(lang, lisp, &LineIndex::new(lisp));
+            assert_eq!(ext.comments.len(), 3, "{lang}: ;; + nested #| |# + ;");
+            assert_eq!(
+                ext.comments[0].kind,
+                CommentKind::Line {
+                    prefix: ";;".to_owned(),
+                },
+                "{lang}: longest ;; prefix"
+            );
+            assert_eq!(
+                raw_text(lisp, &ext.comments[1]),
+                "#| outer #| inner |# end |#",
+                "{lang}: nested block kept intact"
+            );
+        }
+
+        // Clojure/ASM: ;; and ; without #| |# or single-quote strings.
+        let asm = "mov rax, 'A ; asm comment\n;; header\n";
+        for lang in ["clojure", "clj", "asm", "nasm"] {
+            let ext = extract_with_fallback(lang, asm, &LineIndex::new(asm));
+            assert_eq!(ext.comments.len(), 2, "{lang}: ; and ;; comments");
+        }
+
+        // LaTeX/TeX/MATLAB/Erlang/Prolog: %% and %, single apostrophe/transpose safe.
+        let mat = "B = A' % transpose comment\n%% section\n";
+        for lang in ["latex", "tex", "matlab", "erlang", "prolog"] {
+            let ext = extract_with_fallback(lang, mat, &LineIndex::new(mat));
+            assert_eq!(ext.comments.len(), 2, "{lang}: % and %% comments");
+            assert_eq!(
+                ext.comments[1].kind,
+                CommentKind::Line {
+                    prefix: "%%".to_owned(),
+                },
+                "{lang}: longest %% prefix"
+            );
+        }
+
+        // Shell aliases and HCL alias.
+        let sh = "echo 'C:\\' `echo # in tick` # real sh\n";
+        for lang in ["shellscript", "bash", "sh", "zsh"] {
+            let ext = extract_with_fallback(lang, sh, &LineIndex::new(sh));
+            assert_eq!(ext.comments.len(), 1, "{lang}: only real sh comment");
+            assert_eq!(raw_text(sh, &ext.comments[0]), "# real sh");
+        }
+        let hcl = "note = don't # hcl hash\n// hcl slash\n";
+        let hcl_ext = extract_with_fallback("hcl", hcl, &LineIndex::new(hcl));
+        assert_eq!(hcl_ext.comments.len(), 2, "hcl apostrophe safe");
+    }
+
+    #[test]
+    fn covers_slash_dash_and_default_fallback_profiles() {
+        // PHP supports //, #, /** */, /* */, and backtick strings.
+        let php = "<?php\n$a = `echo # fake`;\n/** doc */\n# hash\n// slash\n";
+        let php_ext = extract_with_fallback("php", php, &LineIndex::new(php));
+        assert_eq!(php_ext.comments.len(), 3, "php /** + # + //");
+        assert_eq!(php_ext.strings.len(), 1, "php backtick string");
+
+        // Elm nested block comments + apostrophe identifier safety.
+        let elm = "let x' = 'a' -- elm line\n{- a {- b -} c -}\n";
+        let elm_ext = extract_with_fallback("elm", elm, &LineIndex::new(elm));
+        assert_eq!(elm_ext.comments.len(), 2, "elm line + nested block");
+
+        // Dart & Groovy support both triple-double and triple-single with backslash escape.
+        let dart =
+            "var a = \"\"\"escaped \\\"\"\" // fake\"\"\";\nvar b = '''// fake''';\n// real\n";
+        for lang in ["dart", "groovy"] {
+            let ext = extract_with_fallback(lang, dart, &LineIndex::new(dart));
+            assert_eq!(ext.comments.len(), 1, "{lang}: only real // comment");
+            assert_eq!(raw_text(dart, &ext.comments[0]), "// real");
+        }
+
+        // Swift nested /*! */ and backslash-escaped triple-double; backtick is NOT a string.
+        let swift = concat!(
+            "/*! inner /* nested */ doc */\n",
+            "let s = \"\"\"has \\\"\"\" // fake\"\"\"\n",
+            "let `class` = 1 // after backtick ident\n",
+        );
+        let sw_ext = extract_with_fallback("swift", swift, &LineIndex::new(swift));
+        assert_eq!(sw_ext.comments.len(), 2, "swift nested /*! and //");
+        assert_eq!(
+            raw_text(swift, &sw_ext.comments[0]),
+            "/*! inner /* nested */ doc */",
+            "swift nested /*! preserved"
+        );
+        assert_eq!(
+            raw_text(swift, &sw_ext.comments[1]),
+            "// after backtick ident",
+            "swift backtick identifiers do not break comments"
+        );
+
+        // SQL backtick identifier containing `--`.
+        let sql = "SELECT `col -- name` FROM t -- real sql\n";
+        let sql_ext = extract_with_fallback("sql", sql, &LineIndex::new(sql));
+        assert_eq!(sql_ext.comments.len(), 1, "sql backtick shields --");
+        assert_eq!(raw_text(sql, &sql_ext.comments[0]), "-- real sql");
+
+        // Default C-style fallback (unknown language and >32 byte language ID).
+        let long_lang = "unknown-language-identifier-over-32-bytes";
+        let cstyle = "/// doc\n//! inner\n/*! block doc */\nvar s = `// in tick`;\n// tail\n";
+        for lang in ["scss", "less", "zig", "unknown-lang", long_lang] {
+            let ext = extract_with_fallback(lang, cstyle, &LineIndex::new(cstyle));
+            assert_eq!(ext.comments.len(), 4, "{lang}: C-style default comments");
+            assert_eq!(
+                ext.comments[0].kind,
+                CommentKind::Line {
+                    prefix: "///".to_owned(),
+                },
+                "{lang}: /// prefix"
+            );
+            assert_eq!(
+                ext.comments[1].kind,
+                CommentKind::Line {
+                    prefix: "//!".to_owned(),
+                },
+                "{lang}: //! prefix"
+            );
+            assert_eq!(
+                ext.comments[2].kind,
+                CommentKind::Block {
+                    open: "/*!".to_owned(),
+                    close: "*/".to_owned(),
+                },
+                "{lang}: /*! block"
+            );
+        }
+    }
+
+    #[test]
+    fn handles_unclosed_delimiters_escapes_utf8_and_eols() {
+        // Empty and whitespace-only inputs produce nothing.
+        for src in ["", "   \t\r\n"] {
+            let ext = extract_with_fallback("rust", src, &LineIndex::new(src));
+            assert_eq!(ext.comments, Vec::<RawComment>::new(), "no comments");
+            assert_eq!(ext.strings, Vec::<StringSpan>::new(), "no strings");
+        }
+
+        // Unclosed single/double quotes terminate on LF/CR; stray backtick / trailing escape at EOF stay safe.
+        let unclosed = "let a = \"unclosed\n// after lf\rlet b = 'unclosed\r// after cr\nlet c = `stray\n// after stray tick\n\"eof\\";
+        let u_ext = extract_with_fallback("jsonc", unclosed, &LineIndex::new(unclosed));
+        let u_comments: Vec<&str> = u_ext
+            .comments
+            .iter()
+            .map(|c| raw_text(unclosed, c))
+            .collect();
+        assert_eq!(
+            u_comments,
+            vec!["// after lf", "// after cr", "// after stray tick"],
+            "unclosed strings must not swallow subsequent comments"
+        );
+
+        // PowerShell backtick CRLF continuation keeps string intact across CRLF.
+        let ps = "$s = \"line1 `\r\nline2 # fake\" # real ps\n";
+        let ps_ext = extract_with_fallback("ps1", ps, &LineIndex::new(ps));
+        assert_eq!(ps_ext.comments.len(), 1, "ps backtick CRLF continuation");
+        assert_eq!(raw_text(ps, &ps_ext.comments[0]), "# real ps");
+
+        // Unclosed nested block comment consumes to EOF and trims trailing newline.
+        let nested_eof = "/* outer /* inner */ still open\r\n";
+        let ne_ext = extract_with_fallback("kotlin", nested_eof, &LineIndex::new(nested_eof));
+        assert_eq!(ne_ext.comments.len(), 1, "unclosed nested block emitted");
+        assert_eq!(
+            raw_text(nested_eof, &ne_ext.comments[0]),
+            "/* outer /* inner */ still open",
+            "trailing CRLF trimmed from unclosed nested block"
+        );
+
+        // Unclosed Lua long-bracket comment and long-bracket string consume to EOF safely.
+        let lua_unclosed_comment = "--[=[ unclosed lua block\nstill in comment\n";
+        let lua_cmt_ext = extract_with_fallback(
+            "lua",
+            lua_unclosed_comment,
+            &LineIndex::new(lua_unclosed_comment),
+        );
+        assert_eq!(lua_cmt_ext.comments.len(), 1, "unclosed lua block emitted");
+        assert_eq!(lua_cmt_ext.comments[0].end_line, 1, "trailing LF trimmed");
+
+        let lua_unclosed_str = "local s = [=[ unclosed string\n-- not a comment";
+        let lua_str_ext =
+            extract_with_fallback("lua", lua_unclosed_str, &LineIndex::new(lua_unclosed_str));
+        assert_eq!(
+            lua_str_ext.comments,
+            Vec::<RawComment>::new(),
+            "unclosed lua long-bracket string consumes to EOF"
+        );
+        assert_eq!(lua_str_ext.strings.len(), 1, "unclosed lua string emitted");
+
+        // CMake identifier[[...]] is NOT a raw bracket argument; unclosed bracket arg doesn't eat file.
+        let cmake = "foo[[not_arg]] # after ident\nmessage([[unclosed\n# still real\n";
+        let cm_ext = extract_with_fallback("cmake", cmake, &LineIndex::new(cmake));
+        let cm_comments: Vec<&str> = cm_ext.comments.iter().map(|c| raw_text(cmake, c)).collect();
+        assert_eq!(
+            cm_comments,
+            vec!["# after ident", "# still real"],
+            "cmake bracket boundary and unclosed arg handled cleanly"
+        );
+
+        // Multi-byte UTF-8 / emoji inside triple quotes and nested block comments.
+        let utf8_swift = "/* 🚀 /* 中文 */ 结束 */\nlet s = \"\"\"😀\\n中文\"\"\"\n// 注释🎉\n";
+        let sw_ext = extract_with_fallback("swift", utf8_swift, &LineIndex::new(utf8_swift));
+        assert_eq!(sw_ext.comments.len(), 2, "utf8 nested block + line");
+        assert_eq!(raw_text(utf8_swift, &sw_ext.comments[1]), "// 注释🎉");
+        assert_eq!(sw_ext.strings.len(), 1, "utf8 triple string extracted");
+    }
+
+    #[test]
+    fn handles_deep_nesting_non_nested_blocks_doubled_quotes_and_triple_escapes() {
+        // 3-level nested block comments in Kotlin, Haskell, and Lisp.
+        for (lang, src, expected) in [
+            (
+                "kotlin",
+                "/* 1 /* 2 /* 3 */ 2 */ 1 */\n// tail\n",
+                "/* 1 /* 2 /* 3 */ 2 */ 1 */",
+            ),
+            (
+                "haskell",
+                "{- 1 {- 2 {- 3 -} 2 -} 1 -}\n-- tail\n",
+                "{- 1 {- 2 {- 3 -} 2 -} 1 -}",
+            ),
+            (
+                "lisp",
+                "#| 1 #| 2 #| 3 |# 2 |# 1 |#\n; tail\n",
+                "#| 1 #| 2 #| 3 |# 2 |# 1 |#",
+            ),
+        ] {
+            let ext = extract_with_fallback(lang, src, &LineIndex::new(src));
+            assert_eq!(ext.comments.len(), 2, "{lang}: 3-level nested + tail");
+            assert_eq!(
+                raw_text(src, &ext.comments[0]),
+                expected,
+                "{lang}: outer close matched"
+            );
+        }
+
+        // Non-nested block comments close on the first closing marker.
+        let c_non_nested = "/* a /* b */ // after first close\n";
+        let cnn = extract_with_fallback("csharp", c_non_nested, &LineIndex::new(c_non_nested));
+        assert_eq!(cnn.comments.len(), 2, "C# /* */ is non-nested");
+        assert_eq!(raw_text(c_non_nested, &cnn.comments[0]), "/* a /* b */");
+        assert_eq!(
+            raw_text(c_non_nested, &cnn.comments[1]),
+            "// after first close"
+        );
+
+        let ps_non_nested = "<# a <# b #> # after ps close\n";
+        let pnn =
+            extract_with_fallback("powershell", ps_non_nested, &LineIndex::new(ps_non_nested));
+        assert_eq!(pnn.comments.len(), 2, "PowerShell <# #> is non-nested");
+        assert_eq!(
+            raw_text(ps_non_nested, &pnn.comments[1]),
+            "# after ps close"
+        );
+
+        // Unclosed C# verbatim string at EOF does not swallow trailing comment; doubled "" works.
+        let cs_edge =
+            "var a = @\"\"\"\"; // after doubled quote\nvar b = @\"unclosed\n// still real\n";
+        let cse = extract_with_fallback("cs", cs_edge, &LineIndex::new(cs_edge));
+        let cs_comments: Vec<&str> = cse.comments.iter().map(|c| raw_text(cs_edge, c)).collect();
+        assert_eq!(
+            cs_comments,
+            vec!["// after doubled quote", "// still real"],
+            "C# doubled verbatim quote and unclosed verbatim handled"
+        );
+
+        // Escaped backslash before closing triple quote + escaped CRLF inside triple quote.
+        let py_esc = "a = \"\"\"ends with \\\\\"\"\" # after escaped backslash\nb = \"\"\"line1\\\r\nline2\"\"\" # after crlf\n";
+        let pye = extract_with_fallback("  Python \t", py_esc, &LineIndex::new(py_esc));
+        let py_comments: Vec<&str> = pye.comments.iter().map(|c| raw_text(py_esc, c)).collect();
+        assert_eq!(
+            py_comments,
+            vec!["# after escaped backslash", "# after crlf"],
+            "triple-quote backslash escapes and case-insensitive language ID"
+        );
+
+        // Case-insensitive and whitespace-padded fallback language IDs.
+        let sql = "SELECT '' || '''' || 'a''b''c'; -- ok\n";
+        let sqle = extract_with_fallback("  SQL ", sql, &LineIndex::new(sql));
+        assert_eq!(sqle.comments.len(), 1, "SQL doubled single-quote runs");
+        assert_eq!(raw_text(sql, &sqle.comments[0]), "-- ok");
+    }
+
+    #[test]
+    fn verifies_utf16_ranges_leveled_brackets_and_haskell_char_escapes() {
+        // UTF-16 positions with emoji surrogate pair before string and comment.
+        let src = "let 🚀 = \"中😀\"; // end\n";
+        let ext = extract_with_fallback("csharp", src, &LineIndex::new(src));
+        assert_eq!(ext.strings.len(), 1, "1 string");
+        // `let ` (4) + `🚀` (2) + ` = ` (3) = col 9; `"中😀"` = 1+1+2+1 = 5 UTF-16 units -> col 14.
+        assert_eq!(
+            ext.strings[0].range.start,
+            rstrans_protocol::types::Position {
+                line: 0,
+                character: 9,
+            },
+            "fallback string start UTF-16 col"
+        );
+        assert_eq!(
+            ext.strings[0].range.end,
+            rstrans_protocol::types::Position {
+                line: 0,
+                character: 14,
+            },
+            "fallback string end UTF-16 col"
+        );
+        assert_eq!(ext.comments.len(), 1, "1 trailing comment");
+        assert_eq!(ext.comments[0].start_line, 0);
+        assert_eq!(ext.comments[0].end_line, 0);
+
+        // Lua and CMake higher-level brackets ignore lower-level closing sequences inside.
+        let lua = "local s = [==[ keep ]=] and ]] inside ]==]\n--[==[ cmt ]=] end ]==]\n-- tail\n";
+        let lua_ext = extract_with_fallback("lua", lua, &LineIndex::new(lua));
+        assert_eq!(lua_ext.strings.len(), 1, "single level-2 lua string");
+        assert_eq!(lua_ext.strings[0].content, " keep ]=] and ]] inside ");
+        assert_eq!(lua_ext.comments.len(), 2, "level-2 block + line comment");
+        assert_eq!(
+            raw_text(lua, &lua_ext.comments[0]),
+            "--[==[ cmt ]=] end ]==]"
+        );
+
+        let cmake = "message([==[ inner ]] # fake ]==])\n#[==[ block ]=] end ]==]\n# real\n";
+        let cm_ext = extract_with_fallback("cmake", cmake, &LineIndex::new(cmake));
+        assert_eq!(cm_ext.strings.len(), 1, "level-2 cmake bracket arg");
+        assert_eq!(cm_ext.strings[0].content, " inner ]] # fake ");
+        assert_eq!(cm_ext.comments.len(), 2, "level-2 cmake block + line");
+        assert_eq!(raw_text(cmake, &cm_ext.comments[1]), "# real");
+
+        // Haskell escaped single-quote and backslash char literals don't eat trailing comments.
+        let hs = "let q = '\\''\nlet b = '\\\\' -- after escaped backslash\n";
+        let hs_ext = extract_with_fallback("haskell", hs, &LineIndex::new(hs));
+        assert_eq!(hs_ext.comments.len(), 1, "haskell escaped char literals");
+        assert_eq!(
+            raw_text(hs, &hs_ext.comments[0]),
+            "-- after escaped backslash"
+        );
+    }
 }

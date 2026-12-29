@@ -1310,4 +1310,590 @@ mod tests {
             "setting target must keep secondary default as en"
         );
     }
+
+    #[test]
+    fn project_standalone_replaces_lower_tiers_without_inheriting_fields() {
+        let dir = tempdir().expect("tempdir");
+        let zed_dir = dir.path().join(".zed");
+        fs::create_dir_all(&zed_dir).expect("mkdir .zed");
+        let standalone = zed_dir.join("rstrans.json");
+        let proj_zed = zed_dir.join("settings.json");
+        let global_zed = dir.path().join("global.json");
+
+        fs::write(
+            &global_zed,
+            r#"{
+                "lsp": { "rstrans": { "settings": {
+                    "languages": { "source": "en", "target": "ja" },
+                    "hover": { "enabled": true },
+                    "proxy": { "hoverTimeoutMs": 2200 }
+                } } }
+            }"#,
+        )
+        .expect("write global");
+        fs::write(
+            &proj_zed,
+            r#"{
+                "lsp": { "rstrans": { "settings": {
+                    "browse": { "maxLineWidth": 42, "inlineCommentLens": false }
+                } } }
+            }"#,
+        )
+        .expect("write project");
+        fs::write(&standalone, r#"{ "languages": { "target": "ko" } }"#).expect("write standalone");
+
+        let paths = ConfigPaths {
+            project_standalone: Some(standalone.clone()),
+            project_zed_settings: Some(proj_zed),
+            global_zed_settings: Some(global_zed),
+        };
+        let (cfg, src) = load_config_from_paths(&paths).expect("load tier 1");
+        assert_eq!(src, ConfigSource::ProjectStandaloneFile(standalone));
+        assert_eq!(cfg.languages.target, "ko");
+        assert_eq!(
+            cfg.languages.source, "auto",
+            "tier 1 must not inherit languages.source from tier 3"
+        );
+        assert!(
+            !cfg.hover.enabled,
+            "tier 1 must not inherit hover.enabled from tier 3"
+        );
+        assert_eq!(
+            cfg.browse.max_line_width,
+            ZedBrowseConfig::default().max_line_width,
+            "tier 1 must not inherit browse.maxLineWidth from tier 2"
+        );
+        assert_eq!(
+            cfg.proxy.hover_timeout_ms,
+            ProxyConfig::default().hover_timeout_ms,
+            "tier 1 must not inherit proxy.hoverTimeoutMs from tier 3"
+        );
+    }
+
+    #[test]
+    fn deep_merge_replaces_arrays_and_merges_nested_objects_across_tiers() {
+        let dir = tempdir().expect("tempdir");
+        let global_zed = dir.path().join("global.json");
+        let project_zed = dir.path().join("project.json");
+
+        fs::write(
+            &global_zed,
+            r#"{
+                "lsp": { "rstrans": { "settings": {
+                    "providers": [
+                        { "id": "p1", "type": "google" },
+                        { "id": "p2", "type": "bing" }
+                    ],
+                    "hover": { "enabled": true, "translateComments": false },
+                    "browse": { "maxLineWidth": 60, "inlineCommentLens": false },
+                    "proxy": { "translateHover": false, "hoverTimeoutMs": 1200 }
+                } } }
+            }"#,
+        )
+        .expect("write global");
+        fs::write(
+            &project_zed,
+            r#"{
+                "lsp": { "rstrans": { "settings": {
+                    "providers": [{ "id": "p3", "type": "bing" }],
+                    "hover": { "translateStrings": false },
+                    "browse": { "codeLensPosition": "above" },
+                    "proxy": { "stripClangdHeading": false }
+                } } }
+            }"#,
+        )
+        .expect("write project");
+
+        let (cfg, src) = load_config_from_paths(&ConfigPaths {
+            project_standalone: None,
+            project_zed_settings: Some(project_zed.clone()),
+            global_zed_settings: Some(global_zed),
+        })
+        .expect("load merged");
+        assert_eq!(src, ConfigSource::ProjectZedSettingsFile(project_zed));
+        assert_eq!(
+            cfg.providers.len(),
+            1,
+            "arrays must be replaced rather than concatenated"
+        );
+        assert_eq!(cfg.providers[0].id, "p3");
+        assert!(cfg.hover.enabled, "global hover.enabled preserved");
+        assert!(
+            !cfg.hover.translate_comments,
+            "global hover.translateComments preserved"
+        );
+        assert!(
+            !cfg.hover.translate_strings,
+            "project hover.translateStrings applied"
+        );
+        assert_eq!(cfg.browse.max_line_width, 60);
+        assert!(!cfg.browse.inline_comment_lens);
+        assert_eq!(cfg.browse.code_lens_position, CodeLensPosition::Above);
+        assert!(!cfg.proxy.translate_hover);
+        assert_eq!(cfg.proxy.hover_timeout_ms, 1200);
+        assert!(!cfg.proxy.strip_clangd_heading);
+    }
+
+    #[test]
+    fn merge_json_values_handles_nested_objects_scalars_and_arrays() {
+        let mut base = serde_json::json!({
+            "a": { "x": 1, "y": { "k": "old", "keep": true } },
+            "arr": [1, 2],
+            "obj_to_scalar": { "nested": 1 },
+            "scalar_to_obj": 5
+        });
+        let overlay = serde_json::json!({
+            "a": { "y": { "k": "new" }, "z": 3 },
+            "arr": [9],
+            "obj_to_scalar": "flat",
+            "scalar_to_obj": { "promoted": true }
+        });
+        merge_json_values(&mut base, overlay);
+        assert_eq!(base["a"]["x"], 1);
+        assert_eq!(base["a"]["y"]["k"], "new");
+        assert_eq!(base["a"]["y"]["keep"], true);
+        assert_eq!(base["a"]["z"], 3);
+        assert_eq!(base["arr"], serde_json::json!([9]));
+        assert_eq!(base["obj_to_scalar"], "flat");
+        assert_eq!(base["scalar_to_obj"]["promoted"], true);
+    }
+
+    #[test]
+    fn zed_settings_section_precedence_and_files_without_rstrans_key() {
+        let both = serde_json::json!({
+            "lsp": { "rstrans": {
+                "settings": { "languages": { "target": "ja" } },
+                "initialization_options": { "languages": { "target": "fr" } }
+            } }
+        });
+        let extracted = extract_zed_lsp_section(both).expect("settings wins");
+        assert_eq!(
+            extracted["languages"]["target"], "ja",
+            "settings must take precedence over initialization_options"
+        );
+
+        let both_null = serde_json::json!({
+            "lsp": { "rstrans": { "settings": null, "initialization_options": null } }
+        });
+        assert!(
+            extract_zed_lsp_section(both_null).is_none(),
+            "null settings and null initialization_options must yield None"
+        );
+
+        let dir = tempdir().expect("tempdir");
+        let proj_zed = dir.path().join("project-settings.json");
+        let global_zed = dir.path().join("global-settings.json");
+        fs::write(
+            &proj_zed,
+            r#"{ "theme": "One Dark", "lsp": { "rust-analyzer": { "binary": {} } } }"#,
+        )
+        .expect("write unrelated project settings");
+        fs::write(
+            &global_zed,
+            r#"{ "lsp": { "rstrans": { "settings": { "languages": { "target": "es" } } } } }"#,
+        )
+        .expect("write global settings");
+
+        let (cfg, src) = load_config_from_paths(&ConfigPaths {
+            project_standalone: None,
+            project_zed_settings: Some(proj_zed),
+            global_zed_settings: Some(global_zed.clone()),
+        })
+        .expect("fall back to global when project lacks lsp.rstrans");
+        assert_eq!(src, ConfigSource::GlobalZedSettingsFile(global_zed));
+        assert_eq!(cfg.languages.target, "es");
+    }
+
+    #[test]
+    fn invalid_zed_settings_fail_strict_loader_and_fallback_in_safe_loader() {
+        let dir = tempdir().expect("tempdir");
+        let proj_zed = dir.path().join("project.json");
+        let global_zed = dir.path().join("global.json");
+
+        // Broken global settings syntax.
+        fs::write(&global_zed, "{ broken global").expect("write broken global");
+        let global_paths = ConfigPaths {
+            project_standalone: None,
+            project_zed_settings: None,
+            global_zed_settings: Some(global_zed.clone()),
+        };
+        assert!(
+            load_config_from_paths(&global_paths).is_err(),
+            "strict loader must reject broken global settings"
+        );
+        let (cfg, _rt, src) = load_validated_config_from_paths_or_default(&global_paths);
+        assert_eq!(src, ConfigSource::Default);
+        assert_eq!(cfg, ZedConfig::default());
+
+        // Valid global, schema-invalid project settings.
+        fs::write(
+            &global_zed,
+            r#"{ "lsp": { "rstrans": { "settings": { "hover": { "enabled": true } } } } }"#,
+        )
+        .expect("write valid global");
+        fs::write(
+            &proj_zed,
+            r#"{ "lsp": { "rstrans": { "settings": { "browse": { "mode": "invalidMode" } } } } }"#,
+        )
+        .expect("write schema-invalid project");
+        let merged_paths = ConfigPaths {
+            project_standalone: None,
+            project_zed_settings: Some(proj_zed.clone()),
+            global_zed_settings: Some(global_zed.clone()),
+        };
+        assert!(
+            load_config_from_paths(&merged_paths).is_err(),
+            "strict loader must reject invalid enum variant"
+        );
+        let (cfg2, _rt2, src2) = load_validated_config_from_paths_or_default(&merged_paths);
+        assert_eq!(src2, ConfigSource::Default);
+        assert_eq!(cfg2, ZedConfig::default());
+
+        // Tier 1 standalone short-circuits even when tier 2 & 3 files are broken.
+        let standalone = dir.path().join("rstrans.json");
+        fs::write(&standalone, r#"{ "languages": { "target": "fr" } }"#).expect("write standalone");
+        let (cfg3, src3) = load_config_from_paths(&ConfigPaths {
+            project_standalone: Some(standalone.clone()),
+            project_zed_settings: Some(proj_zed),
+            global_zed_settings: Some(global_zed),
+        })
+        .expect("tier 1 must ignore broken lower tiers");
+        assert_eq!(src3, ConfigSource::ProjectStandaloneFile(standalone));
+        assert_eq!(cfg3.languages.target, "fr");
+    }
+
+    #[test]
+    fn to_runtime_config_api_key_precedence_and_whitespace_normalization() {
+        let cfg = ZedConfig {
+            providers: vec![
+                ProviderConfig {
+                    id: "explicit-wins".to_owned(),
+                    r#type: ProviderType::OpenaiCompatible,
+                    enabled: true,
+                    mirror: None,
+                    base_url: Some("https://api.example.com/v1".to_owned()),
+                    model: Some("gpt-4o-mini".to_owned()),
+                    api_key_env: Some("PATH".to_owned()),
+                    api_key: Some("  dummy-explicit-key  ".to_owned()),
+                    rate_limit: None,
+                    batch: None,
+                    timeout_ms: Some(3_000),
+                },
+                ProviderConfig {
+                    id: "unset-env".to_owned(),
+                    r#type: ProviderType::OpenaiCompatible,
+                    enabled: true,
+                    mirror: None,
+                    base_url: Some("https://api.example.com/v1".to_owned()),
+                    model: Some("gpt-4o-mini".to_owned()),
+                    api_key_env: Some("RSTRANS_UNSET_TEST_KEY_999999".to_owned()),
+                    api_key: None,
+                    rate_limit: None,
+                    batch: None,
+                    timeout_ms: None,
+                },
+                ProviderConfig {
+                    id: "blank-env-name".to_owned(),
+                    r#type: ProviderType::Bing,
+                    enabled: true,
+                    mirror: None,
+                    base_url: None,
+                    model: None,
+                    api_key_env: Some("   ".to_owned()),
+                    api_key: None,
+                    rate_limit: None,
+                    batch: None,
+                    timeout_ms: None,
+                },
+            ],
+            ..ZedConfig::default()
+        };
+
+        let rt = cfg.to_runtime_config().expect("valid runtime config");
+        assert_eq!(rt.providers.len(), 3, "provider order and count preserved");
+        assert_eq!(
+            rt.providers[0].api_key.as_deref(),
+            Some("dummy-explicit-key"),
+            "trimmed explicit apiKey must take precedence over apiKeyEnv"
+        );
+        assert_eq!(
+            rt.providers[1].api_key, None,
+            "unset apiKeyEnv must leave api_key as None"
+        );
+        assert_eq!(
+            rt.providers[2].api_key_env, None,
+            "whitespace-only apiKeyEnv must normalize to None"
+        );
+        assert!(!rt.glossary.enabled);
+        assert!(!rt.glossary.use_builtin_tech_terms);
+        assert_eq!(rt.glossary.do_not_translate, Vec::<String>::new());
+        assert!(
+            rt.glossary.terms.is_empty(),
+            "glossary terms must be empty in Zed edition"
+        );
+    }
+
+    #[test]
+    fn to_runtime_config_enforces_validation_boundaries() {
+        let mut cfg = ZedConfig::default();
+        cfg.extract.max_file_size_bytes = 1023;
+        assert!(
+            cfg.to_runtime_config().is_err(),
+            "maxFileSizeBytes=1023 must be rejected"
+        );
+        cfg.extract.max_file_size_bytes = 1024;
+        assert!(
+            cfg.to_runtime_config().is_ok(),
+            "maxFileSizeBytes=1024 must be accepted"
+        );
+
+        cfg.cache.ttl_days = 0;
+        assert!(
+            cfg.to_runtime_config().is_err(),
+            "cache.ttlDays=0 must be rejected"
+        );
+        cfg.cache.ttl_days = 1;
+        assert!(
+            cfg.to_runtime_config().is_ok(),
+            "cache.ttlDays=1 must be accepted"
+        );
+
+        cfg.network.timeout_ms = 0;
+        assert!(
+            cfg.to_runtime_config().is_err(),
+            "network.timeoutMs=0 must be rejected"
+        );
+        cfg.network.timeout_ms = 1;
+        assert!(
+            cfg.to_runtime_config().is_ok(),
+            "network.timeoutMs=1 must be accepted"
+        );
+
+        cfg.languages.target = "auto".to_owned();
+        assert!(
+            cfg.to_runtime_config().is_err(),
+            "languages.target=auto must be rejected"
+        );
+        cfg.languages.target = "zh-CN".to_owned();
+
+        cfg.circuit_breaker.failure_threshold = 0;
+        assert!(
+            cfg.to_runtime_config().is_err(),
+            "circuitBreaker.failureThreshold=0 must be rejected"
+        );
+        cfg.circuit_breaker.failure_threshold = 1;
+        cfg.circuit_breaker.jitter_ratio = 0.51;
+        assert!(
+            cfg.to_runtime_config().is_err(),
+            "circuitBreaker.jitterRatio > 0.5 must be rejected"
+        );
+        cfg.circuit_breaker.jitter_ratio = 0.5;
+        assert!(
+            cfg.to_runtime_config().is_ok(),
+            "circuitBreaker.jitterRatio == 0.5 must be accepted"
+        );
+    }
+
+    #[test]
+    fn hover_browse_and_proxy_defaults_and_serde_round_trip() {
+        let cfg = ZedConfig::default();
+        assert!(!cfg.hover.enabled);
+        assert!(cfg.hover.translate_comments);
+        assert!(cfg.hover.translate_strings);
+        assert_eq!(cfg.hover.content_mode, HoverDisplayMode::Replace);
+
+        assert_eq!(cfg.browse.mode, BrowseMode::CodeLens);
+        assert_eq!(cfg.browse.max_line_width, 80);
+        assert!(cfg.browse.inline_comment_lens);
+        assert_eq!(cfg.browse.code_lens_position, CodeLensPosition::Below);
+        assert_eq!(cfg.browse.code_lens_layout, CodeLensLayout::PerLine);
+
+        assert!(cfg.proxy.translate_hover);
+        assert!(cfg.proxy.translate_diagnostics);
+        assert_eq!(cfg.proxy.hover_timeout_ms, 500);
+        assert_eq!(cfg.proxy.hover_content_mode, HoverDisplayMode::PrependAbove);
+        assert!(cfg.proxy.strip_clangd_heading);
+
+        // Partial JSON fills omitted fields from defaults.
+        let partial: ZedConfig = serde_json::from_value(serde_json::json!({
+            "hover": { "enabled": true, "contentMode": "appendBelow" },
+            "browse": { "mode": "both", "codeLensPosition": "above", "codeLensLayout": "block" },
+            "proxy": { "translateDiagnostics": false, "hoverContentMode": "replace" }
+        }))
+        .expect("partial config deserialize");
+        assert!(partial.hover.enabled);
+        assert!(partial.hover.translate_comments);
+        assert!(partial.hover.translate_strings);
+        assert_eq!(partial.hover.content_mode, HoverDisplayMode::AppendBelow);
+        assert_eq!(partial.browse.mode, BrowseMode::Both);
+        assert_eq!(partial.browse.max_line_width, 80);
+        assert_eq!(partial.browse.code_lens_position, CodeLensPosition::Above);
+        assert_eq!(partial.browse.code_lens_layout, CodeLensLayout::Block);
+        assert!(partial.proxy.translate_hover);
+        assert!(!partial.proxy.translate_diagnostics);
+        assert_eq!(partial.proxy.hover_timeout_ms, 500);
+        assert_eq!(partial.proxy.hover_content_mode, HoverDisplayMode::Replace);
+        assert!(partial.proxy.strip_clangd_heading);
+
+        // Full round-trip serialization preserves equality.
+        let encoded = serde_json::to_value(&partial).expect("serialize");
+        let decoded: ZedConfig = serde_json::from_value(encoded).expect("deserialize");
+        assert_eq!(decoded, partial);
+    }
+
+    #[test]
+    fn lsp_update_resolution_handles_empty_payload_envelopes_and_non_objects() {
+        let dir = tempdir().expect("tempdir");
+        let proj_zed = dir.path().join("proj-settings.json");
+        let global_zed = dir.path().join("global-settings.json");
+        fs::write(
+            &global_zed,
+            r#"{ "lsp": { "rstrans": { "settings": { "hover": { "enabled": true } } } } }"#,
+        )
+        .expect("write global");
+        fs::write(
+            &proj_zed,
+            r#"{ "lsp": { "rstrans": { "settings": { "languages": { "target": "ja" } } } } }"#,
+        )
+        .expect("write project");
+
+        let paths = ConfigPaths {
+            project_standalone: None,
+            project_zed_settings: Some(proj_zed.clone()),
+            global_zed_settings: Some(global_zed),
+        };
+
+        // Empty object and empty rstrans envelope both fall back to disk Zed settings layers.
+        for empty_payload in [
+            serde_json::json!({}),
+            Value::Null,
+            serde_json::json!({ "rstrans": {} }),
+        ] {
+            let (cfg, src) =
+                resolve_for_lsp_update_with_paths(&paths, empty_payload).expect("fallback");
+            assert_eq!(src, ConfigSource::ProjectZedSettingsFile(proj_zed.clone()));
+            assert_eq!(cfg.languages.target, "ja");
+            assert!(cfg.hover.enabled);
+        }
+
+        // Non-object payloads are rejected instead of silently ignored.
+        assert!(
+            resolve_for_lsp_update_with_paths(&paths, serde_json::json!(42)).is_err(),
+            "numeric payload must fail deserialization"
+        );
+        assert!(
+            resolve_for_lsp_update_with_paths(&paths, serde_json::json!(["bad"])).is_err(),
+            "array payload must fail deserialization"
+        );
+
+        // Comment-only standalone file parses as Null -> default config from standalone source.
+        let comment_only = dir.path().join("rstrans.json");
+        fs::write(&comment_only, "// only a comment\n").expect("write comment-only");
+        let (cfg_c, src_c) = load_config_from_paths(&ConfigPaths {
+            project_standalone: Some(comment_only.clone()),
+            project_zed_settings: Some(proj_zed),
+            global_zed_settings: None,
+        })
+        .expect("comment-only standalone");
+        assert_eq!(src_c, ConfigSource::ProjectStandaloneFile(comment_only));
+        assert_eq!(cfg_c, ZedConfig::default());
+    }
+
+    #[test]
+    fn config_paths_discover_and_uri_and_xdg_edge_cases() {
+        let root = Path::new("/tmp/workspace");
+        let discovered = ConfigPaths::discover(Some(root));
+        assert_eq!(
+            discovered.project_standalone,
+            Some(PathBuf::from("/tmp/workspace/.zed/rstrans.json"))
+        );
+        assert_eq!(
+            discovered.project_zed_settings,
+            Some(PathBuf::from("/tmp/workspace/.zed/settings.json"))
+        );
+        let none_ws = ConfigPaths::discover(None);
+        assert_eq!(none_ws.project_standalone, None);
+        assert_eq!(none_ws.project_zed_settings, None);
+
+        assert_eq!(file_uri_to_path("file://"), None);
+        assert_eq!(file_uri_to_path("file://localhost"), None);
+        assert_eq!(file_uri_to_path("file:///tmp/a\0b"), None);
+        assert_eq!(file_uri_to_path("file:///tmp/bad%GG.rs"), None);
+        assert_eq!(
+            file_uri_to_path("file:///tmp/%2a%2A%2f?q=1#frag"),
+            Some(PathBuf::from("/tmp/**/")),
+            "uppercase and lowercase hex escapes must decode cleanly"
+        );
+
+        assert_eq!(
+            extract_workspace_root_from_json(&serde_json::json!({
+                "workspaceFolders": [],
+                "rootUri": "https://not-a-file-uri",
+                "rootPath": "/tmp/from-root-path"
+            })),
+            Some(PathBuf::from("/tmp/from-root-path"))
+        );
+        assert_eq!(
+            extract_workspace_root_from_json(&serde_json::json!({})),
+            None
+        );
+
+        assert_eq!(
+            xdg_dir_from(None, Some("/home/bob".into()), ".config"),
+            Some(PathBuf::from("/home/bob/.config"))
+        );
+        assert_eq!(xdg_dir_from(None, None, ".cache"), None);
+        assert_eq!(xdg_dir_from(None, Some("".into()), ".cache"), None);
+    }
+
+    #[test]
+    fn zed_settings_non_object_shapes_and_directory_named_rstrans_json() {
+        assert!(extract_zed_lsp_section(serde_json::json!({ "lsp": "bad" })).is_none());
+        assert!(
+            extract_zed_lsp_section(serde_json::json!({ "lsp": { "rstrans": 123 } })).is_none()
+        );
+        assert!(extract_zed_lsp_section(serde_json::json!("not an object")).is_none());
+
+        // Deep merge works when global uses initialization_options and project uses settings.
+        let dir = tempdir().expect("tempdir");
+        let global_zed = dir.path().join("global.json");
+        let project_zed = dir.path().join("project.json");
+        let dir_named_file = dir.path().join("rstrans.json");
+        fs::create_dir(&dir_named_file).expect("mkdir rstrans.json");
+        fs::write(
+            &global_zed,
+            r#"{ "lsp": { "rstrans": { "initialization_options": { "hover": { "enabled": true } } } } }"#,
+        )
+        .expect("write global");
+        fs::write(
+            &project_zed,
+            r#"{ "lsp": { "rstrans": { "settings": { "languages": { "target": "ko" } } } } }"#,
+        )
+        .expect("write project");
+
+        // A directory at project_standalone is ignored (`is_file() == false`) and falls through.
+        let (cfg, src) = load_config_from_paths(&ConfigPaths {
+            project_standalone: Some(dir_named_file),
+            project_zed_settings: Some(project_zed.clone()),
+            global_zed_settings: Some(global_zed),
+        })
+        .expect("fall through directory standalone");
+        assert_eq!(src, ConfigSource::ProjectZedSettingsFile(project_zed));
+        assert!(cfg.hover.enabled);
+        assert_eq!(cfg.languages.target, "ko");
+
+        // Envelope unwrapping only triggers when `rstrans` is the sole key with object/null value.
+        let multi_key = serde_json::json!({
+            "rstrans": { "languages": { "target": "ja" } },
+            "languages": { "target": "es" }
+        });
+        let (cfg_multi, src_multi) =
+            resolve_for_lsp_update_with_paths(&ConfigPaths::default(), multi_key)
+                .expect("multi-key payload");
+        assert_eq!(src_multi, ConfigSource::LspPayload);
+        assert_eq!(
+            cfg_multi.languages.target, "es",
+            "multi-key object must not unwrap inner rstrans key"
+        );
+    }
 }

@@ -361,14 +361,15 @@ cargo fmt --check
 cargo check --workspace
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-# Run all workspace unit, CLI, and end-to-end tests (449 tests)
+# Run all workspace unit, CLI, and end-to-end tests (781 tests)
 cargo test --workspace
 
 # Generate workspace documentation without warnings
 cargo doc --workspace --no-deps
 
-# Lint & build the Zed Wasm extension
+# Lint, test (4 tests), & build the Zed Wasm extension
 cargo clippy --manifest-path zed-extension/Cargo.toml --all-targets -- -W clippy::pedantic -D warnings
+cargo test --manifest-path zed-extension/Cargo.toml
 cargo build --manifest-path zed-extension/Cargo.toml --target wasm32-wasip2 --release
 ```
 

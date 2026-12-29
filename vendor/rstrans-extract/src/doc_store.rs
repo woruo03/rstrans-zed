@@ -1100,4 +1100,572 @@ mod tests {
         store.close(uri);
         assert!(!store.contains(uri), "closed URI must not be contained");
     }
+
+    #[test]
+    fn sync_size_boundaries_fast_path_reuse_replace_and_version_extremes() {
+        let store = DocStore::new();
+        // Exact max_file_size_bytes == 0 accepts empty doc and rejects 1-byte doc.
+        assert_eq!(
+            store.sync(sync_params("file:///empty.rs", 0, "rust", ""), 0),
+            SyncOutcome::Synced,
+            "empty doc fits 0-byte limit"
+        );
+        assert_eq!(
+            store.sync(sync_params("file:///one.rs", 0, "rust", "x"), 0),
+            SyncOutcome::SkippedTooLarge,
+            "1-byte doc exceeds 0-byte limit"
+        );
+
+        let src = "// exact size\n";
+        assert_eq!(
+            store.sync(sync_params("file:///fit.rs", 1, "rust", src), src.len()),
+            SyncOutcome::Synced,
+            "doc equal to max_file_size_bytes is synced"
+        );
+        let snap1 = store.get_snapshot("file:///fit.rs").expect("snap1");
+
+        // Fast-path skip reuses exact Arc<DocumentEntry>.
+        store.sync(sync_params("file:///fit.rs", 1, "rust", src), src.len());
+        let snap2 = store.get_snapshot("file:///fit.rs").expect("snap2");
+        assert!(
+            Arc::ptr_eq(&snap1.inner, &snap2.inner),
+            "identical sync hits fast-path and reuses DocumentEntry Arc"
+        );
+
+        // Same-version merge_adjacent change forces re-parse.
+        let two_lines = "// a\n// b\n";
+        store.sync_with_options(
+            sync_params("file:///fit.rs", 2, "rust", two_lines),
+            1024,
+            MergeLineComments::Enabled,
+        );
+        assert_eq!(
+            store
+                .get_snapshot("file:///fit.rs")
+                .expect("merged")
+                .comments()
+                .len(),
+            1
+        );
+        store.sync_with_options(
+            sync_params("file:///fit.rs", 2, "rust", two_lines),
+            1024,
+            MergeLineComments::Disabled,
+        );
+        assert_eq!(
+            store
+                .get_snapshot("file:///fit.rs")
+                .expect("unmerged")
+                .comments()
+                .len(),
+            2,
+            "same-version merge mode change re-parses"
+        );
+
+        // Same-version language switch changes grammar (// vs #).
+        let poly = "# py comment\n// rs comment\n";
+        store.sync(sync_params("file:///poly", 1, "rust", poly), 1024);
+        assert_eq!(
+            store.get_snapshot("file:///poly").expect("rs").comments()[0].clean_text,
+            "rs comment"
+        );
+        store.sync(sync_params("file:///poly", 1, "python", poly), 1024);
+        assert_eq!(
+            store.get_snapshot("file:///poly").expect("py").comments()[0].clean_text,
+            "py comment",
+            "same-version language switch re-parses with Python grammar"
+        );
+
+        // replace_with_options with oversized lower-version doc evicts existing higher-version doc.
+        store.sync(sync_params("file:///big.rs", 10, "rust", "// v10\n"), 1024);
+        let outcome = store.replace_with_options(
+            sync_params("file:///big.rs", 1, "rust", &"z".repeat(2048)),
+            1024,
+            MergeLineComments::Enabled,
+        );
+        assert_eq!(outcome, SyncOutcome::SkippedTooLarge);
+        assert!(
+            !store.contains("file:///big.rs"),
+            "replace_with_options evicts higher-version doc unconditionally when oversized"
+        );
+
+        // Negative / extreme versions and safe close of non-existent URI.
+        store.sync(
+            sync_params("file:///ver.rs", i32::MIN, "rust", "// min\n"),
+            1024,
+        );
+        store.sync(
+            sync_params("file:///ver.rs", i32::MAX, "rust", "// max\n"),
+            1024,
+        );
+        assert_eq!(
+            store.get_snapshot("file:///ver.rs").expect("ver").version(),
+            i32::MAX
+        );
+        store.close("file:///never_opened.rs");
+        store.evict_if_not_newer("file:///never_opened.rs", 1);
+        assert!(store.contains("file:///ver.rs"), "other docs unaffected");
+    }
+
+    #[test]
+    fn comment_and_string_at_inclusive_boundaries_and_surrogates() {
+        let store = DocStore::new();
+        let src = "let a = \"😀hi\", b = \"world\"; // 🚀end\n";
+        let uri = "file:///bounds.rs";
+        store.sync(sync_params(uri, 1, "rust", src), 1024 * 1024);
+        let snap = store.get_snapshot(uri).expect("snapshot");
+
+        // `"😀hi"` spans UTF-16 cols 8..14, `"world"` spans 20..27, `// 🚀end` spans 29..37.
+        let s1 = snap
+            .string_at(Position {
+                line: 0,
+                character: 8,
+            })
+            .expect("inclusive start of string 1");
+        assert_eq!(s1.content, "😀hi");
+        assert_eq!(
+            snap.string_at(s1.range.end).map(|s| s.content.as_str()),
+            Some("😀hi"),
+            "inclusive end of string 1"
+        );
+        assert_eq!(
+            snap.string_at(Position {
+                line: 0,
+                character: 7,
+            }),
+            None,
+            "1 col before string 1 is None"
+        );
+        assert_eq!(
+            snap.string_at(Position {
+                line: 0,
+                character: 15,
+            }),
+            None,
+            "1 col after string 1 is None"
+        );
+        assert_eq!(
+            snap.string_at(Position {
+                line: 0,
+                character: 22,
+            })
+            .map(|s| s.content.as_str()),
+            Some("world"),
+            "second string on same line resolves independently"
+        );
+
+        let c0 = &snap.comments()[0];
+        assert_eq!(
+            snap.comment_at(c0.range.start),
+            Some(c0),
+            "inclusive start of comment"
+        );
+        assert_eq!(
+            snap.comment_at(c0.range.end),
+            Some(c0),
+            "inclusive end of comment"
+        );
+        assert_eq!(
+            snap.comment_at(Position {
+                line: 0,
+                character: c0.range.start.character - 1,
+            }),
+            None,
+            "1 col before comment is None"
+        );
+        assert_eq!(
+            snap.comment_at(Position {
+                line: 0,
+                character: c0.range.end.character + 1,
+            }),
+            None,
+            "1 col after comment is None"
+        );
+    }
+
+    #[test]
+    fn has_code_before_empty_doc_and_closed_uri_errors() {
+        let store = DocStore::new();
+        let src = "let a = 1; // c0\n\u{FEFF}  // line1\n  😀 // after emoji\n";
+        let uri = "file:///code_before.rs";
+        store.sync(sync_params(uri, 1, "rust", src), 1024 * 1024);
+        let snap = store.get_snapshot(uri).expect("snapshot");
+
+        assert!(!snap.has_code_before(99, 5), "OOB line returns false");
+        assert!(!snap.has_code_before(0, 0), "col 0 returns false");
+        assert!(
+            snap.has_code_before(1, 3),
+            "BOM on non-zero line is not stripped"
+        );
+        assert!(
+            !snap.has_code_before(2, 2),
+            "only spaces before emoji at col 2"
+        );
+        assert!(
+            snap.has_code_before(2, 4),
+            "emoji at col 2..4 counts as code before col 4"
+        );
+        assert!(
+            snap.has_code_before(0, u32::MAX),
+            "OOB col clamps safely to line end"
+        );
+
+        // Empty doc queries return empty/None cleanly.
+        store.sync(sync_params("file:///empty.rs", 1, "rust", ""), 1024);
+        let empty_snap = store.get_snapshot("file:///empty.rs").expect("empty snap");
+        assert_eq!(empty_snap.line_count(), 1, "empty doc has 1 line");
+        assert_eq!(empty_snap.comments(), &[], "empty doc has no comments");
+        let pos0 = Position {
+            line: 0,
+            character: 0,
+        };
+        assert_eq!(empty_snap.comment_at(pos0), None);
+        assert_eq!(empty_snap.string_at(pos0), None);
+        assert_eq!(
+            empty_snap.comments_in_range(
+                Range {
+                    start: pos0,
+                    end: pos0,
+                },
+                5
+            ),
+            &[]
+        );
+
+        // Closed URI returns DocumentNotSynced from all lookup entry points.
+        store.close(uri);
+        assert!(
+            matches!(
+                store.comment_at(uri, pos0),
+                Err(ExtractError::DocumentNotSynced(_))
+            ),
+            "comment_at on closed URI returns DocumentNotSynced"
+        );
+        assert!(
+            matches!(
+                store.string_at(uri, pos0),
+                Err(ExtractError::DocumentNotSynced(_))
+            ),
+            "string_at on closed URI returns DocumentNotSynced"
+        );
+    }
+
+    #[test]
+    fn comments_in_range_boundaries_and_overflow_saturation() {
+        let store = DocStore::new();
+        let src = "let a = 1;\n/* line1\n * line2\n * line3\n * line4 */\nlet b = 2;\n// line6\n";
+        store.sync(sync_params("file:///rng.rs", 1, "rust", src), 1024 * 1024);
+        let snap = store.get_snapshot("file:///rng.rs").expect("snapshot");
+
+        let range_lines = |start_line: u32, end_line: u32| Range {
+            start: Position {
+                line: start_line,
+                character: 0,
+            },
+            end: Position {
+                line: end_line,
+                character: 0,
+            },
+        };
+
+        assert_eq!(
+            snap.comments_in_range(range_lines(0, 0), 0),
+            &[],
+            "range before all comments is empty"
+        );
+        assert_eq!(
+            snap.comments_in_range(range_lines(7, 9), 0),
+            &[],
+            "range after all comments is empty"
+        );
+        assert_eq!(
+            snap.comments_in_range(range_lines(5, 5), 0),
+            &[],
+            "gap line 5 excludes block ending at 4 and line starting at 6"
+        );
+        assert_eq!(
+            snap.comments_in_range(range_lines(5, 5), 1).len(),
+            2,
+            "buffer 1 from line 5 hits exact boundaries 4 and 6"
+        );
+
+        // Range strictly inside multiline block (lines 2..=3 inside block 1..=4).
+        let inside = snap.comments_in_range(range_lines(2, 3), 0);
+        assert_eq!(inside.len(), 1, "encompassing multiline block returned");
+        assert_eq!(inside[0].start_line, 1);
+        assert_eq!(inside[0].end_line, 4);
+
+        // u32::MAX buffer saturates safely without overflow.
+        let all = snap.comments_in_range(range_lines(2, 2), u32::MAX);
+        assert_eq!(all.len(), 2, "u32::MAX buffer covers entire file");
+    }
+
+    #[test]
+    fn fallback_languages_and_large_document_extraction() {
+        use std::fmt::Write as _;
+
+        let store = DocStore::new();
+        let fallback_cases = [
+            (
+                "yaml",
+                "# yaml one\n# yaml two\nkey: \"hello\"\n",
+                "yaml one yaml two",
+            ),
+            (
+                "lua",
+                "-- lua one\n-- lua two\nlocal x = [[hello]]\n",
+                "lua one lua two",
+            ),
+            ("haskell", "{- hs block -}\nx = 1\n", "hs block"),
+            ("sql", "-- sql note\nSELECT 'hello';\n", "sql note"),
+            (
+                "cmake",
+                "#[[ cmake block ]]\nmessage(\"hi\")\n",
+                "cmake block",
+            ),
+            ("html", "<!-- html note -->\n<p>hi</p>\n", "html note"),
+            ("unknown-ext", "// fallback note\n", "fallback note"),
+        ];
+        for (lang, text, expected) in fallback_cases {
+            let uri = format!("file:///fb.{lang}");
+            store.sync(sync_params(&uri, 1, lang, text), 1024 * 1024);
+            let fb_snap = store.get_snapshot(&uri).expect("fallback snapshot");
+            assert_eq!(
+                fb_snap.comments().len(),
+                1,
+                "{lang}: single merged comment block"
+            );
+            assert_eq!(
+                fb_snap.comments()[0].clean_text,
+                expected,
+                "{lang}: extracted clean_text"
+            );
+        }
+
+        // Large valid document (400 lines) parses and supports O(log N) lookups.
+        let mut large = String::new();
+        for i in 0..200_u32 {
+            let _ = writeln!(large, "// note {i}\nlet v{i} = \"str {i}\";");
+        }
+        store.sync(
+            sync_params("file:///large.rs", 1, "rust", &large),
+            1024 * 1024,
+        );
+        let large_snap = store.get_snapshot("file:///large.rs").expect("large snap");
+        assert_eq!(large_snap.comments().len(), 200, "all 200 comments indexed");
+        assert_eq!(
+            large_snap
+                .comment_at(Position {
+                    line: 398,
+                    character: 3,
+                })
+                .map(|c| c.clean_text.as_str()),
+            Some("note 199"),
+            "binary search finds last comment in large doc"
+        );
+    }
+
+    #[test]
+    fn reextract_all_arc_reuse_and_merge_state_packing() {
+        for epoch in [0_u64, 1, 42, 1_u64 << 40] {
+            for mode in [MergeLineComments::Enabled, MergeLineComments::Disabled] {
+                assert_eq!(
+                    unpack_merge_state(pack_merge_state(epoch, mode)),
+                    (epoch, mode),
+                    "pack/unpack round-trip for epoch {epoch}, {mode:?}"
+                );
+            }
+        }
+
+        let store = DocStore::new();
+        let uri_rs = "file:///a.rs";
+        let uri_yaml = "file:///b.yaml";
+        store.sync(
+            sync_params(uri_rs, 1, "rust", "// one\n// two\nlet s = \"hello\";\n"),
+            1024 * 1024,
+        );
+        store.sync(
+            sync_params(uri_yaml, 1, "yaml", "# one\n# two\nk: \"hello\"\n"),
+            1024 * 1024,
+        );
+        let snap_rs_0 = store.get_snapshot(uri_rs).expect("rs0");
+
+        // Same-mode reextract_all reuses comments, strings, text, and line_index Arcs.
+        store.reextract_all(MergeLineComments::Enabled);
+        let snap_rs_1 = store.get_snapshot(uri_rs).expect("rs1");
+        assert!(Arc::ptr_eq(
+            &snap_rs_0.inner.comments,
+            &snap_rs_1.inner.comments
+        ));
+        assert!(Arc::ptr_eq(
+            &snap_rs_0.inner.strings,
+            &snap_rs_1.inner.strings
+        ));
+        assert!(Arc::ptr_eq(&snap_rs_0.inner.text, &snap_rs_1.inner.text));
+        assert!(Arc::ptr_eq(
+            &snap_rs_0.inner.line_index,
+            &snap_rs_1.inner.line_index
+        ));
+
+        // Mode flip Enabled -> Disabled -> Enabled updates both TS and fallback docs while reusing strings.
+        store.reextract_all(MergeLineComments::Disabled);
+        assert_eq!(store.get_snapshot(uri_rs).expect("rs").comments().len(), 2);
+        assert_eq!(
+            store.get_snapshot(uri_yaml).expect("yaml").comments().len(),
+            2
+        );
+        store.reextract_all(MergeLineComments::Enabled);
+        let snap_rs_2 = store.get_snapshot(uri_rs).expect("rs2");
+        assert_eq!(snap_rs_2.comments().len(), 1);
+        assert!(Arc::ptr_eq(
+            &snap_rs_0.inner.strings,
+            &snap_rs_2.inner.strings
+        ));
+    }
+
+    #[test]
+    fn remerge_modes_and_retry_loop_on_epoch_advance() {
+        let store = DocStore::new();
+        let uri = "file:///remerge.rs";
+        store.sync(sync_params(uri, 1, "rust", "// one\n// two\n"), 1024 * 1024);
+        store.reextract_all(MergeLineComments::Disabled); // epoch 1
+        store.reextract_all(MergeLineComments::Enabled); // epoch 2
+
+        let build_entry = |src: &str, epoch: u64, mode: MergeLineComments| {
+            let text = Arc::new(src.to_owned());
+            let idx = Arc::new(LineIndex::new(&text));
+            let spans = extract_spans(uri, "rust", &text, &idx);
+            let comments = merge_comments_with_options(spans.comments, &text, &idx, mode);
+            Arc::new(DocumentEntry {
+                uri: Arc::from(uri),
+                version: 1,
+                language_id: Arc::from("rust"),
+                merge_adjacent: mode,
+                merge_epoch: epoch,
+                text,
+                line_index: idx,
+                comments: comments.into(),
+                strings: spans.strings.into(),
+            })
+        };
+
+        // CatchUpInserted does not overwrite diverged text.
+        let diverged = build_entry("// diverged\n", 0, MergeLineComments::Enabled);
+        store.apply_remerged_entry(
+            &diverged,
+            99,
+            MergeLineComments::Enabled,
+            RemergeMode::CatchUpInserted,
+        );
+        assert_eq!(
+            store.get_snapshot(uri).expect("unchanged").text(),
+            "// one\n// two\n",
+            "CatchUpInserted must not overwrite diverged text"
+        );
+
+        // ReplaceStaleSameVersion retries when target_epoch (1) lags behind latest.merge_epoch (2)
+        // and merge_state has advanced to epoch 3 (Disabled).
+        store.merge_state.store(
+            pack_merge_state(3, MergeLineComments::Disabled),
+            AtomicOrdering::Release,
+        );
+        let edited = build_entry("// new1\n// new2\n", 0, MergeLineComments::Enabled);
+        store.apply_remerged_entry(
+            &edited,
+            1,
+            MergeLineComments::Enabled,
+            RemergeMode::ReplaceStaleSameVersion,
+        );
+        let after_retry = store.get_snapshot(uri).expect("after retry");
+        assert_eq!(
+            after_retry.text(),
+            "// new1\n// new2\n",
+            "retry landed edit"
+        );
+        assert_eq!(
+            after_retry.inner.merge_epoch, 3,
+            "retry caught up to epoch 3"
+        );
+        assert_eq!(
+            after_retry.comments().len(),
+            2,
+            "retry re-merged under epoch 3 Disabled mode"
+        );
+
+        // CatchUpInserted succeeds when text/lang/version match and target_epoch > latest.merge_epoch.
+        let matching = build_entry("// new1\n// new2\n", 3, MergeLineComments::Disabled);
+        store.apply_remerged_entry(
+            &matching,
+            4,
+            MergeLineComments::Enabled,
+            RemergeMode::CatchUpInserted,
+        );
+        let caught_up = store.get_snapshot(uri).expect("caught up");
+        assert_eq!(
+            caught_up.inner.merge_epoch, 4,
+            "CatchUpInserted advances epoch"
+        );
+        assert_eq!(
+            caught_up.comments().len(),
+            1,
+            "CatchUpInserted applies target Enabled mode"
+        );
+
+        // Same-version stale-epoch entry with identical text/lang is a no-op (does not regress epoch).
+        let stale_identical = build_entry("// new1\n// new2\n", 1, MergeLineComments::Disabled);
+        store.insert_and_reconcile(
+            Arc::from(uri),
+            &stale_identical,
+            SyncPolicy::IgnoreStaleVersion,
+            1,
+        );
+        let unchanged = store.get_snapshot(uri).expect("unchanged");
+        assert_eq!(
+            unchanged.inner.merge_epoch, 4,
+            "stale identical entry must not regress merge_epoch"
+        );
+    }
+
+    #[test]
+    fn concurrent_sync_reextract_and_lookups_stay_consistent() {
+        let store = Arc::new(DocStore::new());
+        std::thread::scope(|scope| {
+            for worker in 0..4_i32 {
+                let s = Arc::clone(&store);
+                scope.spawn(move || {
+                    let w_uri = format!("file:///concurrent_{worker}.rs");
+                    for iter in 1..=25_i32 {
+                        let body =
+                            format!("// line {iter}\n// next {iter}\nlet s = \"msg {iter}\";\n");
+                        s.sync(sync_params(&w_uri, iter, "rust", &body), 1024 * 1024);
+                        if iter % 5 == 0 {
+                            let mode = if iter % 10 == 0 {
+                                MergeLineComments::Enabled
+                            } else {
+                                MergeLineComments::Disabled
+                            };
+                            s.reextract_all(mode);
+                        }
+                        let snap = s.get_snapshot(&w_uri).expect("concurrent snapshot");
+                        assert!(snap.version() <= iter, "version stays monotonic");
+                        let _ = snap.comment_at(Position {
+                            line: 0,
+                            character: 3,
+                        });
+                        let _ = snap.string_at(Position {
+                            line: 2,
+                            character: 10,
+                        });
+                    }
+                });
+            }
+        });
+        store.reextract_all(MergeLineComments::Enabled);
+        for worker in 0..4_i32 {
+            let w_uri = format!("file:///concurrent_{worker}.rs");
+            let snap = store.get_snapshot(&w_uri).expect("final worker snap");
+            assert_eq!(snap.version(), 25, "final worker version");
+            assert_eq!(snap.comments().len(), 1, "final merged mode applied");
+        }
+    }
 }

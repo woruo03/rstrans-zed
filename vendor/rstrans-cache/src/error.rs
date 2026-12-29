@@ -90,4 +90,83 @@ mod tests {
             "non-SQLite error must not be treated as corrupt"
         );
     }
+
+    #[test]
+    fn is_corrupt_database_matches_message_heuristics_and_rejects_other_variants() {
+        for msg in [
+            "file is not a database",
+            "database disk image is MALFORMED",
+            "btree page is CORRUPT",
+            "File Is Encrypted or is not valid",
+        ] {
+            let err = CacheError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                Some(msg.to_owned()),
+            ));
+            assert!(
+                err.is_corrupt_database(),
+                "message heuristic {msg:?} must classify as corrupt"
+            );
+        }
+
+        let generic_sql = CacheError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some("no such table: missing".to_owned()),
+        ));
+        assert!(
+            !generic_sql.is_corrupt_database(),
+            "unrelated SQLite error message must not classify as corrupt"
+        );
+
+        let non_sqlite_variants = [
+            CacheError::Io(std::io::Error::other("disk full")),
+            CacheError::WorkerClosed,
+            CacheError::WorkerPanicked,
+            CacheError::LockPoisoned,
+            CacheError::InvalidData("negative count".to_owned()),
+            CacheError::UnsupportedSchemaVersion(99),
+            CacheError::ShutdownFailed("checkpoint failed".to_owned()),
+        ];
+        for err in non_sqlite_variants {
+            assert!(
+                !err.is_corrupt_database(),
+                "non-SQLite variant {err:?} must not classify as corrupt"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_error_display_messages_are_descriptive() {
+        assert!(
+            CacheError::Io(std::io::Error::other("boom"))
+                .to_string()
+                .contains("boom")
+        );
+        assert!(
+            CacheError::WorkerClosed
+                .to_string()
+                .contains("worker thread is closed")
+        );
+        assert!(
+            CacheError::WorkerPanicked
+                .to_string()
+                .contains("worker thread panicked")
+        );
+        assert!(CacheError::LockPoisoned.to_string().contains("poisoned"));
+        assert!(
+            CacheError::InvalidData("bad row".to_owned())
+                .to_string()
+                .contains("bad row")
+        );
+        assert!(
+            CacheError::UnsupportedSchemaVersion(-5)
+                .to_string()
+                .contains("-5")
+        );
+        assert!(
+            CacheError::ShutdownFailed("wal busy".to_owned())
+                .to_string()
+                .contains("wal busy")
+        );
+    }
 }

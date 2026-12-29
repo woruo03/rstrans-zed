@@ -325,4 +325,94 @@ mod tests {
             "Timeout has no retry_after"
         );
     }
+
+    #[test]
+    fn exhaustive_retryable_trips_circuit_retry_after_and_display() {
+        assert!(!EngineError::CaptchaDetected.is_retryable());
+        assert!(!EngineError::QuotaForbidden403.is_retryable());
+        assert!(!EngineError::Unauthorized401.is_retryable());
+        assert!(!EngineError::InvalidResponse("bad".to_owned()).is_retryable());
+        assert!(
+            !EngineError::CircuitOpen {
+                provider_id: "p".to_owned(),
+                retry_after_secs: 5
+            }
+            .is_retryable()
+        );
+        assert!(
+            !EngineError::AllProvidersRateLimited {
+                next_retry_after_secs: 5
+            }
+            .is_retryable()
+        );
+        assert!(!EngineError::NoProvidersConfigured.is_retryable());
+        assert!(!EngineError::Config("c".to_owned()).is_retryable());
+        assert!(!EngineError::Store("s".to_owned()).is_retryable());
+        assert!(
+            EngineError::HttpStatus {
+                status: 500,
+                body: "err".to_owned()
+            }
+            .is_retryable()
+        );
+        assert!(
+            EngineError::HttpStatus {
+                status: 502,
+                body: "err".to_owned()
+            }
+            .is_retryable()
+        );
+
+        assert_eq!(
+            EngineError::QuotaForbidden403.trips_circuit(),
+            Some(TripReason::QuotaForbidden403)
+        );
+        assert_eq!(
+            EngineError::HttpStatus {
+                status: 500,
+                body: String::new()
+            }
+            .trips_circuit(),
+            Some(TripReason::ConsecutiveFailures)
+        );
+        assert_eq!(
+            EngineError::Network("eof".to_owned()).trips_circuit(),
+            Some(TripReason::ConsecutiveFailures)
+        );
+        assert_eq!(
+            EngineError::Timeout.trips_circuit(),
+            Some(TripReason::ConsecutiveFailures)
+        );
+        assert_eq!(
+            EngineError::InvalidResponse("malformed".to_owned()).trips_circuit(),
+            Some(TripReason::ConsecutiveFailures)
+        );
+        assert_eq!(
+            EngineError::CircuitOpen {
+                provider_id: "p".to_owned(),
+                retry_after_secs: 3
+            }
+            .trips_circuit(),
+            None
+        );
+        assert_eq!(
+            EngineError::AllProvidersRateLimited {
+                next_retry_after_secs: 9
+            }
+            .trips_circuit(),
+            None
+        );
+        assert_eq!(EngineError::NoProvidersConfigured.trips_circuit(), None);
+
+        let all_rl = EngineError::AllProvidersRateLimited {
+            next_retry_after_secs: 12,
+        };
+        assert_eq!(all_rl.retry_after(), Some(Duration::from_secs(12)));
+        assert!(all_rl.to_string().contains("12s"));
+        assert_eq!(
+            EngineError::RateLimited429 { retry_after: None }.to_string(),
+            "rate limited (HTTP 429)"
+        );
+        assert_eq!(ceil_secs(Duration::new(u64::MAX, 1)), u64::MAX);
+    }
 }

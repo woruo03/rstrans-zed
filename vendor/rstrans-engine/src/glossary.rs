@@ -717,4 +717,221 @@ mod tests {
             "CJK substring matching and CJK-adjacent accented terms must still match"
         );
     }
+
+    #[test]
+    fn builtin_tech_terms_toggle_affects_matching_and_hash() {
+        let cfg_on = GlossaryConfig {
+            enabled: true,
+            use_builtin_tech_terms: true,
+            do_not_translate: Vec::new(),
+            terms: BTreeMap::new(),
+        };
+        let cfg_off = GlossaryConfig {
+            enabled: true,
+            use_builtin_tech_terms: false,
+            do_not_translate: Vec::new(),
+            terms: BTreeMap::new(),
+        };
+        let g_on = Glossary::from_config(&cfg_on);
+        let g_off = Glossary::from_config(&cfg_off);
+
+        assert_ne!(g_on.hash(), g_off.hash());
+        assert_ne!(g_on, g_off);
+        assert_eq!(g_off.do_not_translate(), Vec::<String>::new());
+        assert!(g_off.dnt_regex().is_none());
+        assert!(g_off.terms_regex().is_none());
+        assert_eq!(
+            g_on.match_dnt("Check Node.js, borrow checker, UTF-8 and Kubernetes"),
+            vec!["borrow checker", "Kubernetes", "Node.js", "UTF-8"]
+        );
+        assert_eq!(
+            g_off.match_dnt("Check Node.js, borrow checker, UTF-8 and Kubernetes"),
+            Vec::<&str>::new()
+        );
+    }
+
+    #[test]
+    fn special_regex_metacharacters_match_literally_not_as_patterns() {
+        let mut terms = BTreeMap::new();
+        terms.insert("foo.bar".to_owned(), "点分键".to_owned());
+        terms.insert("[a-z]".to_owned(), "字符类".to_owned());
+        terms.insert("$HOME".to_owned(), "主目录".to_owned());
+
+        let g = Glossary::from_config(&GlossaryConfig {
+            enabled: true,
+            use_builtin_tech_terms: false,
+            do_not_translate: vec![
+                "C++".to_owned(),
+                "a(b)*c?".to_owned(),
+                "x|y".to_owned(),
+                r"dir\sub".to_owned(),
+            ],
+            terms,
+        });
+
+        // Metacharacters must not act as wildcards/alternations/character classes.
+        assert_eq!(
+            g.match_terms("fooXbar matches x and HOME"),
+            Vec::<(&str, &str)>::new()
+        );
+        assert_eq!(
+            g.match_terms("Use foo.bar with [a-z] and $HOME"),
+            vec![
+                ("foo.bar", "点分键"),
+                ("$HOME", "主目录"),
+                ("[a-z]", "字符类"),
+            ]
+        );
+        assert_eq!(g.match_dnt("C and ac and x and dirsub"), Vec::<&str>::new());
+        assert_eq!(
+            g.match_dnt(r"Prefer C++ with a(b)*c?, x|y, and dir\sub"),
+            vec!["a(b)*c?", r"dir\sub", "C++", "x|y"]
+        );
+        // Word-char start 'C' in "C++" still enforces left boundary while '+' has no right boundary.
+        assert_eq!(g.match_dnt("ObjectiveC++"), Vec::<&str>::new());
+        assert_eq!(g.match_dnt("Modern C++20"), vec!["C++"]);
+    }
+
+    #[test]
+    fn overlapping_substring_precedence_and_case_insensitive_dedup() {
+        let mut terms = BTreeMap::new();
+        terms.insert("cache".to_owned(), "缓存".to_owned());
+        terms.insert("cache entry".to_owned(), "缓存项".to_owned());
+        terms.insert("cache entry key".to_owned(), "缓存项键".to_owned());
+        terms.insert("CACHE".to_owned(), "重复大小写".to_owned());
+
+        let g = Glossary::from_config(&GlossaryConfig {
+            enabled: true,
+            use_builtin_tech_terms: false,
+            do_not_translate: vec![
+                "rpc".to_owned(),
+                "RPC".to_owned(),
+                "gRPC".to_owned(),
+                "gRPC server".to_owned(),
+            ],
+            terms,
+        });
+
+        let term_keys: Vec<&str> = g.terms().iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            term_keys,
+            vec!["cache entry key", "cache entry", "CACHE"],
+            "terms sort longest-first, tie-break lexicographically, and deduplicate case-insensitively"
+        );
+        assert_eq!(
+            g.do_not_translate(),
+            &[
+                "gRPC server".to_owned(),
+                "gRPC".to_owned(),
+                "RPC".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_and_whitespace_entries_produce_identical_glossary_and_hash() {
+        let mut noisy_terms = BTreeMap::new();
+        noisy_terms.insert(String::new(), "v".to_owned());
+        noisy_terms.insert("   \t\n ".to_owned(), "v".to_owned());
+        noisy_terms.insert("k".to_owned(), "   ".to_owned());
+
+        let g_noisy = Glossary::from_config(&GlossaryConfig {
+            enabled: true,
+            use_builtin_tech_terms: false,
+            do_not_translate: vec![String::new(), "   ".to_owned(), "\t\r\n".to_owned()],
+            terms: noisy_terms,
+        });
+        let g_clean = Glossary::from_config(&GlossaryConfig {
+            enabled: true,
+            use_builtin_tech_terms: false,
+            do_not_translate: Vec::new(),
+            terms: BTreeMap::new(),
+        });
+
+        assert_eq!(g_noisy, g_clean);
+        assert_eq!(g_noisy.hash(), g_clean.hash());
+        assert_eq!(g_noisy.format_prompt_fragment(&["anything"]), None);
+        assert!(format!("{g_noisy:?}").contains("Glossary"));
+    }
+
+    #[test]
+    fn lookup_term_override_handles_ascii_fast_path_and_unicode_slow_path() {
+        let mut terms = BTreeMap::new();
+        terms.insert("tokio".to_owned(), "异步运行时".to_owned());
+        terms.insert("Café".to_owned(), "咖啡馆".to_owned());
+        let g = Glossary::from_config(&GlossaryConfig {
+            enabled: true,
+            use_builtin_tech_terms: false,
+            do_not_translate: Vec::new(),
+            terms,
+        });
+
+        assert_eq!(g.lookup_term_override("tokio"), Some("异步运行时"));
+        assert_eq!(g.lookup_term_override("TOKIO"), Some("异步运行时"));
+        assert_eq!(g.lookup_term_override("CAFÉ"), Some("咖啡馆"));
+        assert_eq!(g.lookup_term_override("café"), Some("咖啡馆"));
+        assert_eq!(g.lookup_term_override("missing"), None);
+    }
+
+    #[test]
+    fn find_term_span_and_collect_matching_fallback_edge_cases() {
+        assert_eq!(find_term_span("hello", "", 0), None);
+        assert_eq!(find_term_span("hello", "hello", 5), None);
+        assert_eq!(find_term_span("hi", "hello", 0), None);
+
+        // Non-zero `from` finds second occurrence while skipping embedded word.
+        let text = "API myAPI API!";
+        let first = find_term_span(text, "api", 0).expect("first API");
+        assert_eq!(&text[first.0..first.1], "API");
+        let second = find_term_span(text, "api", first.1).expect("second API");
+        assert_eq!(second, (10, 13));
+        assert_eq!(&text[second.0..second.1], "API");
+
+        // Fallback path in collect_matching when regex is None.
+        let items = vec!["Alpha".to_owned(), "Beta".to_owned()];
+        let lowers = vec!["alpha".to_owned(), "beta".to_owned()];
+        let found = collect_matching(
+            &items,
+            &lowers,
+            None,
+            "use alpha here",
+            String::as_str,
+            String::as_str,
+        );
+        assert_eq!(found, vec!["Alpha"]);
+        assert!(contains_term("use alpha here", "ALPHA"));
+        assert!(!contains_term("use alpha_beta here", "alpha"));
+    }
+
+    #[test]
+    fn format_prompt_fragment_handles_terms_only_dnt_only_and_multi_text_union() {
+        let mut terms = BTreeMap::new();
+        terms.insert("socket".to_owned(), "套接字".to_owned());
+        let g = Glossary::from_config(&GlossaryConfig {
+            enabled: true,
+            use_builtin_tech_terms: false,
+            do_not_translate: vec!["QUIC".to_owned()],
+            terms,
+        });
+
+        let terms_only = g
+            .format_prompt_fragment(&["open socket"])
+            .expect("terms-only fragment");
+        assert!(terms_only.contains("Mandatory glossary translations:"));
+        assert!(!terms_only.contains("Keep these technical terms"));
+
+        let dnt_only = g
+            .format_prompt_fragment(&["enable QUIC"])
+            .expect("dnt-only fragment");
+        assert!(!dnt_only.contains("Mandatory glossary translations:"));
+        assert!(dnt_only.contains("QUIC."));
+
+        let both = g
+            .format_prompt_fragment(&["open socket", "over QUIC"])
+            .expect("combined fragment");
+        assert!(both.contains("\"socket\" -> \"套接字\""));
+        assert!(both.contains("QUIC."));
+
+        assert_eq!(g.format_prompt_fragment(&["plain sentence"]), None);
+    }
 }

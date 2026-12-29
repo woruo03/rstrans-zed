@@ -18,3 +18,40 @@ pub enum ExtractError {
         message: String,
     },
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_error_display_equality_and_std_error() {
+        let not_synced = ExtractError::DocumentNotSynced("file:///missing.rs".to_owned());
+        assert_eq!(
+            not_synced.to_string(),
+            "document not synced: file:///missing.rs",
+            "DocumentNotSynced display format"
+        );
+        assert_eq!(
+            not_synced.clone(),
+            not_synced,
+            "DocumentNotSynced clone equality"
+        );
+
+        let parse_failed = ExtractError::ParseFailed {
+            language: "rust".to_owned(),
+            message: "tree-sitter returned no syntax tree".to_owned(),
+        };
+        assert_eq!(
+            parse_failed.to_string(),
+            "parse error for language rust: tree-sitter returned no syntax tree",
+            "ParseFailed display format"
+        );
+        assert_ne!(not_synced, parse_failed, "distinct variants are not equal");
+
+        let err_ref: &dyn std::error::Error = &parse_failed;
+        assert!(
+            err_ref.source().is_none(),
+            "ExtractError variants have no nested source"
+        );
+    }
+}

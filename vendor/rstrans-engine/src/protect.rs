@@ -1193,4 +1193,392 @@ mod tests {
             "overflowing digit index must be marked seen"
         );
     }
+
+    fn disabled_glossary() -> Glossary {
+        Glossary::from_config(&rstrans_protocol::config::GlossaryConfig {
+            enabled: false,
+            ..rstrans_protocol::config::GlossaryConfig::default()
+        })
+    }
+
+    #[test]
+    fn protect_fenced_code_blocks_backticks_tildes_indent_info_strings_and_eof() {
+        let g = disabled_glossary();
+
+        // Backtick fence info string containing a backtick is NOT a valid CommonMark §4.5 fence.
+        let bad_info = "```rust `not-fence`\nlet x = 1;\n```";
+        let p_bad = protect(bad_info, ProtectionStyle::OpaqueToken, &g);
+        assert!(
+            p_bad
+                .placeholders
+                .iter()
+                .all(|ph| !ph.original.starts_with("```rust `not-fence`")),
+            "backtick inside backtick fence info string must reject fenced code block: {:?}",
+            p_bad.placeholders
+        );
+
+        // Tilde fence MAY contain backticks or tildes in its info string.
+        let tilde_info = "~~~rust `ok` ~~~\nlet a = 1;\n~~~\nAfter tilde.";
+        let p_tilde = protect(tilde_info, ProtectionStyle::OpaqueToken, &g);
+        assert_eq!(p_tilde.placeholders.len(), 1);
+        assert_eq!(
+            p_tilde.placeholders[0].original,
+            "~~~rust `ok` ~~~\nlet a = 1;\n~~~"
+        );
+        assert!(p_tilde.masked.contains("After tilde."));
+
+        // Closing fence with trailing text must NOT close the block; longer closing fence DOES close.
+        let non_close = "```\nline 1\n``` not-closing\nline 2\n````   \t\nOutside.";
+        let p_non = protect(non_close, ProtectionStyle::OpaqueToken, &g);
+        assert_eq!(p_non.placeholders.len(), 1);
+        assert_eq!(
+            p_non.placeholders[0].original,
+            "```\nline 1\n``` not-closing\nline 2\n````   \t"
+        );
+        assert!(p_non.masked.contains("Outside."));
+
+        // 0-3 space indents all match CommonMark closing indent rules; unclosed tilde extends to EOF.
+        let unclosed_tilde = "Intro\n   ~~~bash\n   echo hi\n   echo bye";
+        let p_unclosed = protect(unclosed_tilde, ProtectionStyle::OpaqueToken, &g);
+        assert_eq!(p_unclosed.placeholders.len(), 1);
+        assert_eq!(
+            p_unclosed.placeholders[0].original,
+            "~~~bash\n   echo hi\n   echo bye"
+        );
+        assert_eq!(
+            restore(&p_unclosed, &p_unclosed.masked).text,
+            unclosed_tilde
+        );
+    }
+
+    #[test]
+    fn protect_inline_code_unclosed_multiline_empty_and_triple_backticks() {
+        let g = disabled_glossary();
+
+        // Unclosed backticks, empty ``, cross-line backticks, and mismatched tick counts must not swallow prose.
+        for non_span in [
+            "Don't break `unclosed here.",
+            "Empty `` ticks stay plain.",
+            "Cross `line\nbreak` stays plain.",
+            "Mismatched ``double` stays plain.",
+        ] {
+            let p_unclosed = protect(non_span, ProtectionStyle::OpaqueToken, &g);
+            assert_eq!(
+                p_unclosed.placeholders,
+                Vec::<Placeholder>::new(),
+                "expected no inline code span for {non_span:?}"
+            );
+            assert_eq!(p_unclosed.masked, non_span);
+        }
+
+        // Triple-backtick inline span containing double and single backticks on one line.
+        let triple = "Inline ```a ``b`` `c` d``` and `end`.";
+        let p_triple = protect(triple, ProtectionStyle::OpaqueToken, &g);
+        assert_eq!(p_triple.placeholders.len(), 2);
+        assert_eq!(p_triple.placeholders[0].original, "```a ``b`` `c` d```");
+        assert_eq!(p_triple.placeholders[1].original, "`end`");
+        assert_eq!(restore(&p_triple, &p_triple.masked).text, triple);
+    }
+
+    #[test]
+    fn protect_urls_markdown_links_images_autolinks_and_balanced_brackets() {
+        let g = disabled_glossary();
+
+        let input = concat!(
+            "Docs: [Rust](https://doc.rust-lang.org/std/vec/struct.Vec.html#method.push), ",
+            "![badge](https://img.shields.io/badge/ok-green.svg), ",
+            "autolink <https://example.com/a?x=1&y=2>, ",
+            "array [https://example.com/arr[0]], ",
+            "paren (https://example.com/p(1)_(2))!"
+        );
+        let p = protect(input, ProtectionStyle::OpaqueToken, &g);
+        let originals: Vec<&str> = p
+            .placeholders
+            .iter()
+            .map(|ph| ph.original.as_str())
+            .collect();
+        assert_eq!(
+            originals,
+            vec![
+                "https://doc.rust-lang.org/std/vec/struct.Vec.html#method.push",
+                "https://img.shields.io/badge/ok-green.svg",
+                "https://example.com/a?x=1&y=2",
+                "https://example.com/arr[0]",
+                "https://example.com/p(1)_(2)",
+            ]
+        );
+
+        let restored = restore(&p, &p.masked);
+        assert_eq!(restored.text, input);
+        assert_eq!(restored.missing_tokens, Vec::<String>::new());
+
+        // HtmlSpan round-trip preserves Markdown link/autolink punctuation and angle brackets.
+        let p_html = protect(input, ProtectionStyle::HtmlSpan, &g);
+        let r_html = restore(&p_html, &p_html.masked);
+        assert_eq!(r_html.text, input);
+        assert_eq!(r_html.missing_tokens, Vec::<String>::new());
+    }
+
+    #[test]
+    fn protect_format_specifiers_printf_rust_python_js_and_non_matches() {
+        let g = disabled_glossary();
+
+        let input = concat!(
+            "JS: ${user.name} ${API_URL-1} | ",
+            "Rust/Py: {} {0} {name} {:?} {:#?} {val!r} {x!s:>10.2f} | ",
+            "C/Go: %1$s %2$08.2f %+d %#x %hhd %lld %zd %td %jd %Lf %*.*f %v %+v %q %%foo"
+        );
+        let p = protect(input, ProtectionStyle::OpaqueToken, &g);
+        let originals: Vec<&str> = p
+            .placeholders
+            .iter()
+            .map(|ph| ph.original.as_str())
+            .collect();
+        assert_eq!(
+            originals,
+            vec![
+                "${user.name}",
+                "${API_URL-1}",
+                "{}",
+                "{0}",
+                "{name}",
+                "{:?}",
+                "{:#?}",
+                "{val!r}",
+                "{x!s:>10.2f}",
+                "%1$s",
+                "%2$08.2f",
+                "%+d",
+                "%#x",
+                "%hhd",
+                "%lld",
+                "%zd",
+                "%td",
+                "%jd",
+                "%Lf",
+                "%*.*f",
+                "%v",
+                "%+v",
+                "%q",
+                "%%",
+            ]
+        );
+        let restored = restore(&p, &p.masked);
+        assert_eq!(restored.text, input);
+        assert_eq!(restored.missing_tokens, Vec::<String>::new());
+
+        // Multiline braces and bare printf before letters must not be masked.
+        let non_match = "multiline {foo\nbar} and 75% complete %status";
+        let p_none = protect(non_match, ProtectionStyle::OpaqueToken, &g);
+        assert_eq!(p_none.placeholders, Vec::<Placeholder>::new());
+    }
+
+    #[test]
+    fn protect_does_not_double_mask_code_urls_or_glossary_terms_inside_code() {
+        let mut terms = std::collections::BTreeMap::new();
+        terms.insert("daemon".to_owned(), "守护进程".to_owned());
+        let g = Glossary::from_config(&rstrans_protocol::config::GlossaryConfig {
+            enabled: true,
+            use_builtin_tech_terms: true,
+            do_not_translate: vec!["Rust".to_owned()],
+            terms,
+        });
+
+        let input = concat!(
+            "Code `daemon https://example.com %s {x}` and fenced:\n",
+            "```rust\n// daemon https://example.com %d ${HOME}\n```\n",
+            "Prose daemon in Rust."
+        );
+        let p = protect(input, ProtectionStyle::OpaqueToken, &g);
+        assert_eq!(p.placeholders.len(), 4);
+        assert_eq!(
+            p.placeholders[0].original,
+            "```rust\n// daemon https://example.com %d ${HOME}\n```"
+        );
+        assert_eq!(p.placeholders[0].replacement, p.placeholders[0].original);
+        assert_eq!(
+            p.placeholders[1].original,
+            "`daemon https://example.com %s {x}`"
+        );
+        assert_eq!(p.placeholders[1].replacement, p.placeholders[1].original);
+        assert_eq!(p.placeholders[2].original, "daemon");
+        assert_eq!(p.placeholders[2].replacement, "守护进程");
+        assert_eq!(p.placeholders[3].original, "Rust");
+        assert_eq!(p.placeholders[3].replacement, "Rust");
+
+        let restored = restore(&p, &p.masked);
+        assert!(
+            restored
+                .text
+                .contains("`daemon https://example.com %s {x}`")
+        );
+        assert!(restored.text.contains("Prose 守护进程 in Rust."));
+        assert_eq!(restored.missing_tokens, Vec::<String>::new());
+    }
+
+    #[test]
+    fn restore_opaque_handles_mt_mutations_case_ws_duplication_reordering_and_drops() {
+        let g = disabled_glossary();
+        let input = "Use `alpha` with `beta` and `gamma`";
+        let p = protect(input, ProtectionStyle::OpaqueToken, &g);
+        assert_eq!(p.placeholders.len(), 3);
+
+        // MT mutates case, inserts tabs/NBSP/newlines, reorders, duplicates token 0, drops token 2.
+        let mutated = "先用 __\tRst\u{00A0}1__ 再用 __rst 0__ 与 __RST0__ 完成";
+        let r = restore(&p, mutated);
+        assert_eq!(r.text, "先用 `beta` 再用 `alpha` 与 `alpha` 完成");
+        assert_eq!(r.missing_tokens, vec!["__RST2__".to_owned()]);
+
+        // Non-cascading: replacement containing another token text must NOT be re-expanded!
+        let cascade_input = "Literal `__RST1__` and `real`";
+        let p_cas = protect(cascade_input, ProtectionStyle::OpaqueToken, &g);
+        let r_cas = restore(&p_cas, &p_cas.masked);
+        assert_eq!(r_cas.text, cascade_input);
+        assert_eq!(r_cas.missing_tokens, Vec::<String>::new());
+
+        // Zero-placeholder OpaqueToken fast path returns translated text verbatim.
+        let plain = protect("plain text", ProtectionStyle::OpaqueToken, &g);
+        assert_eq!(plain.placeholders, Vec::<Placeholder>::new());
+        let r_plain = restore(&plain, "纯文本");
+        assert_eq!(r_plain.text, "纯文本");
+        assert_eq!(r_plain.missing_tokens, Vec::<String>::new());
+    }
+
+    #[test]
+    fn restore_opaque_mixed_prefix_fallback_and_collision_prefix_escalation() {
+        // Mixed-prefix ProtectedText triggers match_any_token and longest-match disambiguation.
+        let manual = ProtectedText {
+            masked: "__A0__ __AA0__ __INVALID__".to_owned(),
+            style: ProtectionStyle::OpaqueToken,
+            placeholders: vec![
+                Placeholder {
+                    token: "__A0__".to_owned(),
+                    original: "`a`".to_owned(),
+                    replacement: "`a`".to_owned(),
+                },
+                Placeholder {
+                    token: "__AA0__".to_owned(),
+                    original: "`aa`".to_owned(),
+                    replacement: "`aa`".to_owned(),
+                },
+                Placeholder {
+                    token: "malformed".to_owned(),
+                    original: "x".to_owned(),
+                    replacement: "x".to_owned(),
+                },
+            ],
+        };
+        let r = restore(&manual, "got __ a 0 __ and __ aa 0 __!");
+        assert_eq!(r.text, "got `a` and `aa`!");
+        assert_eq!(r.missing_tokens, vec!["malformed".to_owned()]);
+
+        // Source + glossary target containing __RST and __RSTX forces escalation to __RSTXX.
+        let mut terms = std::collections::BTreeMap::new();
+        terms.insert("marker".to_owned(), "__RSTX0__".to_owned());
+        let g = Glossary::from_config(&rstrans_protocol::config::GlossaryConfig {
+            enabled: true,
+            use_builtin_tech_terms: false,
+            do_not_translate: Vec::new(),
+            terms,
+        });
+        let p = protect("Keep __RST0__ and marker", ProtectionStyle::OpaqueToken, &g);
+        assert_eq!(p.placeholders.len(), 1);
+        assert_eq!(p.placeholders[0].token, "__RSTXX0__");
+        let restored = restore(&p, &p.masked);
+        assert_eq!(restored.text, "Keep __RST0__ and __RSTX0__");
+        assert_eq!(restored.missing_tokens, Vec::<String>::new());
+    }
+
+    #[test]
+    fn html_span_handles_multiline_eols_case_insensitive_tags_and_missing_detection() {
+        let mut terms = std::collections::BTreeMap::new();
+        terms.insert("daemon".to_owned(), "守护进程".to_owned());
+        let g = Glossary::from_config(&rstrans_protocol::config::GlossaryConfig {
+            enabled: true,
+            use_builtin_tech_terms: false,
+            do_not_translate: Vec::new(),
+            terms,
+        });
+
+        let input = "Line1\r\nLine2\rLine3 <div>tag</div> @param `arg` daemon";
+        let p = protect(input, ProtectionStyle::HtmlSpan, &g);
+        assert!(p.masked.contains("&lt;div&gt;tag&lt;/div&gt;"));
+        assert!(p.masked.contains("<br>"));
+
+        // Uppercase <SPAN>, single-quoted translate='no', <BR/>, and original-text fallback check.
+        let translated = concat!(
+            "行1<BR/>行2<br />行3 &lt;div&gt;tag&lt;/div&gt; @param ",
+            "<SPAN CLASS='notranslate'>`arg`</SPAN> ",
+            "<span translate='no'>daemon</span>"
+        );
+        let r = restore(&p, translated);
+        assert_eq!(r.text, "行1\n行2\n行3 <div>tag</div> @param `arg` daemon");
+        assert_eq!(
+            r.missing_tokens,
+            Vec::<String>::new(),
+            "MT echoing original term should satisfy HtmlSpan presence check"
+        );
+
+        // Dropped protected span must report ph.original in missing_tokens.
+        let dropped = restore(&p, "全部丢失");
+        assert_eq!(
+            dropped.missing_tokens,
+            vec!["`arg`".to_owned(), "daemon".to_owned()]
+        );
+    }
+
+    #[test]
+    fn apply_term_rule_fallback_path_matches_overrides_and_dnt() {
+        let mut segments = vec![Segment::Plain("Start daemon and RsTrans now")];
+        let mut scratch = Vec::new();
+        let mut placeholders = Vec::new();
+        apply_term_rule(
+            &mut segments,
+            &mut scratch,
+            &mut placeholders,
+            "daemon",
+            TermMode::Override("守护进程"),
+            "__RST",
+        );
+        apply_term_rule(
+            &mut segments,
+            &mut scratch,
+            &mut placeholders,
+            "rstrans",
+            TermMode::PreserveMatched,
+            "__RST",
+        );
+        assert_eq!(placeholders.len(), 2);
+        assert_eq!(placeholders[0].original, "daemon");
+        assert_eq!(placeholders[0].replacement, "守护进程");
+        assert_eq!(placeholders[1].original, "RsTrans");
+        assert_eq!(placeholders[1].replacement, "RsTrans");
+    }
+
+    #[test]
+    fn round_trip_invariant_doxygen_html_markdown_and_format_specs_both_styles() {
+        let g = Glossary::from_config(&rstrans_protocol::config::GlossaryConfig {
+            enabled: true,
+            use_builtin_tech_terms: true,
+            do_not_translate: vec!["MyEngine".to_owned()],
+            terms: std::collections::BTreeMap::new(),
+        });
+        let doc = concat!(
+            "@tparam T Element type for `Vec<T>`\n",
+            "@param[in] count Number of items (%zu, {count})\n",
+            "\\returns <code>bool</code> via [spec](https://example.com/spec#a(1))\n",
+            "@see MyEngine and Rust\n",
+            "```rust\nlet v = vec![1, 2, 3];\n```"
+        );
+        for style in [ProtectionStyle::OpaqueToken, ProtectionStyle::HtmlSpan] {
+            let p = protect(doc, style, &g);
+            let r = restore(&p, &p.masked);
+            assert_eq!(r.text, doc, "round-trip failed for style {style:?}");
+            assert_eq!(
+                r.missing_tokens,
+                Vec::<String>::new(),
+                "missing tokens for style {style:?}"
+            );
+        }
+    }
 }

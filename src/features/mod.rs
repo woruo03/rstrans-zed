@@ -2396,4 +2396,985 @@ mod tests {
             "must still consume all batch slots when Verbatim/VerbatimBlank follow a missing item"
         );
     }
+
+    fn mock_batch_item(text: &str) -> BatchTranslateItem {
+        BatchTranslateItem {
+            text: text.to_owned(),
+            provider_id: "mock".to_owned(),
+            from_cache: false,
+            skipped: false,
+        }
+    }
+
+    fn mock_skipped_item(text: &str) -> BatchTranslateItem {
+        BatchTranslateItem {
+            text: text.to_owned(),
+            provider_id: "mock".to_owned(),
+            from_cache: false,
+            skipped: true,
+        }
+    }
+
+    #[test]
+    fn standard_batch_request_maps_skip_target_lang_policy() {
+        let mut cfg = ZedConfig::default();
+        cfg.languages.skip_if_target_lang = true;
+        let skip_req = standard_batch_request(vec!["hello".to_owned()], &cfg);
+        assert_eq!(skip_req.items, vec!["hello"]);
+        assert_eq!(skip_req.source_lang, None);
+        assert_eq!(skip_req.target_lang, None);
+        assert_eq!(skip_req.skip_target_lang, SkipTargetLang::Enabled);
+        assert_eq!(skip_req.mode, TranslateMode::Standard);
+
+        cfg.languages.skip_if_target_lang = false;
+        let keep_req = standard_batch_request(vec!["你好".to_owned()], &cfg);
+        assert_eq!(keep_req.skip_target_lang, SkipTargetLang::Disabled);
+    }
+
+    #[tokio::test]
+    async fn translate_batch_partial_items_handles_complete_rate_limited_and_error() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "已缓存条目" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (cfg, engine) = crate::test_support::make_test_engine(format!("{}/v1", mock.uri()));
+        let complete = translate_batch_partial_items(
+            &engine,
+            vec!["Cached entry".to_owned()],
+            &cfg,
+            CancellationToken::new(),
+            "test",
+        )
+        .await
+        .expect("complete outcome");
+        assert_eq!(complete.len(), 1);
+        assert_eq!(
+            complete[0].as_ref().map(|item| item.text.as_str()),
+            Some("已缓存条目")
+        );
+
+        // Rate-limited batch preserves cached slot and returns None for uncached slot.
+        mock.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "60"))
+            .mount(&mock)
+            .await;
+        let partial = translate_batch_partial_items(
+            &engine,
+            vec!["Cached entry".to_owned(), "Uncached entry".to_owned()],
+            &cfg,
+            CancellationToken::new(),
+            "test",
+        )
+        .await
+        .expect("partial outcome on 429");
+        assert_eq!(partial.len(), 2);
+        assert_eq!(
+            partial[0].as_ref().map(|item| item.text.as_str()),
+            Some("已缓存条目")
+        );
+        assert!(partial[1].is_none(), "uncached item must be None on 429");
+
+        // Fatal upstream 500 yields None.
+        let mock_err = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&mock_err)
+            .await;
+        let (err_cfg, err_engine) =
+            crate::test_support::make_test_engine(format!("{}/v1", mock_err.uri()));
+        assert!(
+            translate_batch_partial_items(
+                &err_engine,
+                vec!["Fatal failure".to_owned()],
+                &err_cfg,
+                CancellationToken::new(),
+                "test",
+            )
+            .await
+            .is_none(),
+            "fatal upstream error must return None"
+        );
+
+        // Pre-cancelled token yields None.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(
+            translate_batch_partial_items(
+                &err_engine,
+                vec!["Cancelled item".to_owned()],
+                &err_cfg,
+                cancelled,
+                "test",
+            )
+            .await
+            .is_none(),
+            "pre-cancelled request must return None"
+        );
+    }
+
+    #[test]
+    fn has_backslash_hard_break_counts_trailing_run_parity() {
+        assert!(!has_backslash_hard_break(""));
+        assert!(!has_backslash_hard_break("plain text"));
+        assert!(!has_backslash_hard_break("mid\\slash"));
+        assert!(has_backslash_hard_break("\\"));
+        assert!(!has_backslash_hard_break("\\\\"));
+        assert!(has_backslash_hard_break("\\\\\\"));
+        assert!(!has_backslash_hard_break("\\\\\\\\"));
+        assert!(has_backslash_hard_break("line\\"));
+        assert!(!has_backslash_hard_break("line\\\\"));
+        assert!(has_backslash_hard_break("line\\\\\\"));
+    }
+
+    #[test]
+    fn format_hover_markdown_handles_multiline_fences_and_all_display_modes() {
+        let orig = "Line 1  \nLine 2\n\n```rust\nlet x = 1;\n```";
+        let trans = "第一行  \n第二行\n\n```rust\nlet x = 1;\n```";
+        assert_eq!(
+            format_hover_markdown(orig, Cow::Borrowed(trans), HoverDisplayMode::Replace),
+            trans
+        );
+        assert_eq!(
+            format_hover_markdown(orig, Cow::Borrowed(trans), HoverDisplayMode::AppendBelow),
+            format!("{orig}\n\n---\n\n{trans}")
+        );
+        assert_eq!(
+            format_hover_markdown(orig, Cow::Borrowed(trans), HoverDisplayMode::PrependAbove),
+            format!("{trans}\n\n---\n\n{orig}")
+        );
+        assert_eq!(
+            format_hover_markdown(
+                "",
+                Cow::Owned("仅译文".to_owned()),
+                HoverDisplayMode::AppendBelow
+            ),
+            "\n\n---\n\n仅译文"
+        );
+    }
+
+    #[test]
+    fn strip_blockquote_markers_covers_tight_nesting_tabs_empty_lines_and_zero_depth() {
+        let cases = [
+            ("", usize::MAX, "", "", 0_usize),
+            ("plain", usize::MAX, "", "plain", 0),
+            ("  plain", usize::MAX, "", "  plain", 0),
+            ("> hello", 0, "", "> hello", 0),
+            (">>>text", usize::MAX, ">>>", "text", 3),
+            (">>>text", 2, ">>", ">text", 2),
+            (">\tcode", usize::MAX, ">", "\tcode", 1),
+            ("> \tcode", usize::MAX, "> ", "\tcode", 1),
+            (">  text", usize::MAX, "> ", " text", 1),
+            (">", usize::MAX, ">", "", 1),
+            ("> ", usize::MAX, "> ", "", 1),
+            ("   >", usize::MAX, "   >", "", 1),
+            ("> >", usize::MAX, "> >", "", 2),
+            ("> > ", usize::MAX, "> > ", "", 2),
+            (" >  >   > nested", usize::MAX, " >  >   > ", "nested", 3),
+        ];
+        for (line, max_depth, exp_prefix, exp_rest, exp_depth) in cases {
+            let (prefix, rest, depth) = strip_blockquote_markers(line, max_depth);
+            assert_eq!(
+                (prefix, rest, depth),
+                (exp_prefix, exp_rest, exp_depth),
+                "unexpected strip_blockquote_markers for {line:?} max_depth={max_depth}"
+            );
+            assert_eq!(
+                format!("{prefix}{rest}"),
+                line,
+                "prefix + rest must partition input line"
+            );
+        }
+
+        assert_eq!(strip_n_blockquote_markers("> > code", 2), Some("code"));
+        assert_eq!(strip_n_blockquote_markers("> > code", 1), Some("> code"));
+        assert_eq!(strip_n_blockquote_markers("> code", 2), None);
+        assert_eq!(strip_n_blockquote_markers("    > code", 1), None);
+    }
+
+    #[test]
+    fn opening_fence_and_closing_fence_enforce_commonmark_rules() {
+        assert_eq!(opening_fence("```"), Some(('`', 3)));
+        assert_eq!(opening_fence("   ````rust info"), Some(('`', 4)));
+        assert_eq!(opening_fence("~~~"), Some(('~', 3)));
+        assert_eq!(opening_fence("  ~~~~py ~tilde~ `tick`"), Some(('~', 4)));
+        assert_eq!(opening_fence("``"), None, "2 backticks is not a fence");
+        assert_eq!(opening_fence("~~"), None, "2 tildes is not a fence");
+        assert_eq!(
+            opening_fence("    ~~~"),
+            None,
+            "4 spaces rejects tilde fence"
+        );
+        assert_eq!(opening_fence("\t```"), None, "tab indent rejects fence");
+        assert_eq!(
+            opening_fence("```rust `backtick`"),
+            None,
+            "backtick fence forbids backtick in info string"
+        );
+
+        assert!(is_closing_fence("```", '`', 3));
+        assert!(is_closing_fence("   ````  \t ", '`', 3));
+        assert!(is_closing_fence("~~~~~ \t", '~', 4));
+        assert!(
+            !is_closing_fence("~~~", '`', 3),
+            "tilde must not close backtick fence"
+        );
+        assert!(
+            !is_closing_fence("```", '~', 3),
+            "backtick must not close tilde fence"
+        );
+        assert!(
+            !is_closing_fence("```", '`', 4),
+            "shorter fence must not close longer opener"
+        );
+        assert!(
+            !is_closing_fence("```rust", '`', 3),
+            "closing fence cannot carry an info string"
+        );
+        assert!(
+            !is_closing_fence("~~~ end", '~', 3),
+            "closing tilde fence cannot carry trailing text"
+        );
+        assert!(
+            !is_closing_fence("    ~~~", '~', 3),
+            "4-space indented closing fence is rejected"
+        );
+        assert!(
+            !is_closing_fence("\t```", '`', 3),
+            "tab-indented closing fence is rejected"
+        );
+    }
+
+    fn fence_step_label(step: FenceStep) -> &'static str {
+        match step {
+            FenceStep::Outside => "Outside",
+            FenceStep::Opened => "Opened",
+            FenceStep::Inside => "Inside",
+            FenceStep::Closed => "Closed",
+        }
+    }
+
+    #[test]
+    fn fence_state_tracks_top_level_backtick_and_tilde_fences() {
+        assert!(matches!(
+            opening_fence_with_scope("````rust"),
+            Some(('`', 4, FenceScope::TopLevel))
+        ));
+        assert!(matches!(
+            opening_fence_with_scope(" > ~~~py"),
+            Some(('~', 3, FenceScope::Blockquote(1)))
+        ));
+        assert!(matches!(
+            opening_fence_with_scope("> > ```"),
+            Some(('`', 3, FenceScope::Blockquote(2)))
+        ));
+
+        let mut backtick = FenceState::default();
+        assert_eq!(fence_step_label(backtick.step("plain")), "Outside");
+        assert_eq!(fence_step_label(backtick.step("````rust")), "Opened");
+        assert_eq!(fence_step_label(backtick.step("```")), "Inside");
+        assert_eq!(fence_step_label(backtick.step("~~~~")), "Inside");
+        assert_eq!(fence_step_label(backtick.step("````extra")), "Inside");
+        assert_eq!(fence_step_label(backtick.step("    ````")), "Inside");
+        assert_eq!(fence_step_label(backtick.step("  ````` \t")), "Closed");
+        assert_eq!(fence_step_label(backtick.step("after")), "Outside");
+
+        let mut tilde = FenceState::default();
+        assert_eq!(fence_step_label(tilde.step(" ~~~txt ~info~")), "Opened");
+        assert_eq!(fence_step_label(tilde.step("```")), "Inside");
+        assert_eq!(fence_step_label(tilde.step("~~~info")), "Inside");
+        assert_eq!(fence_step_label(tilde.step("~~~~")), "Closed");
+        assert_eq!(fence_step_label(tilde.step("outside")), "Outside");
+
+        let mut unclosed = FenceState::default();
+        assert_eq!(fence_step_label(unclosed.step("```")), "Opened");
+        assert_eq!(fence_step_label(unclosed.step("still inside")), "Inside");
+        assert!(
+            unclosed.active.is_some(),
+            "unclosed fence must remain active until EOF"
+        );
+    }
+
+    #[test]
+    fn fence_state_handles_blockquote_depths_early_exit_and_reopen() {
+        let mut depth1 = FenceState::default();
+        assert_eq!(fence_step_label(depth1.step("> ```rust")), "Opened");
+        assert_eq!(
+            fence_step_label(depth1.step("> > deeper stays inside")),
+            "Inside"
+        );
+        assert_eq!(
+            fence_step_label(depth1.step("> > ```")),
+            "Inside",
+            "deeper blockquote closer must not close depth-1 fence"
+        );
+        assert_eq!(fence_step_label(depth1.step("> ```")), "Closed");
+        assert_eq!(fence_step_label(depth1.step("> prose")), "Outside");
+
+        let mut drop_exit = FenceState::default();
+        assert_eq!(fence_step_label(drop_exit.step("> > ````")), "Opened");
+        assert_eq!(fence_step_label(drop_exit.step("> > code")), "Inside");
+        assert_eq!(
+            fence_step_label(drop_exit.step("> outer prose")),
+            "Outside",
+            "dropping from depth 2 to depth 1 must exit fence"
+        );
+
+        let mut drop_and_reopen = FenceState::default();
+        assert_eq!(fence_step_label(drop_and_reopen.step("> > ```")), "Opened");
+        assert_eq!(
+            fence_step_label(drop_and_reopen.step("> ~~~python")),
+            "Opened",
+            "exiting depth-2 fence on a depth-1 opener must open the new fence immediately"
+        );
+        assert_eq!(
+            fence_step_label(drop_and_reopen.step("> def f(): pass")),
+            "Inside"
+        );
+        assert_eq!(fence_step_label(drop_and_reopen.step("> ~~~")), "Closed");
+        assert_eq!(fence_step_label(drop_and_reopen.step("plain")), "Outside");
+    }
+
+    #[test]
+    fn blockquote_tilde_and_nested_fences_protected_across_pipelines() {
+        let input = "Intro\n> > ~~~~rust\n> > ~~~\n> > let x = 1;\n> > @param not_doxygen\n> > ~~~~~\n> outer line\nwrapped here.";
+        assert_eq!(
+            unwrap_comment_soft_newlines(input),
+            "Intro\n> > ~~~~rust\n> > ~~~\n> > let x = 1;\n> > @param not_doxygen\n> > ~~~~~\n> outer line wrapped here.",
+            "nested depth-2 tilde fence must ignore shorter ~~~ and protect body"
+        );
+        assert_eq!(
+            format_markdown_hard_breaks(input),
+            "Intro  \n> > ~~~~rust\n> > ~~~\n> > let x = 1;\n> > @param not_doxygen\n> > ~~~~~\n> outer line  \nwrapped here.",
+            "hard breaks must leave depth-2 blockquote tilde fence untouched"
+        );
+        for mode in [LineSplitMode::PerLine, LineSplitMode::DoxygenOnly] {
+            let mut texts = Vec::new();
+            let specs = build_line_specs(input, mode, &mut texts);
+            assert_eq!(
+                texts,
+                vec!["Intro", "> outer line", "wrapped here."],
+                "nested blockquote tilde fence lines must stay out of translation payload"
+            );
+            assert_eq!(
+                specs
+                    .iter()
+                    .filter(|s| matches!(s, LineSpec::Verbatim(_)))
+                    .count(),
+                5,
+                "all 5 fence lines must be Verbatim"
+            );
+        }
+    }
+
+    #[test]
+    fn split_heading_prefix_and_ordered_list_prefix_len_cover_boundaries() {
+        assert_eq!(split_heading_prefix("# H1"), Some(("#", "H1")));
+        assert_eq!(split_heading_prefix("######\t  H6"), Some(("######", "H6")));
+        assert_eq!(split_heading_prefix("###"), Some(("###", "")));
+        assert_eq!(split_heading_prefix("####### Too many"), None);
+        assert_eq!(split_heading_prefix(""), None);
+        assert_eq!(split_heading_prefix("#nospace"), None);
+
+        assert_eq!(ordered_list_prefix_len("1. item"), Some(3));
+        assert_eq!(ordered_list_prefix_len("42) item"), Some(4));
+        assert_eq!(ordered_list_prefix_len("9.\titem"), Some(3));
+        assert_eq!(ordered_list_prefix_len("1.item"), None);
+        assert_eq!(ordered_list_prefix_len("1."), None);
+        assert_eq!(ordered_list_prefix_len("a. item"), None);
+        assert_eq!(ordered_list_prefix_len(". item"), None);
+    }
+
+    #[test]
+    fn ends_with_hard_line_break_handles_punctuation_quotes_and_abbreviations() {
+        for hard in [
+            "Done.",
+            "Really!",
+            "Why?",
+            "Note:",
+            "Semi;",
+            "句号。",
+            "感叹！",
+            "疑问？",
+            "冒号：",
+            "分号；",
+            "Quoted.\"",
+            "Bracketed!)",
+            "Chinese。”",
+            "Title。）",
+            "Book。》",
+            "Corner。」",
+            "Trailing\\",
+            "Notify devs.",
+            "Apple pie.",
+            "Wait etc.!",
+        ] {
+            assert!(
+                ends_with_hard_line_break(hard),
+                "expected hard line break for {hard:?}"
+            );
+        }
+        for soft in [
+            "plain text",
+            "such as e.g.",
+            "that is i.e.",
+            "items etc.",
+            "foo vs.",
+            "E.g.",
+            "I.e.",
+            "escaped\\\\",
+        ] {
+            assert!(
+                !ends_with_hard_line_break(soft),
+                "expected soft continuation for {soft:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unwrap_comment_soft_newlines_handles_eols_blank_lines_lists_and_doxygen() {
+        assert_eq!(
+            unwrap_comment_soft_newlines("First\r\nsecond.\r\n   \t  \r\nThird\r\nfourth"),
+            "First second.\n\nThird fourth",
+            "CRLF and whitespace-only blank lines must unwrap paragraphs cleanly"
+        );
+        assert_eq!(
+            unwrap_comment_soft_newlines("Alpha\rbeta\r\rGamma\rdelta"),
+            "Alpha beta\n\nGamma delta",
+            "standalone CR and CR-CR paragraph breaks must unwrap cleanly"
+        );
+        assert_eq!(
+            unwrap_comment_soft_newlines(
+                "\n\n1. First item\ncontinues here\n2) Second item\n* Star bullet\n+ Plus bullet\n\n\n"
+            ),
+            "1. First item continues here\n2) Second item\n* Star bullet\n+ Plus bullet",
+            "ordered/unordered lists must start blocks while unwrapping continuations"
+        );
+        assert_eq!(
+            unwrap_comment_soft_newlines(
+                "\\brief Summary line\ncontinues\n\\\\param x The value\n###### Heading\nAfter heading"
+            ),
+            "\\brief Summary line continues\n\\\\param x The value\n###### Heading\nAfter heading",
+            "backslash Doxygen tags and H6 headings must preserve structure"
+        );
+    }
+
+    #[test]
+    fn split_doxygen_tag_prefix_covers_backslash_jsdoc_nested_braces_and_invalid_dirs() {
+        assert_eq!(
+            split_doxygen_tag_prefix("  \t\\brief Summary text."),
+            Some(("  \t\\brief ", "Summary text."))
+        );
+        assert_eq!(
+            split_doxygen_tag_prefix("\\param count Item count."),
+            Some(("\\param count ", "Item count."))
+        );
+        assert_eq!(
+            split_doxygen_tag_prefix("\\tparam KeyType Key type."),
+            Some(("\\tparam KeyType ", "Key type."))
+        );
+        assert_eq!(
+            split_doxygen_tag_prefix("\\retval 0 On success."),
+            Some(("\\retval 0 ", "On success."))
+        );
+        assert_eq!(
+            split_doxygen_tag_prefix("@exception IoError On disk error."),
+            Some(("@exception IoError ", "On disk error."))
+        );
+        assert_eq!(
+            split_doxygen_tag_prefix("@param {Record<string, { a: number }>} cfg Config object."),
+            Some((
+                "@param {Record<string, { a: number }>} cfg ",
+                "Config object."
+            ))
+        );
+        assert_eq!(
+            split_doxygen_tag_prefix("@returns {{ ok: boolean }} Result status."),
+            Some(("@returns {{ ok: boolean }} ", "Result status."))
+        );
+        assert_eq!(
+            split_doxygen_tag_prefix("@throws {RangeError} err Out of bounds."),
+            Some(("@throws {RangeError} err ", "Out of bounds."))
+        );
+        assert_eq!(
+            split_doxygen_tag_prefix("@param[in] src Source."),
+            Some(("@param[in] src ", "Source."))
+        );
+        assert_eq!(
+            split_doxygen_tag_prefix("@param[out] dst Dest."),
+            Some(("@param[out] dst ", "Dest."))
+        );
+        assert_eq!(
+            split_doxygen_tag_prefix("@param width"),
+            Some(("@param width", ""))
+        );
+        assert_eq!(split_doxygen_tag_prefix("@param[] x bad"), None);
+        assert_eq!(split_doxygen_tag_prefix("@param[in!] x bad"), None);
+        assert_eq!(
+            split_doxygen_tag_prefix("@param[waytoolongdirection] x bad"),
+            None
+        );
+        assert_eq!(split_doxygen_tag_prefix("@foo.bar text"), None);
+        assert_eq!(split_doxygen_tag_prefix("@"), None);
+        assert_eq!(split_doxygen_tag_prefix("\\"), None);
+        assert_eq!(split_doxygen_tag_prefix("plain text"), None);
+    }
+
+    #[test]
+    fn prepare_comment_block_filters_empty_bare_tags_and_fences() {
+        let mut texts = Vec::new();
+        assert!(prepare_comment_block("   \n\t ", LineSplitMode::PerLine, &mut texts).is_none());
+        assert!(prepare_comment_block("@return", LineSplitMode::PerLine, &mut texts).is_none());
+        assert!(
+            prepare_comment_block(
+                "```rust\nlet x = 1;\n```",
+                LineSplitMode::PerLine,
+                &mut texts
+            )
+            .is_none()
+        );
+        assert_eq!(texts, Vec::<String>::new());
+
+        let (orig, specs) = prepare_comment_block(
+            "  Hello\n  world.  ",
+            LineSplitMode::DoxygenOnly,
+            &mut texts,
+        )
+        .expect("non-empty comment");
+        assert_eq!(orig, "Hello world.");
+        assert_eq!(specs.len(), 1);
+        assert_eq!(texts, vec!["Hello world."]);
+    }
+
+    #[test]
+    fn build_line_specs_verbatim_lines_preserves_doxygen_and_fences_across_eols() {
+        let text = "\nFirst line\r\n@param foo bar\r\r```rust\nlet x = 1;\n```\n";
+        let mut texts = Vec::new();
+        let specs = build_line_specs(text, LineSplitMode::VerbatimLines, &mut texts);
+        assert_eq!(
+            texts,
+            vec![
+                "First line",
+                "@param foo bar",
+                "```rust",
+                "let x = 1;",
+                "```"
+            ],
+            "VerbatimLines must translate @param and fenced lines verbatim"
+        );
+        assert!(
+            specs.iter().any(|s| matches!(s, LineSpec::VerbatimBlank)),
+            "blank line between non-empty lines must emit VerbatimBlank"
+        );
+        assert!(
+            !specs.iter().any(|s| matches!(s, LineSpec::Verbatim(_))),
+            "VerbatimLines must never emit Verbatim fence specs"
+        );
+
+        let mut single_texts = Vec::new();
+        let single_specs = build_line_specs(
+            "@param literal",
+            LineSplitMode::VerbatimLines,
+            &mut single_texts,
+        );
+        assert_eq!(single_texts, vec!["@param literal"]);
+        assert_eq!(single_specs.len(), 1);
+    }
+
+    #[test]
+    fn build_line_specs_doxygen_only_plain_multiline_and_blank_before_fence() {
+        let plain = "Line one.\nLine two.";
+        let mut plain_texts = Vec::new();
+        let plain_specs = build_line_specs(plain, LineSplitMode::DoxygenOnly, &mut plain_texts);
+        assert_eq!(plain_texts, vec![plain]);
+        assert_eq!(plain_specs.len(), 1);
+
+        let with_blank = "Intro\n\n```rust\nlet x = 1;\n```";
+        let mut fence_texts = Vec::new();
+        let fence_specs = build_line_specs(with_blank, LineSplitMode::PerLine, &mut fence_texts);
+        assert_eq!(fence_texts, vec!["Intro"]);
+        assert!(
+            matches!(fence_specs.get(1), Some(LineSpec::VerbatimBlank)),
+            "blank line before opening fence must produce VerbatimBlank"
+        );
+
+        let single_doxy = "@brief Short summary";
+        let mut doxy_texts = Vec::new();
+        let doxy_specs = build_line_specs(single_doxy, LineSplitMode::DoxygenOnly, &mut doxy_texts);
+        assert_eq!(doxy_texts, vec!["Short summary"]);
+        assert_eq!(doxy_specs.len(), 1);
+    }
+
+    #[test]
+    fn collect_block_translation_handles_skipped_empty_unchanged_and_multi_block_alignment() {
+        let two_lines = "Line one\nLine two";
+        let mut texts = Vec::new();
+        let specs = build_line_specs(two_lines, LineSplitMode::PerLine, &mut texts);
+
+        let all_skipped = vec![
+            Some(mock_skipped_item("Line one")),
+            Some(mock_skipped_item("Line two")),
+        ];
+        assert_eq!(
+            collect_block_translation(two_lines, &specs, &mut all_skipped.into_iter()),
+            None,
+            "all skipped items must return None"
+        );
+
+        let mixed_skip = vec![
+            Some(mock_skipped_item("Ignored text")),
+            Some(mock_batch_item("第二行")),
+        ];
+        assert_eq!(
+            collect_block_translation(two_lines, &specs, &mut mixed_skip.into_iter()).as_deref(),
+            Some("Line one\n第二行"),
+            "skipped line must keep original body alongside translated sibling"
+        );
+
+        let empty_translation = vec![Some(mock_batch_item("   ")), Some(mock_batch_item(""))];
+        assert_eq!(
+            collect_block_translation(two_lines, &specs, &mut empty_translation.into_iter()),
+            None,
+            "whitespace-only translations must fall back to original and emit None"
+        );
+
+        assert_eq!(
+            collect_block_translation(two_lines, &specs, &mut std::iter::empty()),
+            None,
+            "exhausted iterator must return None cleanly"
+        );
+
+        // 3-slot block with middle None followed by a 1-slot block.
+        let three_lines = "@brief A\n@deprecated\n@param x B\n@return C";
+        let mut b1_texts = Vec::new();
+        let b1_specs = build_line_specs(three_lines, LineSplitMode::PerLine, &mut b1_texts);
+        assert_eq!(b1_texts, vec!["A", "B", "C"]);
+        let b2_text = "Block two";
+        let mut b2_texts = Vec::new();
+        let b2_specs = build_line_specs(b2_text, LineSplitMode::PerLine, &mut b2_texts);
+
+        let mut iter = vec![
+            Some(mock_batch_item("甲")),
+            None,
+            Some(mock_batch_item("丙")),
+            Some(mock_batch_item("第二块")),
+        ]
+        .into_iter();
+        assert_eq!(
+            collect_block_translation(three_lines, &b1_specs, &mut iter),
+            None,
+            "partial None in middle slot must drop block 1"
+        );
+        assert_eq!(
+            collect_block_translation(b2_text, &b2_specs, &mut iter).as_deref(),
+            Some("第二块"),
+            "block 2 must receive its exact slot without cross-block shift"
+        );
+    }
+
+    #[test]
+    fn skip_inline_code_span_and_markdown_link_dest_cover_edge_cases() {
+        assert_eq!(skip_inline_code_span(b"`a` rest", 0), Some(3));
+        assert_eq!(skip_inline_code_span(b"``a ` b ``` c`` end", 0), Some(15));
+        assert_eq!(skip_inline_code_span(b"```unclosed", 0), None);
+        assert_eq!(skip_inline_code_span(b"not code", 0), None);
+
+        assert_eq!(
+            skip_markdown_link_dest(b"](https://example.com/a_(b_(c))) tail", 0),
+            Some(32)
+        );
+        assert_eq!(
+            skip_markdown_link_dest(b"](https://example.com/\\(\\)\\\\) tail", 0),
+            Some(29)
+        );
+        assert_eq!(
+            skip_markdown_link_dest(b"](https://example.com/a\nb)", 0),
+            None
+        );
+        assert_eq!(skip_markdown_link_dest(b"](unclosed", 0), None);
+        assert_eq!(skip_markdown_link_dest(b"[not_dest](url)", 0), None);
+    }
+
+    #[test]
+    fn fix_cjk_markdown_emphasis_trims_inner_spaces_skips_links_and_triple_stars() {
+        assert_eq!(fix_cjk_markdown_emphasis("** 示例 **"), "**示例**");
+        assert_eq!(
+            fix_cjk_markdown_emphasis("使用** （重要） **功能"),
+            "使用 **（重要）** 功能"
+        );
+        assert_eq!(fix_cjk_markdown_emphasis("**粗体 **。"), "**粗体**。");
+        assert!(
+            matches!(
+                fix_cjk_markdown_emphasis("***重要*** 与 ****"),
+                Cow::Borrowed("***重要*** 与 ****")
+            ),
+            "triple and quadruple asterisk runs must stay untouched and borrowed"
+        );
+        assert!(
+            matches!(
+                fix_cjk_markdown_emphasis("[link](https://example.com/**示例：**测试)"),
+                Cow::Borrowed(_)
+            ),
+            "bold markers inside link destination must stay untouched"
+        );
+        assert_eq!(
+            fix_cjk_markdown_emphasis("说明 ** 粗体 ** 文本"),
+            "说明 **粗体** 文本",
+            "isolated ** with odd remaining count and spaced closer opens bold"
+        );
+        assert!(
+            matches!(
+                fix_cjk_markdown_emphasis("前文 **未闭合"),
+                Cow::Borrowed("前文 **未闭合")
+            ),
+            "unclosed ** at EOF must borrow unchanged"
+        );
+    }
+
+    #[test]
+    fn normalize_cjk_translation_punctuation_covers_all_punct_crlf_and_paren_repair_edges() {
+        assert_eq!(
+            normalize_cjk_translation_punctuation(
+                "甲 ， 乙 。 （ 丙 ） 【 丁 】 《 戊 》 ； ： 、 ！ ？ “ 引 ” ‘ 单 ’ 「 角 」 『 双 』"
+            ),
+            "甲，乙。 （丙） 【丁】 《戊》；：、！？ “引” ‘单’ 「角」 『双』"
+        );
+        assert_eq!(
+            normalize_cjk_translation_punctuation("注意：  \r\n下一行\r提示： \r末行"),
+            "注意：  \r\n下一行\r提示： \r末行",
+            "spaces immediately before CRLF or standalone CR must be preserved"
+        );
+        assert_eq!(
+            normalize_cjk_translation_punctuation("前文\r- ”项”\r> ## ”题”"),
+            "前文\r- ”项”\r> ## ”题”",
+            "structural Markdown prefixes after standalone CR must keep space"
+        );
+
+        assert_eq!(
+            repair_unclosed_cjk_open_paren("（比如：`foo` 或 `bar`继续").as_deref(),
+            Some("（比如：`foo` 或 `bar`）继续")
+        );
+        assert_eq!(
+            repair_unclosed_cjk_open_paren("（诸如 `a` 及 `b`, `c`说明").as_deref(),
+            Some("（诸如 `a` 及 `b`, `c`）说明")
+        );
+        assert_eq!(
+            repair_unclosed_cjk_open_paren("`（` （如 `foo`继续").as_deref(),
+            Some("`（` （如 `foo`）继续"),
+            "fullwidth paren inside code span must not throw off paren balance"
+        );
+        assert_eq!(
+            repair_unclosed_cjk_open_paren("（如 [a][b\\]c] 和 [`x]`]进行").as_deref(),
+            Some("（如 [a][b\\]c] 和 [`x]`]）进行"),
+            "escaped bracket in ref link and code span in label must parse cleanly"
+        );
+        assert_eq!(
+            repair_unclosed_cjk_open_paren("（如 `a` （如 `b`"),
+            None,
+            "multiple unclosed fullwidth parens must not guess"
+        );
+        assert_eq!(
+            repair_unclosed_cjk_open_paren("（普通未闭合说明"),
+            None,
+            "unclosed paren without example intro must not be altered"
+        );
+    }
+
+    #[test]
+    fn truncate_single_line_covers_narrow_widths_odd_cjk_skin_tone_and_join_boundary() {
+        for narrow in [1_usize, 2, 3, 7] {
+            assert_eq!(
+                truncate_single_line("12345678", narrow),
+                "12345678",
+                "narrow width {narrow} clamps to 8 columns"
+            );
+            assert_eq!(
+                truncate_single_line("123456789", narrow),
+                "1234567…",
+                "narrow width {narrow} truncates at 8-column floor"
+            );
+        }
+
+        // Odd width 9 with CJK double-width chars.
+        assert_eq!(truncate_single_line("一二三四a", 9), "一二三四a");
+        assert_eq!(truncate_single_line("一二三四ab", 9), "一二三四…");
+        assert_eq!(truncate_single_line("一二三四五", 9), "一二三四…");
+
+        // Fitzpatrick skin-tone modifiers have display width 0.
+        for modifier in '\u{1F3FB}'..='\u{1F3FF}' {
+            assert_eq!(
+                char_display_width(modifier),
+                0,
+                "skin-tone modifier {modifier:?} must have width 0"
+            );
+        }
+        assert_eq!(
+            truncate_single_line("123456👍\u{1F3FD}", 8),
+            "123456👍\u{1F3FD}"
+        );
+        assert_eq!(truncate_single_line("123456👍\u{1F3FD}x", 8), "123456…");
+
+        // Join space between lines exceeding effective_max triggers clean truncation.
+        assert_eq!(truncate_single_line("12345678\nmore", 8), "1234567…");
+        assert_eq!(truncate_single_line("123456   more", 8), "123456…");
+        assert_eq!(
+            truncate_single_line("one\r\ntwo\rthree", 0),
+            "one two three"
+        );
+    }
+
+    #[test]
+    fn wrap_to_lines_full_covers_narrow_widths_odd_cjk_tabs_eols_and_skin_tone() {
+        for narrow in [1_usize, 2, 3, 11] {
+            assert_eq!(
+                wrap_to_lines_full("123456789012xy", narrow, 3),
+                vec!["123456789012", "xy"],
+                "narrow wrap width {narrow} clamps to 12 columns"
+            );
+        }
+
+        // Odd width 13 with CJK double-width chars (6 CJK = 12 cols, 7th CJK wraps).
+        assert_eq!(
+            wrap_to_lines_full("一二三四五六七八", 13, 3),
+            vec!["一二三四五六", "七八"]
+        );
+
+        // Tabs normalize to spaces, leading continuation whitespace is trimmed.
+        assert_eq!(
+            wrap_to_lines_full("123456789012\t   next", 12, 3),
+            vec!["123456789012", "next"]
+        );
+
+        // Skin-tone modifier stays attached without consuming extra columns.
+        assert_eq!(
+            wrap_to_lines_full("1234567890👍\u{1F3FD}end", 12, 3),
+            vec!["1234567890👍\u{1F3FD}", "end"]
+        );
+
+        // Explicit CRLF / CR newlines, blank lines, and overflow triggered by newline count.
+        assert_eq!(
+            wrap_to_lines_full("first\r\n\r\nsecond\rthird\rfourth", 80, 2),
+            vec!["first", "second third fourth"]
+        );
+        assert_eq!(
+            wrap_to_lines_full("first\n\n\nsecond", 80, 2),
+            vec!["first", "second"],
+            "blank lines after reaching max_lines must not prepend a leading space"
+        );
+        assert_eq!(wrap_to_lines_full("", 20, 4), Vec::<String>::new());
+        assert_eq!(
+            wrap_to_lines_full("   \r\n\t  ", 20, 4),
+            Vec::<String>::new()
+        );
+
+        // Multi-ZWJ family emoji and combining mark right at wrap boundary stay intact.
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
+        assert_eq!(
+            wrap_to_lines_full(&format!("1234567890{family}tail"), 12, 3),
+            vec![format!("1234567890{family}"), "tail".to_owned()],
+            "multi-ZWJ family emoji at wrap boundary must keep width 2 without splitting"
+        );
+        assert_eq!(
+            truncate_single_line(&format!("123456{family}"), 8),
+            format!("123456{family}"),
+            "multi-ZWJ family emoji fits exact 8-column budget"
+        );
+        assert_eq!(
+            wrap_to_lines_full("12345678901e\u{0301}tail", 12, 3),
+            vec!["12345678901e\u{0301}", "tail"],
+            "combining accent at exact wrap boundary must stay with its base character"
+        );
+    }
+
+    #[test]
+    fn unwrap_borrows_already_clean_multiline_and_handles_lazy_blockquote_and_unclosed_fence_breaks()
+     {
+        let already_clean = "First sentence.\n\nSecond sentence.";
+        assert!(
+            matches!(
+                unwrap_comment_soft_newlines(already_clean),
+                Cow::Borrowed("First sentence.\n\nSecond sentence.")
+            ),
+            "already-unwrapped multiline text must borrow without allocating"
+        );
+        assert_eq!(
+            unwrap_comment_soft_newlines("> quoted line\ncontinues here\n> quoted end.\nnext line"),
+            "> quoted line continues here\n> quoted end.\nnext line"
+        );
+        assert_eq!(
+            unwrap_comment_soft_newlines("para one\n>\npara two"),
+            "para one\n>\npara two"
+        );
+
+        assert_eq!(
+            format_markdown_hard_breaks("line1\r\nline2\rline3\r\n\r\nline4").as_ref(),
+            "line1  \nline2  \nline3\n\nline4",
+            "CRLF and standalone CR must normalize cleanly with hard breaks"
+        );
+        assert_eq!(
+            format_markdown_hard_breaks("Before\n```rust\nlet a = 1;\nlet b = 2;").as_ref(),
+            "Before  \n```rust\nlet a = 1;\nlet b = 2;",
+            "unclosed fence must protect all remaining lines to EOF"
+        );
+        assert_eq!(
+            format_markdown_hard_breaks("> > ```rust\n> > let x = 1;\n> after1\n> after2").as_ref(),
+            "> > ```rust\n> > let x = 1;\n> after1  \n> after2",
+            "resuming prose after exited nested blockquote fence must restore hard breaks"
+        );
+    }
+
+    #[test]
+    fn split_doxygen_handles_type_typedef_tabs_and_unclosed_jsdoc_braces() {
+        assert_eq!(
+            split_doxygen_tag_prefix("@type {number} Total count."),
+            Some(("@type {number} ", "Total count."))
+        );
+        assert_eq!(
+            split_doxygen_tag_prefix("@typedef {Object} Foo Bar"),
+            Some(("@typedef {Object} ", "Foo Bar"))
+        );
+        assert_eq!(
+            split_doxygen_tag_prefix("@param\t{string}\tname\tUser name."),
+            Some(("@param\t{string}\tname\t", "User name."))
+        );
+        assert_eq!(
+            split_doxygen_tag_prefix("@param {unclosed desc here"),
+            Some(("@param {unclosed ", "desc here")),
+            "unclosed JSDoc brace must degrade cleanly without panicking"
+        );
+    }
+
+    #[test]
+    fn emphasis_and_punct_normalizers_handle_unclosed_backtick_and_clean_code_span_borrowing() {
+        assert_eq!(
+            fix_cjk_markdown_emphasis("prefix ` **示例：**使用"),
+            "prefix ` **示例：** 使用",
+            "unclosed literal backtick must not swallow subsequent bold delimiter repair"
+        );
+        assert!(
+            matches!(
+                normalize_cjk_translation_punctuation("保留 `a ： b`"),
+                Cow::Borrowed("保留 `a ： b`")
+            ),
+            "CJK punctuation spaces only inside code spans must return Cow::Borrowed"
+        );
+        assert!(
+            matches!(
+                normalize_cjk_translation_punctuation("保留 [link](https://example.com/a ： b)"),
+                Cow::Borrowed("保留 [link](https://example.com/a ： b)")
+            ),
+            "CJK punctuation spaces only inside link destination must return Cow::Borrowed"
+        );
+    }
 }

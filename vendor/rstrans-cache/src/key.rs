@@ -360,4 +360,212 @@ mod tests {
             "as_ref_key must match manually constructed CacheKeyRef"
         );
     }
+
+    #[test]
+    fn normalize_text_handles_tabs_spaces_cr_sequences_and_unicode_whitespace() {
+        let base = CacheKeyRef::new("google2", "en", "zh-CN", "standard", "a\n\nb").digest_hash();
+        for equivalent in [
+            "  a\r\n\r\nb  ",
+            "\ta\r\rb\t",
+            "\r\na\n\rb\r\n",
+            "\u{00A0}\u{3000}a\r\n\rb\u{3000}\u{00A0}",
+        ] {
+            let h =
+                CacheKeyRef::new("google2", "en", "zh-CN", "standard", equivalent).digest_hash();
+            assert_eq!(
+                h, base,
+                "equivalent text {equivalent:?} must normalize to same digest"
+            );
+        }
+
+        // Internal tabs, multiple spaces, and blank-line counts remain distinct.
+        let single_space =
+            CacheKeyRef::new("google2", "en", "zh-CN", "standard", "a b").digest_hash();
+        let multi_space =
+            CacheKeyRef::new("google2", "en", "zh-CN", "standard", "a  b").digest_hash();
+        let internal_tab =
+            CacheKeyRef::new("google2", "en", "zh-CN", "standard", "a\tb").digest_hash();
+        let single_nl =
+            CacheKeyRef::new("google2", "en", "zh-CN", "standard", "a\nb").digest_hash();
+        assert_ne!(single_space, multi_space, "multi-space stays distinct");
+        assert_ne!(single_space, internal_tab, "internal tab stays distinct");
+        assert_ne!(base, single_nl, "double newline vs single newline distinct");
+
+        // All whitespace-only inputs collapse to the empty string digest.
+        let empty = CacheKeyRef::new("google2", "en", "zh-CN", "standard", "").digest_hash();
+        for blank in [" ", "\t", "\r", "\n", "\r\n", "  \t\r\n \u{3000} "] {
+            let h = CacheKeyRef::new("google2", "en", "zh-CN", "standard", blank).digest_hash();
+            assert_eq!(h, empty, "whitespace-only {blank:?} must match empty text");
+        }
+    }
+
+    #[test]
+    fn digest_handles_unicode_cjk_emoji_and_huge_inputs() {
+        let all_empty = CacheKeyRef::new("", "", "", "", "").digest_hash();
+        assert_eq!(
+            all_empty.to_hex().as_str().len(),
+            64,
+            "all-empty key still yields 64-hex BLAKE3 digest"
+        );
+
+        let cjk = CacheKeyRef::new("google2", "zh-CN", "ja", "standard", "翻译缓存测试🚀👨‍👩‍👧‍👦")
+            .digest_hash();
+        let cjk_padded = CacheKeyRef::new(
+            "google2",
+            "zh-CN",
+            "ja",
+            "standard",
+            "\n  翻译缓存测试🚀👨‍👩‍👧‍👦 \r\n",
+        )
+        .digest_hash();
+        assert_eq!(cjk, cjk_padded, "CJK/emoji text trims cleanly");
+
+        // NFC vs NFD codepoint sequences are distinct (no Unicode decomposition).
+        let nfc = CacheKeyRef::new("google2", "fr", "en", "standard", "caf\u{00E9}").digest_hash();
+        let nfd = CacheKeyRef::new("google2", "fr", "en", "standard", "cafe\u{0301}").digest_hash();
+        assert_ne!(nfc, nfd, "NFC and NFD sequences produce distinct hashes");
+
+        // Huge inputs (>256 KiB) with LF vs CRLF normalize identically and remain tail-sensitive.
+        let chunk_lf = "hello 世界 🚀 line\n";
+        let chunk_crlf = "hello 世界 🚀 line\r\n";
+        let mut huge_lf = chunk_lf.repeat(12_000);
+        let mut huge_crlf = format!("  {}", chunk_crlf.repeat(12_000));
+        huge_lf.push_str("end");
+        huge_crlf.push_str("end  \r\n");
+        let h_lf = CacheKeyRef::new("google2", "en", "zh-CN", "standard", &huge_lf).digest_hash();
+        let h_crlf =
+            CacheKeyRef::new("google2", "en", "zh-CN", "standard", &huge_crlf).digest_hash();
+        assert_eq!(h_lf, h_crlf, "huge LF and CRLF inputs must match");
+
+        huge_lf.push('!');
+        let h_mutated =
+            CacheKeyRef::new("google2", "en", "zh-CN", "standard", &huge_lf).digest_hash();
+        assert_ne!(
+            h_lf, h_mutated,
+            "single trailing byte change in huge input must alter digest"
+        );
+    }
+
+    #[test]
+    fn normalize_lang_handles_bcp47_subtags_non_ascii_and_over_64_byte_buffers() {
+        for (input, expected) in [
+            ("", ""),
+            ("  \t\n ", ""),
+            ("EN", "en"),
+            ("ABCD", "abcd"),
+            ("  zh_cn  ", "zh-CN"),
+            ("zh-HANS-cn", "zh-Hans-CN"),
+            ("sr_CYRL_rs", "sr-Cyrl-RS"),
+            ("es-419", "es-419"),
+            ("zh-CMN-hans-cn", "zh-cmn-Hans-CN"),
+            ("en-US-X-CUSTOM", "en-US-x-custom"),
+            ("sl-ROZAJ", "sl-rozaj"),
+            ("en--us", "en--US"),
+            ("zh-中文-cn", "zh-中文-CN"),
+        ] {
+            assert_eq!(
+                normalize_lang(input),
+                expected,
+                "normalize_lang({input:?}) mismatch"
+            );
+        }
+
+        // Exercise the 64-byte stack buffer flush boundaries (63, 64, 65, 128, 129 bytes).
+        for total_len in [63_usize, 64, 65, 128, 129] {
+            let suffix_len = total_len - 3; // "en-" prefix + suffix
+            let long_upper = format!("EN_{}", "a".repeat(suffix_len));
+            let long_canon = format!("en-{}", "a".repeat(suffix_len));
+            assert_eq!(long_upper.len(), total_len, "test tag exact byte length");
+            assert_eq!(
+                normalize_lang(&long_upper),
+                long_canon,
+                "buffer boundary length {total_len} must normalize accurately"
+            );
+            let h1 = CacheKeyRef::new("p", &long_upper, "zh-CN", "m", "hi").digest_hash();
+            let h2 = CacheKeyRef::new("p", &long_canon, "zh-CN", "m", "hi").digest_hash();
+            assert_eq!(
+                h1, h2,
+                "streaming lang hash at length {total_len} must match canonical"
+            );
+        }
+    }
+
+    #[test]
+    fn every_key_field_independently_isolates_digest_and_builder_order() {
+        let base = CacheKeyRef::new("google2", "en", "zh-CN", "standard", "hello")
+            .with_provider_fingerprint("fp-a")
+            .with_glossary_hash("gh-a");
+        let base_hash = base.digest_hash();
+
+        let variants = [
+            ("provider_id", {
+                let mut k = base;
+                k.provider_id = "bing";
+                k
+            }),
+            ("provider_id case", {
+                let mut k = base;
+                k.provider_id = "Google2";
+                k
+            }),
+            (
+                "provider_fingerprint",
+                base.with_provider_fingerprint("fp-b"),
+            ),
+            (
+                "provider_fingerprint padded",
+                base.with_provider_fingerprint(" fp-a "),
+            ),
+            ("source_lang", {
+                let mut k = base;
+                k.source_lang = "fr";
+                k
+            }),
+            ("target_lang", {
+                let mut k = base;
+                k.target_lang = "ja";
+                k
+            }),
+            ("mode", {
+                let mut k = base;
+                k.mode = "hover";
+                k
+            }),
+            ("glossary_hash", base.with_glossary_hash("gh-b")),
+            ("text", {
+                let mut k = base;
+                k.text = "world";
+                k
+            }),
+        ];
+
+        for (label, key) in variants {
+            assert_ne!(
+                key.digest_hash(),
+                base_hash,
+                "changing {label} must change BLAKE3 digest"
+            );
+        }
+
+        // Builder order invariance and override semantics.
+        let reversed_order = CacheKeyRef::new("google2", "en", "zh-CN", "standard", "hello")
+            .with_glossary_hash("gh-a")
+            .with_provider_fingerprint("fp-a");
+        assert_eq!(
+            reversed_order.digest_hash(),
+            base_hash,
+            "builder method order must not affect digest"
+        );
+
+        let overridden = base
+            .with_provider_fingerprint("fp-tmp")
+            .with_provider_fingerprint("fp-a")
+            .with_glossary_hash("gh-tmp")
+            .with_glossary_hash("gh-a");
+        assert_eq!(
+            overridden.digest_hash(),
+            base_hash,
+            "re-applying builder overwrites prior value"
+        );
+    }
 }

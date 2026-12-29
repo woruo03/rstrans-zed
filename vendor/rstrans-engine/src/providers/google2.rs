@@ -321,4 +321,217 @@ mod tests {
             "non-ASCII header chars in apiKey must fail with EngineError::Config"
         );
     }
+
+    #[test]
+    fn google2_rejects_control_chars_and_newlines_and_trims_valid_key() {
+        for bad_key in [
+            "key\nwith-newline",
+            "key\rwith-cr",
+            "key\0with-nul",
+            "key\x07bell",
+            "key\x7fdel",
+        ] {
+            let err = Google2Provider::new(
+                "g2".to_owned(),
+                DEFAULT_BASE_URL,
+                Some(bad_key.to_owned()),
+                None,
+                3_000,
+            )
+            .expect_err("control characters in API key must fail");
+            assert!(
+                matches!(err, EngineError::Config(_)),
+                "expected Config error for {bad_key:?}, got {err:?}"
+            );
+        }
+
+        let trimmed = Google2Provider::new(
+            "g2".to_owned(),
+            DEFAULT_BASE_URL,
+            Some("  valid-trimmed-key  ".to_owned()),
+            None,
+            3_000,
+        )
+        .expect("trimmed key should succeed");
+        assert_eq!(
+            trimmed.api_key.to_str().expect("ascii"),
+            "valid-trimmed-key"
+        );
+        assert!(trimmed.api_key.is_sensitive());
+    }
+
+    #[tokio::test]
+    async fn google2_classifies_401_403_429_501_505_and_malformed_json_with_zero_retries() {
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let cases = [
+            (401_u16, None, "unauth"),
+            (403, None, "forbidden"),
+            (429, Some("30"), "rate_limit"),
+            (400, None, "bad_req"),
+            (501, None, "not_impl"),
+            (505, None, "http_ver"),
+        ];
+        for (status, retry_after, label) in cases {
+            let srv = MockServer::start().await;
+            let mut resp = ResponseTemplate::new(status).set_body_string(label);
+            if let Some(ra) = retry_after {
+                resp = resp.insert_header("Retry-After", ra);
+            }
+            Mock::given(method("POST"))
+                .and(path("/v1/translateHtml"))
+                .respond_with(resp)
+                .expect(1)
+                .mount(&srv)
+                .await;
+
+            let provider = Google2Provider::new(
+                "g2".to_owned(),
+                &srv.uri(),
+                Some("k".to_owned()),
+                None,
+                5_000,
+            )
+            .expect("provider");
+            let err = provider
+                .translate_batch(
+                    &["hello"],
+                    "en",
+                    "zh-CN",
+                    None,
+                    TranslateMode::Standard,
+                    CancellationToken::new(),
+                )
+                .await
+                .expect_err("non-2xx must fail");
+
+            match status {
+                401 => assert!(matches!(err, EngineError::Unauthorized401)),
+                403 => assert!(matches!(err, EngineError::QuotaForbidden403)),
+                429 => assert!(matches!(
+                    err,
+                    EngineError::RateLimited429 {
+                        retry_after: Some(d)
+                    } if d == Duration::from_secs(30)
+                )),
+                s => {
+                    assert!(matches!(err, EngineError::HttpStatus { status: got, .. } if got == s));
+                }
+            }
+        }
+
+        // Malformed JSON must fail with zero retries.
+        let srv_bad = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/translateHtml"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not-valid-json"))
+            .expect(1)
+            .mount(&srv_bad)
+            .await;
+        let provider_bad = Google2Provider::new(
+            "g2".to_owned(),
+            &srv_bad.uri(),
+            Some("k".to_owned()),
+            None,
+            5_000,
+        )
+        .expect("provider");
+        let err = provider_bad
+            .translate_batch(
+                &["hello"],
+                "en",
+                "zh-CN",
+                None,
+                TranslateMode::Standard,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("malformed json must fail");
+        assert!(matches!(err, EngineError::InvalidResponse(_)));
+    }
+
+    #[tokio::test]
+    async fn google2_5xx_retries_once_and_respects_cancel_during_retry_backoff() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Persistent 502 -> 503 retries once and returns second attempt's error.
+        let srv = MockServer::start().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = Arc::clone(&calls);
+        Mock::given(method("POST"))
+            .and(path("/v1/translateHtml"))
+            .respond_with(move |_: &wiremock::Request| {
+                let n = calls_bg.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    ResponseTemplate::new(502)
+                } else {
+                    ResponseTemplate::new(503)
+                }
+            })
+            .expect(2)
+            .mount(&srv)
+            .await;
+
+        let provider = Google2Provider::new(
+            "g2".to_owned(),
+            &srv.uri(),
+            Some("k".to_owned()),
+            None,
+            5_000,
+        )
+        .expect("provider");
+        let err = provider
+            .translate_batch(
+                &["hello"],
+                "en",
+                "zh-CN",
+                None,
+                TranslateMode::Standard,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("two 5xx responses must fail");
+        assert!(matches!(err, EngineError::HttpStatus { status: 503, .. }));
+
+        // Cancellation during 200ms retry sleep aborts before issuing 2nd request.
+        let srv_cancel = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/translateHtml"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&srv_cancel)
+            .await;
+        let provider_c = Google2Provider::new(
+            "g2".to_owned(),
+            &srv_cancel.uri(),
+            Some("k".to_owned()),
+            None,
+            5_000,
+        )
+        .expect("provider");
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            trigger.cancel();
+        });
+        let c_err = provider_c
+            .translate_batch(
+                &["hello"],
+                "en",
+                "zh-CN",
+                None,
+                TranslateMode::Standard,
+                cancel,
+            )
+            .await
+            .expect_err("cancel during retry sleep must fail");
+        assert!(matches!(c_err, EngineError::Cancelled));
+    }
 }

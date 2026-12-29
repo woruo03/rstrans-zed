@@ -601,4 +601,244 @@ mod tests {
             "expected POST client=at fallback translation"
         );
     }
+
+    #[test]
+    fn constructor_enables_fallbacks_only_for_default_url_and_parsers_handle_malformed() {
+        let default_p = GoogleProvider::new(
+            "g-def".to_owned(),
+            "HTTPS://TRANSLATE.GOOGLEAPIS.COM/",
+            None,
+            5_000,
+        )
+        .expect("default google");
+        assert_eq!(default_p.at_fallback, AtFallback::Enabled);
+        assert!(default_p.fallback_endpoint.is_some());
+        assert_eq!(default_p.batch_item_cost("a b"), 5);
+        assert_eq!(default_p.max_items_cap(), Some(1));
+
+        let custom_p = GoogleProvider::new(
+            "g-custom".to_owned(),
+            "https://mirror.example.com",
+            None,
+            5_000,
+        )
+        .expect("custom google");
+        assert_eq!(custom_p.at_fallback, AtFallback::Disabled);
+        assert_eq!(custom_p.fallback_endpoint, None);
+
+        // Mixed null + string segments concatenate valid strings cleanly.
+        assert_eq!(
+            parse_google_response(r#"[[[null,"x"],["有效","y"]]]"#).expect("mixed gtx"),
+            "有效"
+        );
+        assert_eq!(
+            parse_google_dj_response(r#"{"sentences":[{"orig":"x"},{"trans":"句"}]}"#)
+                .expect("mixed dj"),
+            "句"
+        );
+        assert_eq!(
+            parse_clients5_response(r#"[123,["甲","en"],"乙"]"#).expect("mixed clients5"),
+            "甲乙"
+        );
+
+        for bad in ["not-json", "{}", "[]", "[123]"] {
+            assert!(parse_google_response(bad).is_err(), "gtx rejects {bad}");
+        }
+        for bad in ["not-json", "[]", "{}"] {
+            assert!(parse_google_dj_response(bad).is_err(), "dj rejects {bad}");
+        }
+        for bad in ["not-json", "{}", "[]"] {
+            assert!(
+                parse_clients5_response(bad).is_err(),
+                "clients5 rejects {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn gtx_500_invalid_json_timeout_and_empty_text_behavior() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let gtx = MockServer::start().await;
+        let c5 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/translate_a/single"))
+            .and(query_param("client", "at"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&gtx)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/translate_a/t"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&c5)
+            .await;
+
+        let provider = GoogleProvider::with_options(
+            "g".to_owned(),
+            &gtx.uri(),
+            Some(&c5.uri()),
+            AtFallback::Enabled,
+            None,
+            600,
+        )
+        .expect("provider");
+
+        // Empty text returns Ok("") with 0 HTTP calls.
+        let empty = provider
+            .translate_one("", "auto", "zh-CN", &CancellationToken::new())
+            .await
+            .expect("empty input fast-path");
+        assert_eq!(empty, "");
+
+        // 500 does NOT trigger at or clients5 fallback.
+        Mock::given(method("GET"))
+            .and(path("/translate_a/single"))
+            .and(query_param("q", "err500"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .expect(1)
+            .mount(&gtx)
+            .await;
+        let err500 = provider
+            .translate_one("err500", "AUTO", "zh-CN", &CancellationToken::new())
+            .await
+            .expect_err("500 must fail");
+        assert!(matches!(
+            err500,
+            EngineError::HttpStatus { status: 500, .. }
+        ));
+
+        // Invalid JSON does NOT trigger fallback.
+        Mock::given(method("GET"))
+            .and(path("/translate_a/single"))
+            .and(query_param("q", "badjson"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{not-json"))
+            .expect(1)
+            .mount(&gtx)
+            .await;
+        let err_json = provider
+            .translate_one("badjson", "", "zh-CN", &CancellationToken::new())
+            .await
+            .expect_err("bad JSON must fail");
+        assert!(matches!(err_json, EngineError::InvalidResponse(_)));
+
+        // Timeout does NOT trigger fallback.
+        Mock::given(method("GET"))
+            .and(path("/translate_a/single"))
+            .and(query_param("q", "slow"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(900)))
+            .expect(1)
+            .mount(&gtx)
+            .await;
+        let err_to = provider
+            .translate_one("slow", "en", "zh-CN", &CancellationToken::new())
+            .await
+            .expect_err("slow request must time out");
+        assert!(matches!(err_to, EngineError::Timeout));
+    }
+
+    #[tokio::test]
+    async fn gtx_403_falls_back_to_at_post_with_android_ua_and_form_body() {
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/translate_a/single"))
+            .and(query_param("client", "gtx"))
+            .and(query_param("sl", "auto"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/translate_a/single"))
+            .and(query_param("client", "at"))
+            .and(query_param("dj", "1"))
+            .and(header("user-agent", ANDROID_TRANSLATE_UA))
+            .and(header("content-type", "application/x-www-form-urlencoded"))
+            .respond_with(|req: &wiremock::Request| {
+                let body = String::from_utf8_lossy(&req.body);
+                assert_eq!(body, "q=hello+world+%26+you");
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "sentences": [{ "trans": "你好世界与你" }]
+                }))
+            })
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        let provider = GoogleProvider::with_options(
+            "g".to_owned(),
+            &srv.uri(),
+            None,
+            AtFallback::Enabled,
+            None,
+            5_000,
+        )
+        .expect("provider");
+        let out = provider
+            .translate_one(
+                "hello world & you",
+                "   ",
+                "zh-CN",
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("403 should fall back to client=at POST");
+        assert_eq!(out, "你好世界与你");
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_at_fallback_stops_before_clients5() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let gtx = MockServer::start().await;
+        let c5 = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/translate_a/single"))
+            .and(query_param("client", "gtx"))
+            .respond_with(ResponseTemplate::new(429))
+            .expect(1)
+            .mount(&gtx)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/translate_a/single"))
+            .and(query_param("client", "at"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+            .expect(1)
+            .mount(&gtx)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/translate_a/t"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&c5)
+            .await;
+
+        let provider = GoogleProvider::with_options(
+            "g".to_owned(),
+            &gtx.uri(),
+            Some(&c5.uri()),
+            AtFallback::Enabled,
+            None,
+            5_000,
+        )
+        .expect("provider");
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            trigger.cancel();
+        });
+
+        let err = provider
+            .translate_one("cancel me", "en", "zh-CN", &cancel)
+            .await
+            .expect_err("cancelled fallback must error");
+        assert!(matches!(err, EngineError::Cancelled));
+    }
 }

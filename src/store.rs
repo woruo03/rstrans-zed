@@ -414,4 +414,236 @@ mod tests {
         );
         opened.cache.shutdown().await.expect("shutdown");
     }
+
+    fn make_store_key(
+        provider_id: &str,
+        provider_fingerprint: &str,
+        source_lang: &str,
+        target_lang: &str,
+        glossary_hash: &str,
+        text: &str,
+    ) -> StoreKey {
+        StoreKey {
+            provider_id: provider_id.to_owned(),
+            provider_fingerprint: provider_fingerprint.to_owned(),
+            source_lang: source_lang.to_owned(),
+            target_lang: target_lang.to_owned(),
+            mode: TranslateMode::Standard,
+            glossary_hash: glossary_hash.to_owned(),
+            text: text.to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn get_and_put_batch_handle_empty_partial_hits_overwrite_and_key_isolation() {
+        let cache =
+            TranslationCache::open(CacheBackend::InMemory, CacheConfig::default()).expect("cache");
+        let store = CacheStoreAdapter::new(cache.clone());
+
+        assert_eq!(
+            store.get_batch(&[]).await.expect("empty get"),
+            Vec::<Option<String>>::new()
+        );
+        store.put_batch(Vec::new()).await.expect("empty put");
+
+        let k_a = make_store_key("google", "fp1", "auto", "zh-CN", "", "alpha");
+        let k_b = make_store_key("google", "fp1", "auto", "zh-CN", "", "beta");
+        let k_c = make_store_key("google", "fp1", "auto", "zh-CN", "", "gamma");
+
+        store
+            .put_batch(vec![
+                StoreEntry {
+                    key: k_a.clone(),
+                    translation: "甲".to_owned(),
+                },
+                StoreEntry {
+                    key: k_c.clone(),
+                    translation: "丙".to_owned(),
+                },
+            ])
+            .await
+            .expect("put A and C");
+
+        let partial = store
+            .get_batch(&[k_a.as_ref(), k_b.as_ref(), k_c.as_ref()])
+            .await
+            .expect("partial get");
+        assert_eq!(
+            partial,
+            vec![Some("甲".to_owned()), None, Some("丙".to_owned())],
+            "partial batch lookup must preserve slot order"
+        );
+
+        // Overwriting existing key updates stored translation.
+        store
+            .put_batch(vec![StoreEntry {
+                key: k_a.clone(),
+                translation: "甲-新".to_owned(),
+            }])
+            .await
+            .expect("overwrite A");
+        assert_eq!(
+            store.get_batch(&[k_a.as_ref()]).await.expect("get A"),
+            vec![Some("甲-新".to_owned())]
+        );
+
+        // Changing any key field isolates cache entries.
+        let variants = [
+            make_store_key("bing", "fp1", "auto", "zh-CN", "", "alpha"),
+            make_store_key("google", "fp2", "auto", "zh-CN", "", "alpha"),
+            make_store_key("google", "fp1", "en", "zh-CN", "", "alpha"),
+            make_store_key("google", "fp1", "auto", "ja", "", "alpha"),
+            make_store_key("google", "fp1", "auto", "zh-CN", "gh1", "alpha"),
+        ];
+        let refs: Vec<StoreKeyRef<'_>> = variants.iter().map(StoreKey::as_ref).collect();
+        assert_eq!(
+            store.get_batch(&refs).await.expect("isolated misses"),
+            vec![None; variants.len()],
+            "differing provider, fingerprint, langs, or glossary_hash must miss"
+        );
+
+        cache.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn cache_store_adapter_persists_across_reopen_and_respects_disabled_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("persist.sqlite3");
+        let key = make_store_key("google", "fp1", "auto", "zh-CN", "", "persist me");
+
+        {
+            let opened = open_shared_cache(&db_path, CacheConfig::default());
+            assert_eq!(opened.db_path.as_deref(), Some(db_path.as_path()));
+            let store = CacheStoreAdapter::new(opened.cache.clone());
+            store
+                .put_batch(vec![StoreEntry {
+                    key: key.clone(),
+                    translation: "持久化".to_owned(),
+                }])
+                .await
+                .expect("put persistent");
+            opened.cache.shutdown().await.expect("shutdown writer");
+        }
+
+        let reopened = open_shared_cache(&db_path, CacheConfig::default());
+        let store2 = CacheStoreAdapter::new(reopened.cache.clone());
+        assert_eq!(
+            store2.get_batch(&[key.as_ref()]).await.expect("get"),
+            vec![Some("持久化".to_owned())],
+            "persisted entry must survive reopen"
+        );
+        reopened.cache.shutdown().await.expect("shutdown reader");
+
+        // Disabled cache skips both reads and writes.
+        let disabled_cfg = CacheConfig {
+            enabled: false,
+            ..CacheConfig::default()
+        };
+        let disabled_cache =
+            TranslationCache::open(CacheBackend::InMemory, disabled_cfg).expect("disabled cache");
+        let disabled_store = CacheStoreAdapter::new(disabled_cache.clone());
+        disabled_store
+            .put_batch(vec![StoreEntry {
+                key: key.clone(),
+                translation: "不会命中".to_owned(),
+            }])
+            .await
+            .expect("put disabled");
+        assert_eq!(
+            disabled_store
+                .get_batch(&[key.as_ref()])
+                .await
+                .expect("get disabled"),
+            vec![None],
+            "disabled cache must return None"
+        );
+        disabled_cache.shutdown().await.expect("shutdown disabled");
+    }
+
+    #[test]
+    fn clear_disk_cache_files_preserves_siblings_and_handles_parent_and_nested_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("cache.sqlite3");
+        let wal = dir.path().join("cache.sqlite3-wal");
+        let keep_bak = dir.path().join("cache.sqlite3.bak");
+        let keep_other = dir.path().join("other.sqlite3");
+        let keep_note = dir.path().join("notes.txt");
+
+        std::fs::write(&db, b"db").expect("write db");
+        std::fs::write(&wal, b"wal").expect("write wal");
+        std::fs::write(&keep_bak, b"bak").expect("write bak");
+        std::fs::write(&keep_other, b"other").expect("write other");
+        std::fs::write(&keep_note, b"note").expect("write note");
+
+        assert_eq!(
+            clear_disk_cache_files(&db).expect("clear partial sidecars"),
+            2,
+            "must remove only existing db and -wal"
+        );
+        assert!(!db.exists() && !wal.exists());
+        assert!(keep_bak.exists(), ".bak sibling must remain");
+        assert!(keep_other.exists(), "other.sqlite3 must remain");
+        assert!(keep_note.exists(), "notes.txt must remain");
+
+        // Parent-dir paths have no file_name and must return Ok(0).
+        for safe_path in [Path::new(".."), Path::new("/tmp/.."), Path::new("a/b/..")] {
+            assert_eq!(
+                clear_disk_cache_files(safe_path).expect("parent dir safe"),
+                0,
+                "path {} must return 0",
+                safe_path.display()
+            );
+        }
+
+        // Missing nested directory returns Ok(0).
+        let missing = dir.path().join("no_such_dir").join("sub").join("cache.db");
+        assert_eq!(clear_disk_cache_files(&missing).expect("missing nested"), 0);
+
+        // Directory without trailing slash returns an error while still clearing sibling sidecar.
+        let sub_dir = dir.path().join("dir_as_db");
+        std::fs::create_dir(&sub_dir).expect("mkdir sub_dir");
+        let sub_wal = dir.path().join("dir_as_db-wal");
+        std::fs::write(&sub_wal, b"wal").expect("write sub_wal");
+        assert!(
+            clear_disk_cache_files(&sub_dir).is_err(),
+            "removing a directory via remove_file must report an IO error"
+        );
+        assert!(
+            !sub_wal.exists(),
+            "sidecar removal should still run even if main path errored"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_shared_cache_falls_back_when_parent_is_regular_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_blocker = dir.path().join("not_a_dir");
+        std::fs::write(&file_blocker, b"blocking file").expect("write blocker");
+        let blocked_db = file_blocker.join("cache.sqlite3");
+
+        let opened = open_shared_cache(&blocked_db, CacheConfig::default());
+        assert!(
+            opened.db_path.is_none(),
+            "uncreatable parent directory must trigger in-memory fallback"
+        );
+        opened.cache.shutdown().await.expect("shutdown");
+    }
+
+    #[test]
+    fn clear_disk_cache_files_handles_unicode_filename_and_sidecars() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("缓存.sqlite3");
+        let wal = dir.path().join("缓存.sqlite3-wal");
+        let shm = dir.path().join("缓存.sqlite3-shm");
+        let journal = dir.path().join("缓存.sqlite3-journal");
+        for path in [&db, &wal, &shm, &journal] {
+            std::fs::write(path, b"bytes").expect("write unicode cache file");
+        }
+        assert_eq!(
+            clear_disk_cache_files(&db).expect("clear unicode files"),
+            4,
+            "all four unicode-named cache files must be removed"
+        );
+        assert!(!db.exists() && !wal.exists() && !shm.exists() && !journal.exists());
+    }
 }

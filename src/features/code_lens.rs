@@ -1342,4 +1342,770 @@ int x = 0;
             "EOF comment in Below mode clamps to last line"
         );
     }
+
+    #[tokio::test]
+    async fn code_lens_missing_uri_commentless_file_and_upstream_500_return_empty() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        let docs = DocumentManager::new();
+
+        assert_eq!(
+            handle_code_lens(
+                &make_params("file:///tmp/missing_lens.rs"),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await,
+            Vec::new(),
+            "missing document URI must return empty"
+        );
+
+        let no_comments = "file:///tmp/no_comments.rs";
+        docs.open(
+            no_comments.to_owned(),
+            1,
+            "rust".to_owned(),
+            "fn main() { let x = 1; }\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        assert_eq!(
+            handle_code_lens(
+                &make_params(no_comments),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await,
+            Vec::new(),
+            "commentless file must return empty"
+        );
+        assert_eq!(
+            mock.received_requests().await.expect("requests").len(),
+            0,
+            "missing URI and commentless file must not call upstream"
+        );
+
+        let with_comment = "file:///tmp/err_500.rs";
+        docs.open(
+            with_comment.to_owned(),
+            1,
+            "rust".to_owned(),
+            "// Trigger upstream error\nfn a() {}\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        assert_eq!(
+            handle_code_lens(
+                &make_params(with_comment),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await,
+            Vec::new(),
+            "upstream 500 error must degrade gracefully to empty lenses"
+        );
+    }
+
+    #[tokio::test]
+    async fn code_lens_both_browse_mode_emits_lenses() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "双模式译文" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::Both;
+        cfg.browse.code_lens_position = CodeLensPosition::Above;
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/both_mode.rs";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "// Dual mode comment\nfn a() {}\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let lenses = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(lenses.len(), 1);
+        assert_eq!(
+            lenses[0].command.as_ref().map(|c| c.title.as_str()),
+            Some("双模式译文")
+        );
+    }
+
+    #[tokio::test]
+    async fn code_lens_per_line_position_above_anchors_directly_on_content_lines() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "[\"第一段说明。\", \"第二段说明。\"]" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        cfg.browse.code_lens_layout = CodeLensLayout::PerLine;
+        cfg.browse.code_lens_position = CodeLensPosition::Above;
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/perline_above.cpp";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "cpp".to_owned(),
+            "/**\n * First paragraph.\n *\n * Second paragraph.\n */\nint x = 0;\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let lenses = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(lenses.len(), 2);
+        let anchor_lines: Vec<u32> = lenses.iter().map(|l| l.range.start.line).collect();
+        assert_eq!(
+            anchor_lines,
+            vec![1, 3],
+            "PerLine + Above must anchor directly on non-blank content lines without +1 shift"
+        );
+    }
+
+    #[tokio::test]
+    async fn code_lens_per_line_zero_max_line_width_only_splits_on_explicit_newlines() {
+        let long_first = "这是一段非常非常长而且明显超过八十列的单行翻译，在无限宽度模式下必须保持在第一行而不进行自动折行。";
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": {
+                        "content": format!("[\"{long_first}\", \"第二行短译文。\"]")
+                    }
+                }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        cfg.browse.code_lens_layout = CodeLensLayout::PerLine;
+        cfg.browse.code_lens_position = CodeLensPosition::Above;
+        cfg.browse.max_line_width = 0;
+
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/perline_unlimited.rs";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "// First long line.\n// Second short line\n// continues onto third.\nfn demo() {}\n"
+                .to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let lenses = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            lenses.len(),
+            2,
+            "max_line_width=0 must split only on explicit newlines, never by column count"
+        );
+        assert_eq!(
+            lenses[0].command.as_ref().map(|c| c.title.as_str()),
+            Some(long_first)
+        );
+        assert_eq!(
+            lenses[1].command.as_ref().map(|c| c.title.as_str()),
+            Some("第二行短译文。")
+        );
+    }
+
+    #[tokio::test]
+    async fn code_lens_command_payload_and_title_formatting_for_block_and_per_line() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "[\"第一句译文。\", \"第二句译文。\"]" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        cfg.browse.code_lens_position = CodeLensPosition::Above;
+        cfg.browse.code_lens_layout = CodeLensLayout::PerLine;
+
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/payload.rs";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "// First sentence.\n// Second sentence.\nfn demo() {}\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let per_line = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(per_line.len(), 2);
+        let expected_orig = "First sentence.\nSecond sentence.";
+        let expected_cleaned = "第一句译文。\n第二句译文。";
+        for lens in &per_line {
+            assert!(lens.data.is_none());
+            let cmd = lens.command.as_ref().expect("command");
+            assert_eq!(cmd.command, SHOW_TRANSLATION_COMMAND);
+            assert_eq!(
+                cmd.arguments,
+                Some(vec![
+                    Value::String(expected_orig.to_owned()),
+                    Value::String(expected_cleaned.to_owned()),
+                ]),
+                "every perLine lens must carry identical [orig, cleaned] payload"
+            );
+        }
+
+        // Verify Block layout payload and collapsed title with Doxygen tags.
+        let mock_block = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "[\"简要说明。\", \"返回计数。\"]" } }]
+            })))
+            .mount(&mock_block)
+            .await;
+        let (mut block_cfg, block_engine) = make_test_engine(format!("{}/v1", mock_block.uri()));
+        block_cfg.browse.mode = BrowseMode::CodeLens;
+        block_cfg.browse.code_lens_layout = CodeLensLayout::Block;
+        block_cfg.browse.code_lens_position = CodeLensPosition::Above;
+        let doxy_uri = "file:///tmp/payload_block.cpp";
+        docs.open(
+            doxy_uri.to_owned(),
+            1,
+            "cpp".to_owned(),
+            "/**\n * @brief Short summary.\n * @return Returns count.\n */\nint count();\n"
+                .to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        let block_lenses = handle_code_lens(
+            &make_params(doxy_uri),
+            &docs,
+            &block_engine,
+            &block_cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(block_lenses.len(), 1);
+        assert_eq!(block_lenses[0].range.start.line, 0);
+        assert_eq!(block_lenses[0].range.end.line, 3);
+        let cmd = block_lenses[0].command.as_ref().expect("block command");
+        assert_eq!(cmd.command, SHOW_TRANSLATION_COMMAND);
+        assert_eq!(cmd.title, "@brief 简要说明。 @return 返回计数。");
+        assert_eq!(
+            cmd.arguments,
+            Some(vec![
+                Value::String("@brief Short summary.\n@return Returns count.".to_owned()),
+                Value::String("@brief 简要说明。\n@return 返回计数。".to_owned()),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn code_lens_skip_if_target_lang_skips_chinese_and_translates_when_disabled() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "英文注释译文" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        cfg.browse.code_lens_position = CodeLensPosition::Above;
+        cfg.languages.skip_if_target_lang = true;
+
+        let docs = DocumentManager::new();
+        let zh_only = "file:///tmp/zh_only_lens.rs";
+        docs.open(
+            zh_only.to_owned(),
+            1,
+            "rust".to_owned(),
+            "// 这是一条已经使用目标语言编写的中文注释\nfn a() {}\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        assert_eq!(
+            handle_code_lens(
+                &make_params(zh_only),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await,
+            Vec::new(),
+            "target-language comment must emit no lens when skipIfTargetLang=true"
+        );
+        assert_eq!(
+            mock.received_requests().await.expect("requests").len(),
+            0,
+            "skipIfTargetLang=true must avoid calling upstream for target-lang comments"
+        );
+
+        // Mixed document translates only the English comment.
+        let mixed = "file:///tmp/mixed_lang_lens.rs";
+        docs.open(
+            mixed.to_owned(),
+            1,
+            "rust".to_owned(),
+            "// 这是中文注释\nfn a() {}\n\n// English comment here\nfn b() {}\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        let mixed_lenses = handle_code_lens(
+            &make_params(mixed),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(mixed_lenses.len(), 1);
+        assert_eq!(mixed_lenses[0].range.start.line, 3);
+
+        // Disabling skipIfTargetLang sends target-lang comment upstream.
+        cfg.languages.skip_if_target_lang = false;
+        let kept_lenses = handle_code_lens(
+            &make_params(zh_only),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(kept_lenses.len(), 1);
+        assert_eq!(
+            kept_lenses[0].command.as_ref().map(|c| c.title.as_str()),
+            Some("英文注释译文")
+        );
+    }
+
+    #[tokio::test]
+    async fn code_lens_skips_unchanged_echoed_translation() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "Unchanged comment" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/echo_lens.rs";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "// Unchanged comment\nfn a() {}\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        assert_eq!(
+            handle_code_lens(
+                &make_params(uri),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await,
+            Vec::new(),
+            "echoed unchanged translation must not emit a duplicate CodeLens"
+        );
+    }
+
+    #[tokio::test]
+    async fn code_lens_partial_429_preserves_slot_alignment_across_multiline_per_line_blocks() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": {
+                        "content": "[\"块一第一行。\", \"块一第二行。\", \"块二第一行。\", \"块三译文。\"]"
+                    }
+                }]
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        cfg.browse.code_lens_layout = CodeLensLayout::PerLine;
+        cfg.browse.code_lens_position = CodeLensPosition::Above;
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/partial_align.rs";
+
+        // Warm cache for block 1 (2 lines), line 1 of block 2, and block 3 (1 line).
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            concat!(
+                "// Block one first.\n// Block one second.\nfn a() {}\n",
+                "// Block two first.\nfn b() {}\n",
+                "// Block three only.\nfn c() {}\n",
+            )
+            .to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        let warmed = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(warmed.len(), 4);
+
+        // Return 429 for any uncached text, and add an uncached second line to block 2.
+        mock.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "60"))
+            .mount(&mock)
+            .await;
+
+        docs.open(
+            uri.to_owned(),
+            2,
+            "rust".to_owned(),
+            concat!(
+                "// Block one first.\n// Block one second.\nfn a() {}\n",
+                "// Block two first.\n// Block two uncached second.\nfn b() {}\n",
+                "// Block three only.\nfn c() {}\n",
+            )
+            .to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        let partial = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        let titles: Vec<&str> = partial
+            .iter()
+            .filter_map(|l| l.command.as_ref().map(|c| c.title.as_str()))
+            .collect();
+        assert_eq!(
+            titles,
+            vec!["块一第一行。", "块一第二行。", "块三译文。"],
+            "partially-failed block 2 must drop cleanly without shifting block 3's slot"
+        );
+    }
+
+    #[test]
+    fn non_blank_content_lines_excludes_delimiters_blank_stars_and_supports_empty_prefix() {
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/meta_lines.cpp";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "cpp".to_owned(),
+            "/**\n * first\n *   \t\nraw line\n   \n */\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        let snap = docs.snapshot(uri).expect("snapshot");
+        let metas = vec![
+            CommentLineMeta {
+                line: 0,
+                prefix: "/**".to_owned(),
+                role: CommentLineRole::DelimiterOnly,
+            },
+            CommentLineMeta {
+                line: 1,
+                prefix: "*".to_owned(),
+                role: CommentLineRole::Content,
+            },
+            CommentLineMeta {
+                line: 2,
+                prefix: "*".to_owned(),
+                role: CommentLineRole::Content,
+            },
+            CommentLineMeta {
+                line: 3,
+                prefix: String::new(),
+                role: CommentLineRole::Content,
+            },
+            CommentLineMeta {
+                line: 4,
+                prefix: String::new(),
+                role: CommentLineRole::Content,
+            },
+            CommentLineMeta {
+                line: 5,
+                prefix: "*/".to_owned(),
+                role: CommentLineRole::DelimiterOnly,
+            },
+        ];
+        assert_eq!(
+            non_blank_content_lines_from_snapshot(&snap, &metas),
+            vec![1, 3],
+            "only non-blank Content lines (with or without prefix) should be kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn code_lens_fenced_code_inside_comment_excluded_from_upstream_payload() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "[\"前置说明。\", \"后置说明。\"]" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        cfg.browse.code_lens_layout = CodeLensLayout::Block;
+        cfg.browse.code_lens_position = CodeLensPosition::Above;
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/fence_lens.rs";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            concat!(
+                "/// Before fence.\n",
+                "/// ```rust\n",
+                "/// let secret_code_token = 42;\n",
+                "/// ```\n",
+                "/// After fence.\n",
+                "fn demo() {}\n",
+            )
+            .to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let lenses = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(lenses.len(), 1);
+        let reqs = mock.received_requests().await.expect("requests");
+        assert_eq!(reqs.len(), 1);
+        let req_body = String::from_utf8_lossy(&reqs[0].body);
+        assert!(
+            !req_body.contains("secret_code_token"),
+            "fenced code body must not be sent to translation upstream: {req_body}"
+        );
+        let args = lenses[0]
+            .command
+            .as_ref()
+            .and_then(|c| c.arguments.as_ref())
+            .expect("arguments");
+        assert_eq!(
+            args[1].as_str(),
+            Some("前置说明。\n```rust\nlet secret_code_token = 42;\n```\n后置说明。")
+        );
+    }
+
+    #[tokio::test]
+    async fn code_lens_per_line_below_at_eof_shifts_when_wrapped_lines_fit_before_last_line() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "[\"第一段合并译文。\", \"第二段合并译文。\"]" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        cfg.browse.code_lens_layout = CodeLensLayout::PerLine;
+        cfg.browse.code_lens_position = CodeLensPosition::Below;
+
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/eof_short_wrap.rs";
+        // 4 lines total (0..=3) at EOF, soft-wrapped into 2 logical paragraphs -> wrapped_len=2,
+        // last_target = line 1, and 1 + 1 < 4, so Below shifts safely to lines 1 and 2.
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "// First line continues\n// onto second line.\n// Third line continues\n// onto fourth line."
+                .to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let lenses = handle_code_lens(
+            &make_params(uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(lenses.len(), 2);
+        let anchor_lines: Vec<u32> = lenses.iter().map(|l| l.range.start.line).collect();
+        assert_eq!(anchor_lines, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn code_lens_supports_python_and_typescript_jsdoc_comments() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "[\"用户名称。\", \"格式化后的问候语。\"]" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::CodeLens;
+        cfg.browse.code_lens_layout = CodeLensLayout::PerLine;
+        cfg.browse.code_lens_position = CodeLensPosition::Above;
+
+        let docs = DocumentManager::new();
+        let ts_uri = "file:///tmp/greet.ts";
+        docs.open(
+            ts_uri.to_owned(),
+            1,
+            "typescript".to_owned(),
+            concat!(
+                "/**\n",
+                " * @param {string} name User display name.\n",
+                " * @returns {string} Formatted greeting.\n",
+                " */\n",
+                "export function greet(name: string): string { return name; }\n",
+            )
+            .to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let ts_lenses = handle_code_lens(
+            &make_params(ts_uri),
+            &docs,
+            &engine,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(ts_lenses.len(), 2);
+        let titles: Vec<&str> = ts_lenses
+            .iter()
+            .filter_map(|l| l.command.as_ref().map(|c| c.title.as_str()))
+            .collect();
+        assert_eq!(
+            titles,
+            vec![
+                "@param {string} name 用户名称。",
+                "@returns {string} 格式化后的问候语。"
+            ]
+        );
+
+        let py_mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "初始化工作器" } }]
+            })))
+            .mount(&py_mock)
+            .await;
+        let (mut py_cfg, py_engine) = make_test_engine(format!("{}/v1", py_mock.uri()));
+        py_cfg.browse.mode = BrowseMode::CodeLens;
+        py_cfg.browse.code_lens_position = CodeLensPosition::Above;
+        let py_uri = "file:///tmp/worker.py";
+        docs.open(
+            py_uri.to_owned(),
+            1,
+            "python".to_owned(),
+            "# Initialize worker\ndef run():\n    pass\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        let py_lenses = handle_code_lens(
+            &make_params(py_uri),
+            &docs,
+            &py_engine,
+            &py_cfg,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(py_lenses.len(), 1);
+        assert_eq!(
+            py_lenses[0].command.as_ref().map(|c| c.title.as_str()),
+            Some("初始化工作器")
+        );
+    }
 }

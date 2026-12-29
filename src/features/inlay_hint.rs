@@ -425,4 +425,582 @@ mod tests {
             "pre-cancelled inlay hint must not hit upstream"
         );
     }
+
+    fn make_hint_params(uri: &str, start: Position, end: Position) -> InlayHintParams {
+        InlayHintParams {
+            text_document: TextDocumentIdentifier {
+                uri: Uri::from_str(uri).expect("uri"),
+            },
+            range: Range::new(start, end),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn inlay_hint_visible_range_filters_all_four_overlap_cases() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": "[\"跨上边界进入\", \"完全在可见范围内\"]"
+                    }
+                }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::InlayHint;
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/hint_overlap.rs";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            concat!(
+                "// Strictly before\n", // line 0
+                "fn a() {}\n",          // line 1
+                "// Starts before\n",   // line 2
+                "// ends inside\n",     // line 3
+                "fn b() {}\n",          // line 4
+                "// Fully inside\n",    // line 5
+                "fn c() {}\n",          // line 6
+                "// Starts inside\n",   // line 7
+                "// ends after\n",      // line 8
+                "fn d() {}\n",          // line 9
+                "// Strictly after\n",  // line 10
+            )
+            .to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        // Visible range lines 3..=7: includes block ending on line 3 and line 5, excludes lines 0, 7..=8, and 10.
+        let params = make_hint_params(uri, Position::new(3, 0), Position::new(7, 100));
+        let hints =
+            handle_inlay_hint(&params, &docs, &engine, &cfg, CancellationToken::new()).await;
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[0].position.line, 3);
+        assert_eq!(hints[1].position.line, 5);
+        let labels: Vec<&str> = hints
+            .iter()
+            .map(|h| match &h.label {
+                InlayHintLabel::String(s) => s.as_str(),
+                InlayHintLabel::LabelParts(_) => panic!("expected string label"),
+            })
+            .collect();
+        assert_eq!(labels, vec!["跨上边界进入", "完全在可见范围内"]);
+
+        // Inverted range returns empty cleanly.
+        let inverted = make_hint_params(uri, Position::new(6, 0), Position::new(3, 0));
+        assert!(
+            handle_inlay_hint(&inverted, &docs, &engine, &cfg, CancellationToken::new())
+                .await
+                .is_empty(),
+            "inverted visible range must return empty hints"
+        );
+    }
+
+    #[tokio::test]
+    async fn inlay_hint_same_line_column_boundary_filtering() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "边界注释" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::InlayHint;
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/hint_col_bound.rs";
+        // `// Boundary comment` has length 19 -> ends at (0, 19).
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "// Boundary comment\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+
+        let before_end = make_hint_params(uri, Position::new(0, 0), Position::new(0, 18));
+        assert!(
+            handle_inlay_hint(&before_end, &docs, &engine, &cfg, CancellationToken::new())
+                .await
+                .is_empty(),
+            "visible range ending before block.range.end column must exclude hint"
+        );
+
+        let exact_end = make_hint_params(uri, Position::new(0, 19), Position::new(0, 19));
+        let hints =
+            handle_inlay_hint(&exact_end, &docs, &engine, &cfg, CancellationToken::new()).await;
+        assert_eq!(
+            hints.len(),
+            1,
+            "inclusive range containing exact block.range.end must emit hint"
+        );
+        assert_eq!(hints[0].position, Position::new(0, 19));
+    }
+
+    #[tokio::test]
+    async fn inlay_hint_browse_modes_off_codelens_inlay_and_both() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "模式测试" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/hint_modes.rs";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "// Mode test\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        let params = make_hint_params(uri, Position::new(0, 0), Position::new(1, 0));
+
+        for disabled in [BrowseMode::Off, BrowseMode::CodeLens] {
+            cfg.browse.mode = disabled;
+            assert!(
+                handle_inlay_hint(&params, &docs, &engine, &cfg, CancellationToken::new())
+                    .await
+                    .is_empty(),
+                "inlay hints must stay empty in {disabled:?} mode"
+            );
+        }
+        assert_eq!(
+            mock.received_requests().await.expect("requests").len(),
+            0,
+            "disabled modes must not hit upstream"
+        );
+
+        for enabled in [BrowseMode::InlayHint, BrowseMode::Both] {
+            cfg.browse.mode = enabled;
+            let hints =
+                handle_inlay_hint(&params, &docs, &engine, &cfg, CancellationToken::new()).await;
+            assert_eq!(hints.len(), 1, "expected hint in {enabled:?} mode");
+        }
+    }
+
+    #[tokio::test]
+    async fn inlay_hint_max_line_width_truncates_label_while_keeping_full_tooltip_and_zero_unlimited()
+     {
+        let full_cn = "这是一段非常非常长的中文翻译内容用来验证行内提示截断以及无限宽度行为。";
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": full_cn } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::InlayHint;
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/hint_width.rs";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "// Very long comment explaining truncation vs unlimited width.\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        let params = make_hint_params(uri, Position::new(0, 0), Position::new(1, 0));
+
+        cfg.browse.max_line_width = 12;
+        let truncated =
+            handle_inlay_hint(&params, &docs, &engine, &cfg, CancellationToken::new()).await;
+        assert_eq!(truncated.len(), 1);
+        match &truncated[0].label {
+            InlayHintLabel::String(s) => {
+                assert_eq!(s, "这是一段非…");
+            }
+            InlayHintLabel::LabelParts(_) => panic!("expected string label"),
+        }
+        match truncated[0].tooltip.as_ref().expect("tooltip") {
+            InlayHintTooltip::MarkupContent(mc) => {
+                assert_eq!(mc.kind, MarkupKind::Markdown);
+                assert_eq!(mc.value, full_cn, "tooltip must keep full untruncated text");
+            }
+            InlayHintTooltip::String(_) => panic!("expected markdown tooltip"),
+        }
+
+        cfg.browse.max_line_width = 0;
+        let unlimited =
+            handle_inlay_hint(&params, &docs, &engine, &cfg, CancellationToken::new()).await;
+        assert_eq!(unlimited.len(), 1);
+        match &unlimited[0].label {
+            InlayHintLabel::String(s) => {
+                assert_eq!(s, full_cn, "max_line_width=0 must not truncate label");
+            }
+            InlayHintLabel::LabelParts(_) => panic!("expected string label"),
+        }
+    }
+
+    #[tokio::test]
+    async fn inlay_hint_skip_if_target_lang_skips_chinese_and_translates_when_disabled() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "译文结果" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::InlayHint;
+        cfg.languages.skip_if_target_lang = true;
+        let docs = DocumentManager::new();
+        let zh_uri = "file:///tmp/hint_zh.rs";
+        docs.open(
+            zh_uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "// 这是一条目标语言的中文注释\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        let zh_params = make_hint_params(zh_uri, Position::new(0, 0), Position::new(1, 0));
+        assert!(
+            handle_inlay_hint(&zh_params, &docs, &engine, &cfg, CancellationToken::new())
+                .await
+                .is_empty(),
+            "target-lang comment must be skipped when skipIfTargetLang=true"
+        );
+        assert_eq!(
+            mock.received_requests().await.expect("requests").len(),
+            0,
+            "skipIfTargetLang=true must not hit upstream for target-lang comment"
+        );
+
+        cfg.languages.skip_if_target_lang = false;
+        let hints =
+            handle_inlay_hint(&zh_params, &docs, &engine, &cfg, CancellationToken::new()).await;
+        assert_eq!(hints.len(), 1);
+        match &hints[0].label {
+            InlayHintLabel::String(s) => assert_eq!(s, "译文结果"),
+            InlayHintLabel::LabelParts(_) => panic!("expected string label"),
+        }
+    }
+
+    #[tokio::test]
+    async fn inlay_hint_utf16_end_positions_with_cjk_and_emoji_and_metadata_fields() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "[\"英文注释\", \"带表情注释\"]" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::InlayHint;
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/hint_utf16.rs";
+        // Line 0: `let x = "😀中文"; // English note` -> 9 + 2 + 2 + 18 = 31 UTF-16 code units.
+        // Line 1: `// Note 🚀 end` -> 8 + 2 + 4 = 14 UTF-16 code units.
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "let x = \"😀中文\"; // English note\n// Note 🚀 end\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        let params = make_hint_params(uri, Position::new(0, 0), Position::new(2, 0));
+        let hints =
+            handle_inlay_hint(&params, &docs, &engine, &cfg, CancellationToken::new()).await;
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[0].position, Position::new(0, 31));
+        assert_eq!(hints[1].position, Position::new(1, 14));
+        for hint in &hints {
+            assert_eq!(hint.padding_left, Some(true));
+            assert_eq!(hint.padding_right, Some(false));
+            assert!(hint.kind.is_none());
+            assert!(hint.text_edits.is_none());
+            assert!(hint.data.is_none());
+            assert!(matches!(
+                hint.tooltip,
+                Some(InlayHintTooltip::MarkupContent(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    ..
+                }))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn inlay_hint_missing_uri_commentless_and_non_translatable_comments_return_empty() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "不应调用" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::InlayHint;
+        let docs = DocumentManager::new();
+
+        let missing = make_hint_params(
+            "file:///tmp/missing_hint.rs",
+            Position::new(0, 0),
+            Position::new(10, 0),
+        );
+        assert!(
+            handle_inlay_hint(&missing, &docs, &engine, &cfg, CancellationToken::new())
+                .await
+                .is_empty(),
+            "missing document URI must return empty hints"
+        );
+
+        let empty_uri = "file:///tmp/no_comment_hint.cpp";
+        docs.open(
+            empty_uri.to_owned(),
+            1,
+            "cpp".to_owned(),
+            "int x = 1;\n/** @return */\n// ```rust\n// let y = 2;\n// ```\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        let empty_params = make_hint_params(empty_uri, Position::new(0, 0), Position::new(10, 0));
+        assert!(
+            handle_inlay_hint(
+                &empty_params,
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new()
+            )
+            .await
+            .is_empty(),
+            "non-translatable comments must return empty hints"
+        );
+        assert_eq!(
+            mock.received_requests().await.expect("requests").len(),
+            0,
+            "missing URI and non-translatable comments must not hit upstream"
+        );
+    }
+
+    #[tokio::test]
+    async fn inlay_hint_upstream_500_returns_empty_gracefully() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::InlayHint;
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/hint_500.rs";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "// Trigger 500 error\n".to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        let params = make_hint_params(uri, Position::new(0, 0), Position::new(1, 0));
+        assert!(
+            handle_inlay_hint(&params, &docs, &engine, &cfg, CancellationToken::new())
+                .await
+                .is_empty(),
+            "upstream 500 error must return empty hints"
+        );
+    }
+
+    #[tokio::test]
+    async fn inlay_hint_partial_429_preserves_slot_alignment_across_multi_slot_doxygen_block() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": "[\"第一块提示\", \"参数宽度\", \"第三块提示\"]"
+                    }
+                }]
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::InlayHint;
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/hint_partial_align.cpp";
+        let params = make_hint_params(uri, Position::new(0, 0), Position::new(12, 0));
+
+        docs.open(
+            uri.to_owned(),
+            1,
+            "cpp".to_owned(),
+            "// First block\nint a = 0;\n/** @param width Matrix width */\nint b = 0;\n// Third block\n"
+                .to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        let warmed =
+            handle_inlay_hint(&params, &docs, &engine, &cfg, CancellationToken::new()).await;
+        assert_eq!(warmed.len(), 3);
+
+        mock.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "60"))
+            .mount(&mock)
+            .await;
+
+        // Add an uncached second Doxygen line to block 2; block 2 must drop without shifting block 3.
+        docs.open(
+            uri.to_owned(),
+            2,
+            "cpp".to_owned(),
+            concat!(
+                "// First block\n",
+                "int a = 0;\n",
+                "/**\n * @param width Matrix width\n * @param depth Uncached depth\n */\n",
+                "int b = 0;\n",
+                "// Third block\n",
+            )
+            .to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        let partial =
+            handle_inlay_hint(&params, &docs, &engine, &cfg, CancellationToken::new()).await;
+        let labels: Vec<&str> = partial
+            .iter()
+            .map(|h| match &h.label {
+                InlayHintLabel::String(s) => s.as_str(),
+                InlayHintLabel::LabelParts(_) => panic!("expected string label"),
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            vec!["第一块提示", "第三块提示"],
+            "partially-failed multi-slot Doxygen block must consume all slots without shifting block 3"
+        );
+    }
+
+    #[tokio::test]
+    async fn inlay_hint_fenced_code_in_comment_stays_verbatim_in_tooltip() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "[\"示例说明。\"]" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::InlayHint;
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/hint_fence.rs";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            "/// Example usage.\n/// ```rust\n/// let fenced_ident = 1;\n/// ```\nfn demo() {}\n"
+                .to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        let params = make_hint_params(uri, Position::new(0, 0), Position::new(5, 0));
+        let hints =
+            handle_inlay_hint(&params, &docs, &engine, &cfg, CancellationToken::new()).await;
+        assert_eq!(hints.len(), 1);
+        let reqs = mock.received_requests().await.expect("requests");
+        assert_eq!(reqs.len(), 1);
+        let body = String::from_utf8_lossy(&reqs[0].body);
+        assert!(
+            !body.contains("fenced_ident"),
+            "fenced code must not be sent to upstream: {body}"
+        );
+        match hints[0].tooltip.as_ref().expect("tooltip") {
+            InlayHintTooltip::MarkupContent(mc) => {
+                assert_eq!(
+                    mc.value,
+                    "示例说明。  \n```rust\nlet fenced_ident = 1;\n```"
+                );
+            }
+            InlayHintTooltip::String(_) => panic!("expected markdown tooltip"),
+        }
+    }
+
+    #[tokio::test]
+    async fn inlay_hint_block_comment_end_position_and_mixed_lang_skip_alignment() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "块注释说明" } }]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        cfg.browse.mode = BrowseMode::InlayHint;
+        cfg.languages.skip_if_target_lang = true;
+        cfg.browse.max_line_width = 3;
+
+        let docs = DocumentManager::new();
+        let uri = "file:///tmp/hint_block_mixed.rs";
+        docs.open(
+            uri.to_owned(),
+            1,
+            "rust".to_owned(),
+            concat!(
+                "// 这是一条中文注释\n",
+                "fn a() {}\n",
+                "/*\n",
+                " * Block comment explanation\n",
+                " */\n",
+            )
+            .to_owned(),
+            1_048_576,
+            rstrans_extract::MergeLineComments::Enabled,
+        );
+        let params = make_hint_params(uri, Position::new(0, 0), Position::new(5, 0));
+        let hints =
+            handle_inlay_hint(&params, &docs, &engine, &cfg, CancellationToken::new()).await;
+        assert_eq!(
+            hints.len(),
+            1,
+            "Chinese comment must be skipped while English block comment emits hint"
+        );
+        assert_eq!(hints[0].position, Position::new(4, 3));
+        match &hints[0].label {
+            InlayHintLabel::String(s) => {
+                assert_eq!(
+                    s, "块注释…",
+                    "max_line_width=3 clamps to 8 cols (3 CJK chars = 6 cols + ellipsis = 7 <= 8)"
+                );
+            }
+            InlayHintLabel::LabelParts(_) => panic!("expected string label"),
+        }
+    }
 }

@@ -1326,4 +1326,195 @@ mod tests {
             "oversized single item gets its own chunk without stalling subsequent packing"
         );
     }
+
+    #[test]
+    fn skip_target_lang_conversion_and_disabled_mode_still_skips_noise() {
+        assert_eq!(SkipTargetLang::from(true), SkipTargetLang::Enabled);
+        assert_eq!(SkipTargetLang::from(false), SkipTargetLang::Disabled);
+
+        let mut raw_items: Vec<Option<String>> = vec![
+            Some("   ".to_owned()),
+            Some("12345!".to_owned()),
+            Some("已经是中文".to_owned()),
+            Some("English text".to_owned()),
+        ];
+        let mut results = vec![None; raw_items.len()];
+        let (unresolved, skipped) = filter_skippable(
+            &mut raw_items,
+            "zh-CN",
+            SkipTargetLang::Disabled,
+            &mut results,
+        );
+        assert_eq!(
+            skipped, 2,
+            "noise items skip even when SkipTargetLang is Disabled"
+        );
+        assert_eq!(
+            unresolved,
+            vec![2, 3],
+            "target-lang item stays unresolved when disabled"
+        );
+    }
+
+    #[test]
+    fn scatter_helpers_populate_duplicates_for_cache_partial_and_complete() {
+        let unique_texts = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let mut unique_cached: Vec<Option<(String, Arc<str>)>> =
+            vec![Some(("甲".to_owned(), Arc::from("p1"))), None, None];
+        // Orig indices: 0->"a", 1->"b", 2->"a", 3->"c", 4->"b"
+        let unresolved_slots = vec![(0, 0), (1, 1), (2, 0), (3, 2), (4, 1)];
+        let mut counts = vec![2, 2, 1];
+        let mut results = vec![None; 5];
+
+        let (miss_texts, miss_slots, hits) = scatter_cache_hits(
+            unique_texts,
+            &mut unique_cached,
+            unresolved_slots,
+            &mut counts,
+            &mut results,
+        );
+        assert_eq!(hits, 2);
+        assert_eq!(miss_texts, vec!["b".to_owned(), "c".to_owned()]);
+        assert_eq!(
+            results[0].as_ref().map(|i| (i.text.as_str(), i.from_cache)),
+            Some(("甲", true))
+        );
+        assert_eq!(
+            results[2].as_ref().map(|i| (i.text.as_str(), i.from_cache)),
+            Some(("甲", true))
+        );
+
+        // Partial scatter: "b" succeeded, "c" rate-limited (None).
+        let mut partial = vec![Some(("乙".to_owned(), Arc::from("p2"))), None];
+        let mut partial_counts = counts.clone();
+        let mut partial_results = results.clone();
+        scatter_partial_slots(
+            &mut partial,
+            &miss_slots,
+            &mut partial_counts,
+            &mut partial_results,
+        );
+        assert_eq!(
+            partial_results[1].as_ref().map(|i| i.text.as_str()),
+            Some("乙")
+        );
+        assert_eq!(
+            partial_results[4].as_ref().map(|i| i.text.as_str()),
+            Some("乙")
+        );
+        assert!(partial_results[3].is_none());
+
+        // Complete scatter populates every remaining miss slot.
+        let mut complete = vec![
+            ("乙".to_owned(), Arc::from("p2")),
+            ("丙".to_owned(), Arc::from("p2")),
+        ];
+        let translated =
+            scatter_complete_slots(&mut complete, &miss_slots, &mut counts, &mut results);
+        assert_eq!(translated, 3);
+        assert_eq!(results[3].as_ref().map(|i| i.text.as_str()), Some("丙"));
+    }
+
+    #[test]
+    fn make_flight_key_normalizes_lang_and_isolates_slots_and_texts() {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let mk_slot = |id: &str, fp: &str| ProviderSlot {
+            id: Arc::from(id),
+            enabled: ProviderEnabled::Enabled,
+            fingerprint: Arc::from(fp),
+            provider: None,
+            init_error: None,
+            batch: BatchConfig::default(),
+            circuit: CircuitBreaker::with_clock(
+                rstrans_protocol::config::CircuitBreakerConfig::default(),
+                Arc::clone(&clock),
+            ),
+            limiter: RateLimiter::with_clock(&RateLimitConfig::default(), Arc::clone(&clock)),
+        };
+
+        let s1 = mk_slot("p1", "fp1");
+        let s2 = mk_slot("p2", "fp2");
+        let texts = vec!["hello".to_owned()];
+
+        let k_base = make_flight_key(
+            &[s1.clone(), s2.clone()],
+            &texts,
+            "en",
+            "zh_CN",
+            "g",
+            TranslateMode::Standard,
+        );
+        let k_norm = make_flight_key(
+            &[s1.clone(), s2.clone()],
+            &texts,
+            " EN ",
+            "zh-cn",
+            "g",
+            TranslateMode::Standard,
+        );
+        let k_reordered = make_flight_key(
+            &[s2, s1.clone()],
+            &texts,
+            "en",
+            "zh-CN",
+            "g",
+            TranslateMode::Standard,
+        );
+        let k_diff_text = make_flight_key(
+            &[s1],
+            &["world".to_owned()],
+            "en",
+            "zh-CN",
+            "g",
+            TranslateMode::Standard,
+        );
+
+        assert_eq!(
+            k_base, k_norm,
+            "BCP-47 case/underscore variants must share flight key"
+        );
+        assert_ne!(
+            k_base, k_reordered,
+            "provider priority order must isolate flight key"
+        );
+        assert_ne!(
+            k_base, k_diff_text,
+            "different texts must isolate flight key"
+        );
+    }
+
+    #[test]
+    fn resolve_slot_limits_enforces_provider_max_items_cap() {
+        let net = rstrans_protocol::config::NetworkConfig::default();
+        let mut cfg = ProviderConfig {
+            id: "g".to_owned(),
+            r#type: ProviderType::Google,
+            enabled: true,
+            mirror: None,
+            base_url: None,
+            model: None,
+            api_key_env: None,
+            api_key: None,
+            rate_limit: None,
+            batch: Some(BatchConfig {
+                max_items: 50,
+                max_chars: 1500,
+            }),
+            timeout_ms: None,
+        };
+        let provider = build_provider(&cfg, &net).expect("google provider");
+        let (batch, _) = resolve_slot_limits(&cfg, Some(provider.as_ref()));
+        assert_eq!(
+            batch.max_items, 1,
+            "Google max_items_cap=1 must clamp custom batch.max_items"
+        );
+        assert_eq!(batch.max_chars, 1500);
+
+        cfg.batch = Some(BatchConfig {
+            max_items: 0,
+            max_chars: 500,
+        });
+        let (batch_zero, _) = resolve_slot_limits(&cfg, Some(provider.as_ref()));
+        assert_eq!(batch_zero.max_items, 1, "zero max_items clamps up to 1");
+    }
 }

@@ -402,4 +402,230 @@ mod tests {
             .expect("key must be evicted and reusable after leader drop");
         assert_eq!(recovered, "recovered");
     }
+
+    #[tokio::test]
+    async fn concurrent_callers_share_error_outcome_and_subsequent_call_retries_fresh() {
+        let sf: SingleFlight<String> = SingleFlight::new();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Notify::new());
+        let cancel = CancellationToken::new();
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let sf_c = sf.clone();
+            let runs_c = Arc::clone(&runs);
+            let gate_c = Arc::clone(&gate);
+            let cancel_c = cancel.clone();
+            handles.push(tokio::spawn(async move {
+                sf_c.execute(key("err-key"), &cancel_c, move |_| async move {
+                    runs_c.fetch_add(1, Ordering::SeqCst);
+                    gate_c.notified().await;
+                    Err(EngineError::RateLimited429 {
+                        retry_after: Some(Duration::from_secs(7)),
+                    })
+                })
+                .await
+            }));
+        }
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        gate.notify_waiters();
+
+        for h in handles {
+            let err = h
+                .await
+                .expect("join error waiter")
+                .expect_err("shared error must propagate to every waiter");
+            assert!(
+                matches!(
+                    err,
+                    EngineError::RateLimited429 {
+                        retry_after: Some(d)
+                    } if d == Duration::from_secs(7)
+                ),
+                "unexpected error: {err:?}"
+            );
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        // Next call after failed flight must run a brand new flight (not receive cached error).
+        let fresh = sf
+            .execute(key("err-key"), &cancel, |_| async {
+                Ok("recovered-after-err".to_owned())
+            })
+            .await
+            .expect("sequential call after failed flight should succeed");
+        assert_eq!(fresh, "recovered-after-err");
+    }
+
+    #[tokio::test]
+    async fn cancelling_all_multiple_waiters_cancels_upstream_and_evicts_immediately() {
+        let sf: SingleFlight<String> = SingleFlight::new();
+        let started = Arc::new(Notify::new());
+        let started_bg = Arc::clone(&started);
+        let upstream_cancelled = Arc::new(Notify::new());
+        let upstream_cancelled_bg = Arc::clone(&upstream_cancelled);
+
+        let c1 = CancellationToken::new();
+        let c2 = CancellationToken::new();
+        let c3 = CancellationToken::new();
+
+        let sf1 = sf.clone();
+        let c1_t = c1.clone();
+        let t1 = tokio::spawn(async move {
+            sf1.execute(key("all-cancel"), &c1_t, move |upstream| async move {
+                started_bg.notify_one();
+                upstream.cancelled().await;
+                upstream_cancelled_bg.notify_one();
+                Err(EngineError::Cancelled)
+            })
+            .await
+        });
+
+        started.notified().await;
+        let sf2 = sf.clone();
+        let c2_t = c2.clone();
+        let t2 = tokio::spawn(async move {
+            sf2.execute(key("all-cancel"), &c2_t, |_| async {
+                Ok("unused-2".to_owned())
+            })
+            .await
+        });
+        let sf3 = sf.clone();
+        let c3_t = c3.clone();
+        let t3 = tokio::spawn(async move {
+            sf3.execute(key("all-cancel"), &c3_t, |_| async {
+                Ok("unused-3".to_owned())
+            })
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        // Cancel leader and first follower -> upstream must NOT cancel yet while waiter 3 remains.
+        c1.cancel();
+        c2.cancel();
+        assert!(matches!(
+            t1.await.expect("join t1"),
+            Err(EngineError::Cancelled)
+        ));
+        assert!(matches!(
+            t2.await.expect("join t2"),
+            Err(EngineError::Cancelled)
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), upstream_cancelled.notified())
+                .await
+                .is_err(),
+            "upstream must stay alive while 1 waiter remains"
+        );
+
+        // Now cancel final waiter -> upstream MUST cancel and flight evict.
+        c3.cancel();
+        assert!(matches!(
+            t3.await.expect("join t3"),
+            Err(EngineError::Cancelled)
+        ));
+        tokio::time::timeout(Duration::from_secs(1), upstream_cancelled.notified())
+            .await
+            .expect("upstream must cancel once all waiters have cancelled");
+
+        let fresh = sf
+            .execute(key("all-cancel"), &CancellationToken::new(), |_| async {
+                Ok("fresh-after-all-cancel".to_owned())
+            })
+            .await
+            .expect("evicted key must start fresh flight");
+        assert_eq!(fresh, "fresh-after-all-cancel");
+    }
+
+    #[tokio::test]
+    async fn sequential_calls_start_fresh_flights_and_distinct_keys_run_concurrently() {
+        let sf: SingleFlight<usize> = SingleFlight::new();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let cancel = CancellationToken::new();
+
+        for expected in 1..=3 {
+            let runs_c = Arc::clone(&runs);
+            let out = sf
+                .execute(key("seq"), &cancel, move |_| async move {
+                    Ok(runs_c.fetch_add(1, Ordering::SeqCst) + 1)
+                })
+                .await
+                .expect("sequential flight");
+            assert_eq!(out, expected);
+        }
+
+        // Distinct keys must execute concurrently (verified with a 2-party barrier).
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let sf_a = sf.clone();
+        let sf_b = sf.clone();
+        let bar_a = Arc::clone(&barrier);
+        let bar_b = Arc::clone(&barrier);
+        let c_a = cancel.clone();
+        let c_b = cancel.clone();
+
+        let (ra, rb) = tokio::time::timeout(Duration::from_secs(1), async move {
+            tokio::join!(
+                sf_a.execute(key("key-a"), &c_a, move |_| async move {
+                    bar_a.wait().await;
+                    Ok(10)
+                }),
+                sf_b.execute(key("key-b"), &c_b, move |_| async move {
+                    bar_b.wait().await;
+                    Ok(20)
+                }),
+            )
+        })
+        .await
+        .expect("distinct keys must not block one another");
+
+        assert_eq!(ra.expect("key-a"), 10);
+        assert_eq!(rb.expect("key-b"), 20);
+        assert!(format!("{sf:?}").contains("SingleFlight"));
+    }
+
+    #[tokio::test]
+    async fn dropping_follower_keeps_leader_alive_and_flight_debug_works() {
+        let sf: SingleFlight<String> = SingleFlight::new();
+        let started = Arc::new(Notify::new());
+        let started_bg = Arc::clone(&started);
+        let release = Arc::new(Notify::new());
+        let release_bg = Arc::clone(&release);
+
+        let sf_leader = sf.clone();
+        let leader = tokio::spawn(async move {
+            sf_leader
+                .execute(
+                    key("drop-follower"),
+                    &CancellationToken::new(),
+                    move |u| async move {
+                        started_bg.notify_one();
+                        release_bg.notified().await;
+                        if u.is_cancelled() {
+                            Err(EngineError::Cancelled)
+                        } else {
+                            Ok("leader-ok".to_owned())
+                        }
+                    },
+                )
+                .await
+        });
+
+        started.notified().await;
+        {
+            let cancel = CancellationToken::new();
+            let mut follower =
+                std::pin::pin!(sf.execute(key("drop-follower"), &cancel, |_| async {
+                    Ok("never".to_owned())
+                },));
+            // Poll once so follower attaches to flight, then drop it.
+            let _ = tokio::time::timeout(Duration::from_millis(10), &mut follower).await;
+            let dbg = format!("{sf:?}");
+            assert!(dbg.contains("Flight"));
+        }
+
+        release.notify_one();
+        let out = leader.await.expect("join leader").expect("leader succeeds");
+        assert_eq!(out, "leader-ok");
+    }
 }

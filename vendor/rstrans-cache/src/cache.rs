@@ -775,8 +775,10 @@ async fn run_shutdown(inner: &Arc<Inner>, handle: Option<JoinHandle<()>>) -> Res
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicI64;
+    use std::sync::atomic::{AtomicI64, AtomicU64};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEMP_DB_SEQ: AtomicU64 = AtomicU64::new(0);
 
     struct MockClock(AtomicI64);
 
@@ -804,8 +806,9 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
             let pid = std::process::id();
+            let seq = TEMP_DB_SEQ.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir()
-                .join(format!("rstrans-cache-test-{label}-{pid}-{nanos}"))
+                .join(format!("rstrans-cache-test-{label}-{pid}-{nanos}-{seq}"))
                 .join("cache.sqlite");
             Self(path)
         }
@@ -2663,5 +2666,894 @@ mod tests {
             Some("local-put"),
             "L2 promotion (seq=0) must never overwrite a local put (seq>=1)"
         );
+    }
+
+    #[tokio::test]
+    async fn in_memory_isolation_and_persistent_reopen_modes() {
+        let m1 = TranslationCache::open(CacheBackend::InMemory, CacheConfig::default())
+            .expect("open mem 1");
+        let m2 = TranslationCache::open(CacheBackend::InMemory, CacheConfig::default())
+            .expect("open mem 2");
+        m1.put(&key("iso"), "隔离").await.expect("put m1");
+        assert_eq!(
+            m2.get(&key("iso")).await.expect("get m2"),
+            None,
+            "separate InMemory instances must not share state"
+        );
+        m1.shutdown().await.expect("shutdown m1");
+        m2.shutdown().await.expect("shutdown m2");
+
+        // Persistent reopen preserves Unicode/CJK/emoji and metadata even after drop without shutdown.
+        let temp = TempDbPath::new("reopen-modes");
+        let k1 = key_with_meta("emoji 🚀", "fp-a", "gh-a");
+        let k2 = key_with_meta("中文测试", "fp-b", "gh-b");
+        {
+            let first = TranslationCache::open(
+                CacheBackend::Persistent(temp.path().clone()),
+                CacheConfig::default(),
+            )
+            .expect("open first");
+            put_batch_owned_keys(
+                &first,
+                vec![
+                    (k1.clone(), "火箭 🚀".to_owned()),
+                    (k2.clone(), "Chinese test".to_owned()),
+                ],
+            )
+            .await
+            .expect("put batch");
+            // Drop without explicit shutdown(): committed WAL data must survive reopen.
+        }
+
+        // Reopen in L2-only mode: reads succeed without populating L1.
+        let l2_only = TranslationCache::open(
+            CacheBackend::Persistent(temp.path().clone()),
+            CacheConfig {
+                enabled: true,
+                max_memory_entries: 0,
+                max_disk_entries: 100,
+                ttl_days: 30,
+            },
+        )
+        .expect("reopen l2-only");
+        assert_eq!(
+            get_batch_keys(&l2_only, &[k1.clone(), k2.clone()])
+                .await
+                .expect("read l2-only"),
+            vec![Some("火箭 🚀".to_owned()), Some("Chinese test".to_owned())]
+        );
+        let l2_stats = l2_only.stats().await.expect("l2 stats");
+        assert_eq!(l2_stats.memory_entries, 0, "L2-only keeps L1 empty");
+        assert_eq!(l2_stats.disk_entries, 2, "both entries persisted");
+        l2_only.shutdown().await.expect("shutdown l2-only");
+
+        // Reopening a corrupt persistent file surfaces is_corrupt_database().
+        let corrupt = TempDbPath::new("corrupt-open");
+        if let Some(parent) = corrupt.path().parent() {
+            std::fs::create_dir_all(parent).expect("create corrupt dir");
+        }
+        std::fs::write(corrupt.path(), b"not-a-valid-sqlite-file").expect("write corrupt");
+        let err = TranslationCache::open(
+            CacheBackend::Persistent(corrupt.path().clone()),
+            CacheConfig::default(),
+        )
+        .expect_err("corrupt file must fail open");
+        assert!(
+            err.is_corrupt_database(),
+            "corrupt file error must classify as corrupt, got {err:?}"
+        );
+    }
+
+    fn as_dyn_clock(clock: &Arc<MockClock>) -> Arc<dyn Clock> {
+        Arc::<MockClock>::clone(clock)
+    }
+
+    #[tokio::test]
+    async fn get_batch_mixed_l1_l2_expired_missing_and_duplicates_in_order() {
+        let temp = TempDbPath::new("mixed-dup-batch");
+        let clock = Arc::new(MockClock::new(1_000));
+        let cfg = CacheConfig {
+            enabled: true,
+            max_memory_entries: 16,
+            max_disk_entries: 100,
+            ttl_days: 1,
+        };
+        let k_exp_l1 = key("exp-l1");
+        let k_exp_l2 = key("exp-l2");
+        let k_l2 = key("valid-l2");
+        let k_l1 = key("valid-l1");
+        let k_miss = key("absent");
+
+        {
+            let seed = TranslationCache::open_with_clock(
+                CacheBackend::Persistent(temp.path().clone()),
+                cfg.clone(),
+                as_dyn_clock(&clock),
+            )
+            .expect("open seed");
+            seed.put(&k_exp_l1, "旧L1").await.expect("put exp_l1");
+            seed.put(&k_exp_l2, "旧L2").await.expect("put exp_l2");
+            clock.advance(49_000); // t = 50_000
+            seed.put(&k_l2, "有效L2").await.expect("put l2");
+            seed.shutdown().await.expect("shutdown seed");
+        }
+
+        let cache = TranslationCache::open_with_clock(
+            CacheBackend::Persistent(temp.path().clone()),
+            cfg,
+            as_dyn_clock(&clock),
+        )
+        .expect("reopen cache");
+
+        // Promote k_exp_l1 into L1 while still valid (t = 50_000 < 87_400), and insert k_l1 at t = 50_000.
+        assert_eq!(
+            cache
+                .get(&k_exp_l1)
+                .await
+                .expect("promote exp_l1")
+                .as_deref(),
+            Some("旧L1")
+        );
+        cache.put(&k_l1, "有效L1").await.expect("put l1");
+
+        // Advance to t = 90_000: k_exp_l1 & k_exp_l2 expired (>= 87_400); k_l1 & k_l2 still valid (< 136_400).
+        clock.advance(40_000);
+        let res = cache
+            .get_batch_refs(&[
+                k_l1.as_ref_key(),
+                k_l2.as_ref_key(),
+                k_exp_l1.as_ref_key(),
+                k_miss.as_ref_key(),
+                k_l2.as_ref_key(),
+                k_l1.as_ref_key(),
+                k_exp_l2.as_ref_key(),
+                k_miss.as_ref_key(),
+            ])
+            .await
+            .expect("mixed batch");
+        assert_eq!(
+            res,
+            vec![
+                Some("有效L1".to_owned()),
+                Some("有效L2".to_owned()),
+                None,
+                None,
+                Some("有效L2".to_owned()),
+                Some("有效L1".to_owned()),
+                None,
+                None,
+            ],
+            "mixed batch with duplicates and expirations must return exact results in order"
+        );
+
+        let stats = cache.stats().await.expect("stats");
+        assert_eq!(
+            stats.memory_entries, 2,
+            "L1 holds valid k_l1 and promoted k_l2"
+        );
+        assert_eq!(stats.disk_entries, 2, "both expired rows cleaned from L2");
+        assert_eq!(
+            stats.hits, 5,
+            "1 earlier promotion hit + 2 L1 + 2 L2 duplicate hits"
+        );
+        assert_eq!(
+            stats.misses, 4,
+            "2 expired + 2 missing slots counted as misses"
+        );
+        cache.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn put_batch_duplicate_keys_last_write_wins_in_l1_and_l2() {
+        let cache = TranslationCache::open(CacheBackend::InMemory, CacheConfig::default())
+            .expect("open cache");
+        let dup = key("same-key");
+        let other = key("other-key");
+
+        put_batch_owned_keys(
+            &cache,
+            vec![
+                (dup.clone(), "v1".to_owned()),
+                (other.clone(), "o1".to_owned()),
+                (dup.clone(), "v2".to_owned()),
+                (dup.clone(), "v3".to_owned()),
+            ],
+        )
+        .await
+        .expect("put batch with duplicate keys");
+
+        assert_eq!(
+            cache.get(&dup).await.expect("get L1 dup").as_deref(),
+            Some("v3"),
+            "last duplicate in put_batch must win in L1"
+        );
+
+        cache
+            .update_config(CacheConfig {
+                enabled: true,
+                max_memory_entries: 0,
+                max_disk_entries: 100,
+                ttl_days: 30,
+            })
+            .await
+            .expect("disable L1");
+        assert_eq!(
+            cache.get(&dup).await.expect("get L2 dup").as_deref(),
+            Some("v3"),
+            "last duplicate in put_batch must win in L2"
+        );
+        assert_eq!(
+            cache.stats().await.expect("stats").disk_entries,
+            2,
+            "duplicate keys occupy single SQLite row"
+        );
+        cache.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn ttl_zero_never_expires_in_l1_or_l2() {
+        let clock = Arc::new(MockClock::new(1_000));
+        let cache = TranslationCache::open_with_clock(
+            CacheBackend::InMemory,
+            CacheConfig {
+                enabled: true,
+                max_memory_entries: 8,
+                max_disk_entries: 8,
+                ttl_days: 0,
+            },
+            as_dyn_clock(&clock),
+        )
+        .expect("open ttl=0");
+        let immortal = key("immortal");
+        cache
+            .put(&immortal, "永不过期")
+            .await
+            .expect("put immortal");
+        clock.advance(36_500 * 86_400);
+        assert_eq!(
+            cache
+                .get(&immortal)
+                .await
+                .expect("get after 100y")
+                .as_deref(),
+            Some("永不过期")
+        );
+        clock.advance(-(36_500 * 86_400 + 5_000));
+        assert_eq!(
+            cache
+                .get(&immortal)
+                .await
+                .expect("get negative skew")
+                .as_deref(),
+            Some("永不过期")
+        );
+        cache
+            .update_config(CacheConfig {
+                enabled: true,
+                max_memory_entries: 0,
+                max_disk_entries: 8,
+                ttl_days: 0,
+            })
+            .await
+            .expect("drop L1");
+        assert_eq!(
+            cache.get(&immortal).await.expect("get L2 ttl=0").as_deref(),
+            Some("永不过期")
+        );
+        cache.shutdown().await.expect("shutdown ttl=0");
+    }
+
+    #[tokio::test]
+    async fn l2_only_and_l1_only_enforce_exact_ttl_boundaries() {
+        // L2-only exact boundary: expires_at - 1 hits, expires_at misses & deletes row.
+        let l2_clock = Arc::new(MockClock::new(10_000));
+        let l2_only = TranslationCache::open_with_clock(
+            CacheBackend::InMemory,
+            CacheConfig {
+                enabled: true,
+                max_memory_entries: 0,
+                max_disk_entries: 16,
+                ttl_days: 1,
+            },
+            as_dyn_clock(&l2_clock),
+        )
+        .expect("open l2-only");
+        l2_only.put(&key("edge"), "边界").await.expect("put edge");
+        l2_clock.advance(86_399);
+        assert_eq!(
+            l2_only
+                .get(&key("edge"))
+                .await
+                .expect("expires_at - 1")
+                .as_deref(),
+            Some("边界")
+        );
+        l2_clock.advance(1);
+        assert_eq!(l2_only.get(&key("edge")).await.expect("expires_at"), None);
+        assert_eq!(
+            l2_only.stats().await.expect("l2 stats").disk_entries,
+            0,
+            "expired L2 row physically deleted"
+        );
+        l2_only.shutdown().await.expect("shutdown l2-only");
+
+        // L1-only (max_disk_entries == 0): pops expired L1 key as miss while sibling hits.
+        let l1_clock = Arc::new(MockClock::new(10_000));
+        let l1_only = TranslationCache::open_with_clock(
+            CacheBackend::InMemory,
+            CacheConfig {
+                enabled: true,
+                max_memory_entries: 8,
+                max_disk_entries: 0,
+                ttl_days: 1,
+            },
+            as_dyn_clock(&l1_clock),
+        )
+        .expect("open l1-only");
+        l1_only.put(&key("old"), "旧").await.expect("put old");
+        l1_clock.advance(40_000);
+        l1_only.put(&key("new"), "新").await.expect("put new");
+        l1_clock.advance(46_400); // old aged 86_400 (expired), new aged 46_400 (valid)
+        assert_eq!(
+            get_batch_keys(&l1_only, &[key("old"), key("new")])
+                .await
+                .expect("l1-only mixed"),
+            vec![None, Some("新".to_owned())]
+        );
+        let s3 = l1_only.stats().await.expect("l1-only stats");
+        assert_eq!((s3.memory_entries, s3.hits, s3.misses), (1, 1, 1));
+        l1_only.shutdown().await.expect("shutdown l1-only");
+    }
+
+    #[tokio::test]
+    async fn update_config_dynamic_capacity_and_enable_disable_transitions() {
+        let cache = TranslationCache::open(
+            CacheBackend::InMemory,
+            CacheConfig {
+                enabled: true,
+                max_memory_entries: 2,
+                max_disk_entries: 5,
+                ttl_days: 30,
+            },
+        )
+        .expect("open");
+
+        cache.put(&key("k1"), "v1").await.expect("put k1");
+        cache.put(&key("k2"), "v2").await.expect("put k2");
+        let gen_before = cache.lock_l1().expect("lock").generation;
+
+        // Same capacity update preserves generation and L1 entries.
+        cache
+            .update_config(CacheConfig {
+                enabled: true,
+                max_memory_entries: 2,
+                max_disk_entries: 5,
+                ttl_days: 30,
+            })
+            .await
+            .expect("same config");
+        assert_eq!(
+            cache.lock_l1().expect("lock").generation,
+            gen_before,
+            "unchanged L1 shape must not bump generation"
+        );
+
+        // Grow L1 (2 -> 6) and L2 (5 -> 10).
+        cache
+            .update_config(CacheConfig {
+                enabled: true,
+                max_memory_entries: 6,
+                max_disk_entries: 10,
+                ttl_days: 30,
+            })
+            .await
+            .expect("grow");
+        for i in 3..=6 {
+            cache
+                .put(&key(&format!("k{i}")), &format!("v{i}"))
+                .await
+                .expect("put grown");
+        }
+        assert_eq!(cache.stats().await.expect("grown stats").memory_entries, 6);
+
+        // Disable while keeping max_disk_entries > 0: L1 cleared, L2 preserved, reads don't count misses.
+        cache
+            .update_config(CacheConfig {
+                enabled: false,
+                max_memory_entries: 6,
+                max_disk_entries: 10,
+                ttl_days: 30,
+            })
+            .await
+            .expect("disable keeping disk");
+        let disabled_stats = cache.stats().await.expect("disabled stats");
+        assert_eq!(disabled_stats.memory_entries, 0, "L1 cleared on disable");
+        assert_eq!(disabled_stats.disk_entries, 6, "L2 preserved on disable");
+        assert_eq!(cache.get(&key("k6")).await.expect("disabled get"), None);
+        let post_disabled = cache.stats().await.expect("post disabled stats");
+        assert_eq!(
+            (post_disabled.hits, post_disabled.misses),
+            (disabled_stats.hits, disabled_stats.misses),
+            "disabled reads must not alter hit/miss counters"
+        );
+
+        // Re-enable restores reads from L2 and promotes back to L1.
+        cache
+            .update_config(CacheConfig {
+                enabled: true,
+                max_memory_entries: 6,
+                max_disk_entries: 10,
+                ttl_days: 30,
+            })
+            .await
+            .expect("re-enable");
+        assert_eq!(
+            cache
+                .get(&key("k6"))
+                .await
+                .expect("read after re-enable")
+                .as_deref(),
+            Some("v6")
+        );
+        assert_eq!(cache.stats().await.expect("promoted").memory_entries, 1);
+        cache.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn update_config_dynamic_ttl_tighten_relax_and_zero_tiers() {
+        let clock = Arc::new(MockClock::new(10_000));
+        let cache = TranslationCache::open_with_clock(
+            CacheBackend::InMemory,
+            CacheConfig {
+                enabled: true,
+                max_memory_entries: 6,
+                max_disk_entries: 10,
+                ttl_days: 30,
+            },
+            as_dyn_clock(&clock),
+        )
+        .expect("open");
+
+        cache.put(&key("k1"), "v1").await.expect("put k1");
+        cache.put(&key("k2"), "v2").await.expect("put k2");
+        clock.advance(2 * 86_400);
+
+        // Tighten TTL from 30d to 1d: 2-day-old k1 now expires on read.
+        cache
+            .update_config(CacheConfig {
+                enabled: true,
+                max_memory_entries: 6,
+                max_disk_entries: 10,
+                ttl_days: 1,
+            })
+            .await
+            .expect("tighten ttl=1");
+        assert_eq!(
+            cache.get(&key("k1")).await.expect("expired under ttl=1"),
+            None,
+            "tightened TTL expires 2-day-old entry"
+        );
+
+        // Relax TTL from 1d to 10d rescues unread 2-day-old sibling k2.
+        cache
+            .update_config(CacheConfig {
+                enabled: true,
+                max_memory_entries: 6,
+                max_disk_entries: 10,
+                ttl_days: 10,
+            })
+            .await
+            .expect("relax ttl=10");
+        assert_eq!(
+            cache
+                .get(&key("k2"))
+                .await
+                .expect("rescued under ttl=10")
+                .as_deref(),
+            Some("v2")
+        );
+
+        // Both L1 and L2 zero with enabled=true: put is no-op, get counts misses.
+        cache
+            .update_config(CacheConfig {
+                enabled: true,
+                max_memory_entries: 0,
+                max_disk_entries: 0,
+                ttl_days: 10,
+            })
+            .await
+            .expect("zero both tiers");
+        cache.put(&key("noop"), "x").await.expect("noop put");
+        assert_eq!(cache.get(&key("noop")).await.expect("noop get"), None);
+        let final_stats = cache.stats().await.expect("final stats");
+        assert_eq!(
+            (final_stats.memory_entries, final_stats.disk_entries),
+            (0, 0)
+        );
+        cache.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn clear_is_idempotent_and_works_when_empty_or_disabled() {
+        let temp = TempDbPath::new("clear-idempotent");
+        let cfg = CacheConfig::default();
+        let cache =
+            TranslationCache::open(CacheBackend::Persistent(temp.path().clone()), cfg.clone())
+                .expect("open");
+
+        // Idempotent clear on an empty cache.
+        cache.clear().await.expect("clear empty 1");
+        cache.clear().await.expect("clear empty 2");
+        let s0 = cache.stats().await.expect("empty stats");
+        assert_eq!(
+            (s0.memory_entries, s0.disk_entries, s0.hits, s0.misses),
+            (0, 0, 0, 0)
+        );
+
+        cache.put(&key("a"), "甲").await.expect("put a");
+        assert_eq!(
+            cache.get(&key("a")).await.expect("hit a").as_deref(),
+            Some("甲")
+        );
+        cache.clear().await.expect("clear populated");
+        cache.clear().await.expect("clear second time");
+        assert_eq!(cache.get(&key("a")).await.expect("post-clear miss"), None);
+        assert_eq!(cache.stats().await.expect("miss count").misses, 1);
+
+        // Clear while disabled still wipes L2 rows and resets counters.
+        cache.put(&key("b"), "乙").await.expect("put b");
+        cache
+            .update_config(CacheConfig {
+                enabled: false,
+                ..cfg.clone()
+            })
+            .await
+            .expect("disable");
+        cache.clear().await.expect("clear while disabled");
+        cache.update_config(cfg.clone()).await.expect("re-enable");
+        assert_eq!(
+            cache
+                .stats()
+                .await
+                .expect("after disabled clear")
+                .disk_entries,
+            0
+        );
+        assert_eq!(cache.stats().await.expect("misses reset").misses, 0);
+
+        // Post-clear writes persist cleanly across reopen.
+        cache
+            .put(&key("after"), "清空后")
+            .await
+            .expect("put after clear");
+        cache.shutdown().await.expect("shutdown");
+
+        let reopened = TranslationCache::open(CacheBackend::Persistent(temp.path().clone()), cfg)
+            .expect("reopen");
+        assert_eq!(
+            reopened
+                .get(&key("after"))
+                .await
+                .expect("read reopened")
+                .as_deref(),
+            Some("清空后")
+        );
+        assert_eq!(reopened.get(&key("a")).await.expect("a still gone"), None);
+        reopened.shutdown().await.expect("shutdown reopened");
+    }
+
+    #[tokio::test]
+    async fn shutdown_idempotence_post_shutdown_errors_and_cancelled_first_caller() {
+        let cache =
+            TranslationCache::open(CacheBackend::InMemory, CacheConfig::default()).expect("open");
+        cache.put(&key("seed"), "种子").await.expect("seed");
+        let open_dbg = format!("{cache:?}");
+        assert!(
+            open_dbg.contains("closed: false"),
+            "Debug shows open: {open_dbg}"
+        );
+        assert!(
+            open_dbg.contains("memory_entries: 1"),
+            "Debug shows memory_entries: {open_dbg}"
+        );
+
+        // Poll first shutdown future once (spawning detached shutdown task) and drop/cancel it.
+        {
+            let mut first = std::pin::pin!(cache.shutdown());
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let _ = first.as_mut().poll(&mut cx);
+        }
+
+        // Concurrent and repeated shutdown callers must all observe Ok(()).
+        let (r1, r2, r3) = tokio::join!(cache.shutdown(), cache.shutdown(), cache.shutdown());
+        assert!(r1.is_ok(), "shutdown 1 ok: {r1:?}");
+        assert!(r2.is_ok(), "shutdown 2 ok: {r2:?}");
+        assert!(r3.is_ok(), "shutdown 3 ok: {r3:?}");
+        assert!(
+            cache.shutdown().await.is_ok(),
+            "subsequent shutdown idempotent"
+        );
+
+        let closed_dbg = format!("{cache:?}");
+        assert!(
+            closed_dbg.contains("closed: true"),
+            "Debug shows closed after shutdown: {closed_dbg}"
+        );
+
+        // Post-shutdown non-empty operations return WorkerClosed; empty batches short-circuit Ok.
+        let k = key("after");
+        assert!(matches!(
+            cache.get_batch_refs(&[k.as_ref_key()]).await,
+            Err(CacheError::WorkerClosed)
+        ));
+        assert_eq!(
+            cache.get_batch_refs(&[]).await.expect("empty get_batch ok"),
+            Vec::<Option<String>>::new()
+        );
+        assert!(matches!(
+            cache
+                .put_batch_prehashed(vec![owned_put(k, "x".to_owned())])
+                .await,
+            Err(CacheError::WorkerClosed)
+        ));
+        assert!(cache.put_batch_prehashed(Vec::new()).await.is_ok());
+        assert!(matches!(cache.clear().await, Err(CacheError::WorkerClosed)));
+        assert!(matches!(cache.stats().await, Err(CacheError::WorkerClosed)));
+        assert!(matches!(
+            cache.update_config(CacheConfig::default()).await,
+            Err(CacheError::WorkerClosed)
+        ));
+        cache.update_config_now(CacheConfig::default());
+    }
+
+    async fn run_stress_step(cache: &TranslationCache, tid: usize, step: usize) {
+        let k0 = key(&format!("shared-{}", step % 6));
+        let k1 = key(&format!("task-{tid}-{}", step % 4));
+        match (tid + step) % 5 {
+            0 => {
+                let res = cache
+                    .get_batch_refs(&[k0.as_ref_key(), k1.as_ref_key(), k0.as_ref_key()])
+                    .await
+                    .expect("concurrent get_batch_refs");
+                assert_eq!(res.len(), 3, "batch length invariant");
+            }
+            1 => {
+                put_batch_owned_keys(
+                    cache,
+                    vec![
+                        (k0, format!("v-{tid}-{step}")),
+                        (k1, format!("own-{tid}-{step}")),
+                    ],
+                )
+                .await
+                .expect("concurrent put_batch_prehashed");
+            }
+            2 => cache.clear().await.expect("concurrent clear"),
+            3 => {
+                let cfg = CacheConfig {
+                    enabled: step % 3 != 0,
+                    max_memory_entries: (step % 4) * 4,
+                    max_disk_entries: ((step % 3) + 1) * 12,
+                    ttl_days: 30,
+                };
+                if tid % 2 == 0 {
+                    cache.update_config(cfg).await.expect("update_config");
+                } else {
+                    cache.update_config_now(cfg);
+                }
+            }
+            _ => {
+                let _ = cache.stats().await.expect("concurrent stats");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_barrier_stress_all_operations_and_consistency() {
+        let cache = TranslationCache::open(
+            CacheBackend::InMemory,
+            CacheConfig {
+                enabled: true,
+                max_memory_entries: 8,
+                max_disk_entries: 32,
+                ttl_days: 30,
+            },
+        )
+        .expect("open");
+
+        let task_count = 8_usize;
+        let start = Arc::new(tokio::sync::Barrier::new(task_count));
+        let done = Arc::new(tokio::sync::Barrier::new(task_count));
+        let mut handles = Vec::with_capacity(task_count);
+
+        for tid in 0..task_count {
+            let cache = cache.clone();
+            let start = Arc::clone(&start);
+            let done = Arc::clone(&done);
+            handles.push(tokio::spawn(async move {
+                start.wait().await;
+                for step in 0..24_usize {
+                    run_stress_step(&cache, tid, step).await;
+                }
+                done.wait().await;
+            }));
+        }
+
+        for h in handles {
+            h.await.expect("join stress task");
+        }
+
+        // Restore deterministic state and confirm L1 and L2 agree on all newly written entries.
+        let steady = CacheConfig {
+            enabled: true,
+            max_memory_entries: 16,
+            max_disk_entries: 64,
+            ttl_days: 30,
+        };
+        cache.update_config(steady).await.expect("restore config");
+        cache.clear().await.expect("steady clear");
+        let keys: Vec<CacheKey> = (0..10).map(|i| key(&format!("verify-{i}"))).collect();
+        let pairs: Vec<(CacheKey, String)> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), format!("结果-{i}")))
+            .collect();
+        put_batch_owned_keys(&cache, pairs)
+            .await
+            .expect("verify put");
+        let l1_vals = get_batch_keys(&cache, &keys).await.expect("read L1");
+        cache
+            .update_config(CacheConfig {
+                enabled: true,
+                max_memory_entries: 0,
+                max_disk_entries: 64,
+                ttl_days: 30,
+            })
+            .await
+            .expect("drop L1");
+        let l2_vals = get_batch_keys(&cache, &keys).await.expect("read L2");
+        assert_eq!(
+            l1_vals, l2_vals,
+            "L1 and L2 must remain strictly consistent"
+        );
+        cache.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn concurrent_barrier_persistent_wal_multi_handle_stress() {
+        let temp = TempDbPath::new("wal-barrier-stress");
+        let cfg = CacheConfig {
+            enabled: true,
+            max_memory_entries: 16,
+            max_disk_entries: 500,
+            ttl_days: 30,
+        };
+        let c1 = TranslationCache::open(CacheBackend::Persistent(temp.path().clone()), cfg.clone())
+            .expect("open c1");
+        let c2 = TranslationCache::open(CacheBackend::Persistent(temp.path().clone()), cfg.clone())
+            .expect("open c2");
+
+        let total_tasks = 6_usize;
+        let items_per_task = 20_usize;
+        let barrier = Arc::new(tokio::sync::Barrier::new(total_tasks));
+        let mut handles = Vec::with_capacity(total_tasks);
+
+        for tid in 0..total_tasks {
+            let cache = if tid % 2 == 0 { c1.clone() } else { c2.clone() };
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                for item in 0..items_per_task {
+                    let k = key(&format!("wal-t{tid}-i{item}"));
+                    let val = format!("持久化-{tid}-{item}");
+                    put_batch_owned_keys(&cache, vec![(k.clone(), val.clone())])
+                        .await
+                        .expect("wal put");
+                    let got = cache.get(&k).await.expect("wal get");
+                    assert_eq!(got.as_deref(), Some(val.as_str()), "read-after-write");
+                    if item % 7 == 0 {
+                        cache.update_config_now(CacheConfig {
+                            enabled: true,
+                            max_memory_entries: 8 + (item % 16),
+                            max_disk_entries: 500,
+                            ttl_days: 30,
+                        });
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            h.await.expect("join wal task");
+        }
+        c1.shutdown().await.expect("shutdown c1");
+        c2.shutdown().await.expect("shutdown c2");
+
+        let verifier = TranslationCache::open(CacheBackend::Persistent(temp.path().clone()), cfg)
+            .expect("reopen verifier");
+        let mut all_keys = Vec::with_capacity(total_tasks * items_per_task);
+        let mut expected = Vec::with_capacity(total_tasks * items_per_task);
+        for tid in 0..total_tasks {
+            for item in 0..items_per_task {
+                all_keys.push(key(&format!("wal-t{tid}-i{item}")));
+                expected.push(Some(format!("持久化-{tid}-{item}")));
+            }
+        }
+        assert_eq!(
+            get_batch_keys(&verifier, &all_keys)
+                .await
+                .expect("verify all"),
+            expected,
+            "every concurrent WAL write from both handles must survive reopen"
+        );
+        assert_eq!(
+            verifier.stats().await.expect("verifier stats").disk_entries,
+            total_tasks * items_per_task
+        );
+        verifier.shutdown().await.expect("shutdown verifier");
+    }
+
+    #[tokio::test]
+    async fn l1_only_inflight_put_respects_clear_epoch_and_eviction_invalidation() {
+        let cfg = CacheConfig {
+            enabled: true,
+            max_memory_entries: 2,
+            max_disk_entries: 0,
+            ttl_days: 30,
+        };
+        let cache = TranslationCache::open(CacheBackend::InMemory, cfg).expect("open l1-only");
+        let k = key("l1-only-k");
+        let y = key("l1-only-y");
+        let z = key("l1-only-z");
+
+        // Case 1: L1-only put staged before clear() must not resurrect after clear().
+        let staged_pre_clear = cache
+            .stage_put_batch(vec![owned_put(k.clone(), "stale-pre-clear".to_owned())])
+            .expect("stage pre-clear")
+            .expect("staged");
+        cache.clear().await.expect("clear");
+        let seq_pre = cache
+            .commit_put_batch_l2(staged_pre_clear.records, staged_pre_clear.l1.now_secs)
+            .await
+            .expect("commit seq pre");
+        cache
+            .apply_put_commit_l1(staged_pre_clear.l1, seq_pre)
+            .expect("apply pre-clear L1Only");
+        assert_eq!(
+            cache.get(&k).await.expect("get after pre-clear"),
+            None,
+            "L1Only put from prior clear_epoch must not resurrect"
+        );
+
+        // Case 2: L1-only put racing with eviction invalidates older L1 entry cleanly.
+        cache.put(&k, "v1").await.expect("seed k");
+        cache.put(&y, "y").await.expect("seed y");
+        assert_eq!(
+            cache.get(&k).await.expect("promote k").as_deref(),
+            Some("v1")
+        );
+
+        let staged_mid = cache
+            .stage_put_batch(vec![owned_put(k.clone(), "v2-stale-order".to_owned())])
+            .expect("stage mid")
+            .expect("staged");
+        let seq_mid = cache
+            .commit_put_batch_l2(staged_mid.records, staged_mid.l1.now_secs)
+            .await
+            .expect("commit seq mid");
+        // Putting z evicts y and advances evicted_up_to_seq past seq_mid while k stays at seq=1.
+        cache.put(&z, "z").await.expect("put z triggers eviction");
+        cache
+            .apply_put_commit_l1(staged_mid.l1, seq_mid)
+            .expect("apply mid triggers invalidate_older");
+        assert_eq!(
+            cache
+                .get(&k)
+                .await
+                .expect("k invalidated after out-of-order commit"),
+            None,
+            "older v1 in L1 must be invalidated when superseded by evicted-range commit"
+        );
+        cache.shutdown().await.expect("shutdown");
     }
 }

@@ -316,4 +316,259 @@ mod tests {
         );
         limiter.update_pacing(&test_config(10.0, 5, 2));
     }
+
+    #[derive(Debug)]
+    struct AdvanceClock {
+        now: Mutex<Instant>,
+    }
+
+    impl AdvanceClock {
+        fn new() -> Self {
+            Self {
+                now: Mutex::new(Instant::now()),
+            }
+        }
+
+        fn advance(&self, delta: Duration) {
+            let mut guard = self.now.lock().expect("advance clock mutex");
+            *guard += delta;
+        }
+    }
+
+    impl Clock for AdvanceClock {
+        fn now(&self) -> Instant {
+            *self.now.lock().expect("advance clock mutex")
+        }
+    }
+
+    #[test]
+    fn derive_gcra_params_handles_extremes_high_and_low_rpm() {
+        for bad_rps in [f64::INFINITY, f64::NEG_INFINITY, -10.0, 0.0, 0.001] {
+            let (interval, burst) = derive_gcra_params(&test_config(bad_rps, 1, 1));
+            assert_eq!(
+                interval,
+                Duration::from_secs(20),
+                "rps {bad_rps} should clamp to 0.05 rps (20s)"
+            );
+            assert_eq!(burst, Duration::from_secs(20));
+        }
+
+        // High RPM (600 RPM = 10 rps) vs Low RPM (6 RPM = 0.1 rps).
+        let (high_int, high_burst) = derive_gcra_params(&test_config(10.0, 5, 4));
+        assert_eq!(high_int, Duration::from_millis(100));
+        assert_eq!(high_burst, Duration::from_millis(500));
+
+        let (low_int, low_burst) = derive_gcra_params(&test_config(0.1, 2, 1));
+        assert_eq!(low_int, Duration::from_secs(10));
+        assert_eq!(low_burst, Duration::from_secs(20));
+
+        // Ultra-high RPS clamps emission interval to 1 microsecond; huge burst computes without overflow.
+        let (min_int, _) = derive_gcra_params(&test_config(10_000_000.0, 1, 1));
+        assert_eq!(min_int, Duration::from_micros(1));
+        let (_, huge_burst) = derive_gcra_params(&test_config(0.05, u32::MAX, 1));
+        assert_eq!(huge_burst, Duration::from_secs(20 * u64::from(u32::MAX)));
+    }
+
+    #[test]
+    fn gcra_state_refills_with_clock_advancement_and_clamps_refund_to_now() {
+        let t0 = Instant::now();
+        let mut state = GcraState::new(&test_config(2.0, 3, 2), t0);
+
+        // Consume all 3 burst permits at t0.
+        assert_eq!(state.reserve(t0), Duration::ZERO);
+        assert_eq!(state.reserve(t0), Duration::ZERO);
+        assert_eq!(state.reserve(t0), Duration::ZERO);
+        // 4th at t0 would wait 500ms.
+        assert_eq!(state.reserve(t0), Duration::from_millis(500));
+
+        // Refund brings wait back down; repeated refunds never push TAT earlier than now.
+        let interval = state.emission_interval;
+        state.refund(interval, t0);
+        assert_eq!(
+            state.wait_for(state.next_tat(t0), t0),
+            Duration::from_millis(500)
+        );
+        for _ in 0..10 {
+            state.refund(interval, t0);
+        }
+        assert_eq!(state.tat, t0);
+
+        // Re-exhaust burst at t0, advance 250ms (half interval): next wait is 250ms.
+        assert_eq!(state.reserve(t0), Duration::ZERO);
+        assert_eq!(state.reserve(t0), Duration::ZERO);
+        assert_eq!(state.reserve(t0), Duration::ZERO);
+        let t1 = t0 + Duration::from_millis(250);
+        assert_eq!(
+            state.wait_for(state.next_tat(t1), t1),
+            Duration::from_millis(250)
+        );
+
+        // Advance full 2s (> 1.5s burst tolerance): full burst of 3 permits refills, not 4.
+        let t2 = t0 + Duration::from_secs(2);
+        assert_eq!(state.reserve(t2), Duration::ZERO);
+        assert_eq!(state.reserve(t2), Duration::ZERO);
+        assert_eq!(state.reserve(t2), Duration::ZERO);
+        assert_eq!(state.reserve(t2), Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_acquire_returns_immediately_without_mutating_bucket() {
+        let clock = Arc::new(AdvanceClock::new());
+        let clock_dyn: Arc<dyn Clock> = Arc::<AdvanceClock>::clone(&clock);
+        let limiter = RateLimiter::with_clock(&test_config(1.0, 1, 1), clock_dyn);
+
+        let pre_cancel = CancellationToken::new();
+        pre_cancel.cancel();
+
+        let err = limiter
+            .acquire(&pre_cancel)
+            .await
+            .expect_err("pre-cancelled token must fail immediately");
+        assert!(matches!(err, EngineError::Cancelled));
+
+        // Burst slot must remain intact so next active caller acquires with zero wait.
+        let wait = {
+            let state = lock_bucket(&limiter.bucket);
+            state.wait_for(state.next_tat(clock.now()), clock.now())
+        };
+        assert_eq!(wait, Duration::ZERO);
+        let permit = limiter
+            .acquire(&CancellationToken::new())
+            .await
+            .expect("burst permit should still be available");
+        drop(permit);
+
+        // Now burst is exhausted (next wait = 1s); advancing mock clock by 1s refills immediately!
+        clock.advance(Duration::from_secs(1));
+        let refilled_wait = {
+            let state = lock_bucket(&limiter.bucket);
+            state.wait_for(state.next_tat(clock.now()), clock.now())
+        };
+        assert_eq!(refilled_wait, Duration::ZERO);
+        let _refilled = tokio::time::timeout(
+            Duration::from_millis(100),
+            limiter.acquire(&CancellationToken::new()),
+        )
+        .await
+        .expect("refilled acquire must not block")
+        .expect("refilled acquire succeeds");
+    }
+
+    #[tokio::test]
+    async fn bulkhead_concurrency_cap_and_cancel_while_waiting_for_semaphore() {
+        let clock = Arc::new(AdvanceClock::new());
+        let clock_dyn: Arc<dyn Clock> = Arc::<AdvanceClock>::clone(&clock);
+        let limiter = RateLimiter::with_clock(&test_config(100.0, 10, 1), clock_dyn);
+        let cancel_ok = CancellationToken::new();
+
+        // Hold the sole concurrency slot.
+        let held = limiter.acquire(&cancel_ok).await.expect("first slot");
+
+        let cancel_waiter = CancellationToken::new();
+        let trigger = cancel_waiter.clone();
+        let l2 = limiter.clone();
+        let waiter = tokio::spawn(async move { l2.acquire(&cancel_waiter).await });
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        trigger.cancel();
+        let err = waiter
+            .await
+            .expect("join waiter")
+            .expect_err("waiter blocked on bulkhead must cancel cleanly");
+        assert!(matches!(err, EngineError::Cancelled));
+
+        // Release held permit; next caller must acquire immediately without leaked capacity.
+        drop(held);
+        let next = tokio::time::timeout(
+            Duration::from_millis(200),
+            limiter.acquire(&CancellationToken::new()),
+        )
+        .await
+        .expect("must not deadlock after cancelled semaphore waiter")
+        .expect("next acquire should succeed");
+        drop(next);
+    }
+
+    #[tokio::test]
+    async fn dropping_acquire_future_mid_sleep_refunds_gcra_slot() {
+        let clock = Arc::new(AdvanceClock::new());
+        let clock_dyn: Arc<dyn Clock> = Arc::<AdvanceClock>::clone(&clock);
+        let limiter = RateLimiter::with_clock(&test_config(1.0, 1, 2), clock_dyn);
+        let ok_cancel = CancellationToken::new();
+
+        // Consume sole burst token -> next wait is 1000ms.
+        let p = limiter.acquire(&ok_cancel).await.expect("burst token");
+        drop(p);
+
+        // Drop acquire future after 15ms (before 1000ms sleep completes).
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(15),
+            limiter.acquire(&CancellationToken::new()),
+        )
+        .await;
+        assert!(
+            timed_out.is_err(),
+            "acquire should still be sleeping at 15ms"
+        );
+
+        // ReservationGuard::drop must have refunded the slot, keeping next wait at 1000ms (not 2000ms).
+        let next_wait = {
+            let state = lock_bucket(&limiter.bucket);
+            state.wait_for(state.next_tat(clock.now()), clock.now())
+        };
+        assert_eq!(next_wait, Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn concurrent_waiters_respect_max_concurrency_and_finish_fairly() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let limiter = RateLimiter::new(&test_config(50.0, 2, 2));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let lim = limiter.clone();
+            let cur = Arc::clone(&in_flight);
+            let peak = Arc::clone(&peak_in_flight);
+            let done = Arc::clone(&completed);
+            handles.push(tokio::spawn(async move {
+                let permit = lim
+                    .acquire(&CancellationToken::new())
+                    .await
+                    .expect("waiter acquires permit");
+                let now_in = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now_in, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                cur.fetch_sub(1, Ordering::SeqCst);
+                done.fetch_add(1, Ordering::SeqCst);
+                drop(permit);
+            }));
+        }
+
+        for h in handles {
+            h.await.expect("join concurrent waiter");
+        }
+        assert_eq!(completed.load(Ordering::SeqCst), 6);
+        assert!(
+            peak_in_flight.load(Ordering::SeqCst) <= 2,
+            "concurrency must never exceed max_concurrency=2"
+        );
+    }
+
+    #[test]
+    fn matches_concurrency_clamps_zero_and_update_pacing_changes_interval() {
+        let clock = Arc::new(AdvanceClock::new());
+        let clock_dyn: Arc<dyn Clock> = Arc::<AdvanceClock>::clone(&clock);
+        let limiter = RateLimiter::with_clock(&test_config(1.0, 1, 0), clock_dyn);
+        assert!(limiter.matches_concurrency(&test_config(5.0, 2, 1)));
+        assert!(!limiter.matches_concurrency(&test_config(5.0, 2, 2)));
+
+        limiter.update_pacing(&test_config(20.0, 4, 1));
+        let state = lock_bucket(&limiter.bucket);
+        assert_eq!(state.emission_interval, Duration::from_millis(50));
+        assert_eq!(state.burst_tolerance, Duration::from_millis(200));
+    }
 }
