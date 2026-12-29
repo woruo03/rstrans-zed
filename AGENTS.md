@@ -12,7 +12,9 @@
     - Do **NOT** pass `-W clippy::pedantic` manually on the root workspace: it overrides `missing_errors_doc = "allow"` and `must_use_candidate = "allow"` configured in root `Cargo.toml`.
   - `cargo clippy --manifest-path zed-extension/Cargo.toml --all-targets -- -W clippy::pedantic -D warnings`
   - `cargo test --workspace`
-  - `cargo doc --workspace --no-deps`
+  - `cargo test --manifest-path zed-extension/Cargo.toml`
+  - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  - After modifying `rstrans-cache`, `src/proxy/`, or concurrency/locking code, run `cargo test --workspace` at least twice (and solo-loop any concurrent test) to catch timing-sensitive SQLite/lock races.
 
 ## Strict Project Lints (`Cargo.toml` + `clippy.toml`)
 
@@ -20,7 +22,7 @@
 - `unsafe_code = "deny"`, `as_conversions = "warn"`, `unwrap_used = "warn"` (allowed in tests only).
   - For `Arc<Concrete>` → `Arc<dyn Trait>` coercion (e.g., `Clock`), bind a local `let clock_dyn: Arc<dyn Trait> = Arc::clone(&clock);` instead of using `as`.
 - `allow_attributes = "warn"` and `allow_attributes_without_reason = "warn"`: use `#[expect(lint, reason = "...")]` when suppression is genuinely required.
-- Under modern Clippy (`clippy::assert_is_empty`), prefer `assert_eq!(vec, Vec::<T>::new())` or explicit `assert!(..., "message")` in tests instead of bare `assert!(x.is_empty())`.
+- Under modern Clippy (`clippy::assert_is_empty`), prefer `assert_eq!(vec, Vec::<T>::new())` (or `assert!(vec.is_empty(), "message")` when the element type lacks `PartialEq`, e.g., `lsp_types::InlayHint`) instead of bare `assert!(x.is_empty())`.
 - `missing_assert_message = "warn"` applies to test helper functions not directly annotated with `#[test]` / `#[tokio::test]`; always include a descriptive message in helper assertions, and keep test functions under `clippy::too_many_lines` (100 lines).
 
 ## Deliberate Behaviors (Do NOT "Fix")
@@ -30,7 +32,7 @@
 - `vendor/rstrans-extract/src/merge.rs`: intentionally marks blank `*` separator lines inside `/** ... */` as `CommentLineRole::Content` so `non_blank_content_lines_from_snapshot` (`src/features/code_lens.rs`) aligns paragraph breaks cleanly.
 - `vendor/rstrans-protocol/src/config.rs` (`CacheConfig::ttl_days`): `RuntimeConfig::validate()` intentionally enforces `ttl_days >= 1`; `0` disables TTL expiration only for direct `rstrans-cache` callers and unit tests.
 - `vendor/rstrans-cache/src/worker.rs`: keep `CREATE TABLE IF NOT EXISTS history` inside the v0→v1 SQLite schema migration for backward compatibility with existing cache databases, even though the unused Rust `history` API was pruned.
-- Pruned `vendor/` scope: do not re-introduce removed legacy `woruo03/rstrans` daemon modules (`rpc.rs`, `naming.rs`, `lsp_clean.rs`, `reflow.rs`) or `ProviderConfig::api_key_secret`.
+- Pruned `vendor/` scope: do not re-introduce removed legacy `woruo03/rstrans` daemon modules (`rpc.rs`, `naming.rs`, `lsp_clean.rs`, `reflow.rs`), `ProviderConfig::api_key_secret`, legacy daemon status DTOs/APIs (`StatusNotification`, `ProviderStatus`, `TranslationEngine::{status_snapshot, provider_statuses, translate_single}`, `resolve_bidirectional_target`, `CircuitBreaker::status`), or unused `rstrans-extract` RPC methods/fields (`comments_in_ranges`, `slice_range`, `SurrogatePolicy`).
 
 ## Documentation Sync
 
@@ -40,6 +42,7 @@
 
 - **Zero hardcoded credentials**: never embed personal API keys, tokens, or secrets in source files, tests, or built-in defaults.
 - **Keyless built-in default provider (`src/config.rs`)**: `default_google_provider()` (used by `ZedConfig::default()` and empty-`providers` fallback in `to_runtime_config()`) must remain the keyless free Google provider (`id: "google-free"`, `r#type: ProviderType::Google`, `api_key: None`, `api_key_env: None`). Keep `ProviderType::Google2` strictly opt-in via user-configured `apiKey` / `apiKeyEnv`.
+- **Unified language defaults (`vendor/rstrans-protocol/src/config.rs`, `src/config.rs`)**: keep `LanguagesConfig::default()` unified at `target: "zh-CN"`, `secondary: "en"` so partial JSON overrides like `{"languages": {"source": "en"}}` never silently flip `target` back to `"en"`.
 - **Startup fallback (`src/server.rs`, `src/proxy/mod.rs`)**: `run_stdio` and `run_proxy` must use `load_validated_config_or_default()` so syntax or semantic config errors warn and fall back to defaults rather than aborting LSP/proxy startup; keep `check-config` CLI strict.
 
 ## Architecture & Concurrency Invariants
@@ -57,27 +60,30 @@
   - Expand nested `` `SYM{k}` `` tokens before calling `is_untranslatable_code_label` or `normalize_ref_label`.
   - Guard `!raw_label.contains("`LNK")` before collapsing a link into `MaskedLink::Full`, and never truncate `targets` across live `MaskedLink::Target` entries.
   - In `LinkMasker`, forward-track exact `emitted_code_spans` and `open_brackets` (pruning both on truncation and popping matched `[` when emitting `MaskedLink::Target`). Never rescan `self.out` for unclosed brackets or trailing backtick spans, or an unclosed literal backtick can falsely pair with a synthetic `` `SYM{k}` `` / `` `LNK{k}` `` token.
+  - In `match_prefixed_placeholder`, defer `prev_is_tick` rejection until after matching `{prefix}{idx}` so an unclosed literal backtick adjacent to a synthetic placeholder does not leak double backticks; restrict bare `LNK{idx}` cleanup in `restore_markdown_links` to `MaskedLink::Target` only; and compute `any_changed` in `reassemble_hover_markdown` **after** `restore_markdown_links`.
 - **CommonMark & EOL consistency**:
-  - Blockquote-scoped fenced code blocks (`HoverSplitter`) track nesting depth via `FenceContext::Blockquote(usize)` and terminate immediately upon exiting that depth of `>` markers.
+  - Blockquote-scoped fenced code blocks (`HoverSplitter` and `src/features/mod.rs` `FenceState`/`FenceScope::Blockquote(usize)`) track nesting depth via shared `crate::features::strip_blockquote_markers` (CommonMark §5.1: 0–3 leading spaces per `>`) and terminate immediately upon exiting that depth of `>` markers.
+  - CommonMark §4.5 closing fences (`vendor/rstrans-engine/src/protect.rs`, `src/features/mod.rs`, `vendor/rstrans-extract/src/merge.rs`) must accept independent 0–3 space closing indents even when smaller than the opening fence's 1–3 space indent.
   - String-literal hovers (`src/features/hover.rs`) use `LineSplitMode::VerbatimLines` to skip soft-newline unwrapping and Doxygen tag parsing.
   - Unclosed fenced code blocks protect to EOF (`vendor/rstrans-engine/src/protect.rs`), and `build_line_specs` protects fences in both `PerLine` and `DoxygenOnly` modes while preserving paragraph breaks via `LineSpec::VerbatimBlank`.
   - Comment extraction (`vendor/rstrans-extract/src/merge.rs`: `finalize_line_group`, `build_block_from_raw`, `split_block_comment_lines`, `join_paragraphs`) must track CommonMark §4.5 fenced code blocks so fence delimiters, blank lines, and symbol-only code lines inside fences stay `CommentLineRole::Content` and are never stripped as decorative banners or collapsed onto one line (keeping block-comment closing `*/` as `DelimiterOnly`).
   - Comment line splitting (`vendor/rstrans-extract/src/merge.rs`) must split on `\r\n`, `\n`, and standalone `\r` consistently with `LineIndex`.
 - **Standalone LSP config isolation (`src/server.rs`, `src/config.rs`)**:
   - `ServerState::new` / `new_with_workspace` uses `GlobalSettingsPolicy::Exclude` so embedded/test servers never read host `~/.config/zed/settings.json`; `run_stdio` (`from_shared_cache`) uses `Include`.
-  - `ProxyInterceptor::set_workspace_root` (`src/proxy/intercept.rs`) must preserve an existing `global_zed_settings: None` isolation policy on the active `ConfigPaths`.
-  - Workspace changes on `initialize` to an unconfigured directory must reset stale initial workspace config to `ZedConfig::default()`.
+  - `ProxyInterceptor::set_workspace_root` (`src/proxy/intercept.rs`) must clear `next.global_zed_settings` whenever active `config_paths` is `None` (from `ProxyInterceptor::new`) or already has `global_zed_settings: None`, and must reset active config to `ZedConfig::default()` when switching to a different workspace whose config fails validation (while same-workspace `didChangeConfiguration` retains prior valid config).
+  - Workspace changes on `initialize` to an unconfigured or invalid directory must reset stale initial workspace config to `ZedConfig::default()`.
 - **Cache L1/L2 consistency (`vendor/rstrans-cache/`)**:
   - Use `LruCache::sparse` (not eager `LruCache::new`) so large `max_memory_entries` never OOMs on init/resize.
   - On `CacheBackend::Persistent` with `max_disk_entries == 0`, skip `DELETE` in `enforce_max_disk_entries`; enqueue `EnforceMaxDisk` only when the disk limit strictly decreases (`DiskLimitChange::Decreased`).
-  - Advance `evicted_up_to_seq` when popping expired L1 entries, and increment `clear_epoch` when disabling cache to prevent stale L1 resurrection.
+  - Advance `evicted_up_to_seq` when popping expired L1 entries, increment `clear_epoch` when disabling cache, and in `put_batch_prehashed` always advance `last_commit_seq` and invalidate older L1 entries (`existing.seq < commit_seq`) whenever concurrent full-L1 eviction, `clear()`, or dynamic `0 -> >0` L1 enable skips direct L1 insertion.
+  - In `worker.rs`: wrap `PRAGMA journal_mode = WAL` and `init_schema` in `retry_on_busy` (retrying only `DatabaseBusy | DatabaseLocked`, since SQLite lock-upgrade deadlocks return `SQLITE_BUSY` immediately without invoking `busy_timeout`), and reject unsupported `user_version` **before** acquiring `BEGIN IMMEDIATE` so read-only DBs still surface `UnsupportedSchemaVersion`.
 - **Engine single-flight, borrowed lookups, and provider safety (`vendor/rstrans-engine/`)**:
   - Construct `WaiterGuard` **before** `tokio::spawn` in `SingleFlight::execute` (`dedup.rs`) so early cancellation/drop cancels upstream and evicts the flight.
   - Keep `TranslationStore::get_batch` borrowed (`&[StoreKeyRef<'_>]`), and preserve in-call completed chunks before a later `429` in `translate_batch_partial` (`FlightOutput::RateLimited { completed, .. }`).
-  - Validate provider API keys with `HeaderValue::from_str` at construction (`EngineError::Config`), initialize `OpenAiProvider::force_minimal` from `is_reasoning_model(&model)`, and use streaming `serde_json::Deserializer` when extracting prose-wrapped JSON.
+  - Validate provider API keys with `HeaderValue::from_str` and `set_sensitive(true)` at construction (`EngineError::Config`), initialize `OpenAiProvider::force_minimal` from `is_reasoning_model(&model)`, reject non-envelope standalone JSON objects before streaming scan (scanning `{` before `[` while skipping non-matching JSON objects by `byte_offset()`), and skip `GoogleProvider` `clients5` GET fallback on oversized inputs (`percent_encoded_len > 1800`) or `gtx 414`.
 - **Document re-extraction (`vendor/rstrans-extract/src/doc_store.rs`)**: preserve `RemergeMode` so same-version edits still apply after `merge_epoch` advances, and reuse `Arc::clone(&entry.strings)` across `reextract_all`.
 - **Proxy orphan guard & standalone LSP exit (`src/proxy/mod.rs`, `src/server.rs`)**:
   - In `run_proxy`, capture `parent_pid` before `fork` and check `libc::getppid()` + `libc::_exit(1)` after `PR_SET_PDEATHSIG` in `pre_exec` to close the parent-exit race window.
   - `run_connection` must exit cleanly on direct `Exit::METHOD` without prior `shutdown`, and workspace switches to an invalid config must reset stale config to `ZedConfig::default()`.
-- **Zed extension settings & env (`zed-extension/src/lib.rs`)**: seed command `env` from `worktree.shell_env()` before overlaying `binary.env`, trim `binary.path`, and keep `language_server_initialization_options` aligned with `src/config.rs` (`s.settings.or(s.initialization_options)`).
-- **CLI E2E test isolation (`tests/cli_e2e.rs`)**: isolate `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, and `current_dir` to temporary directories when spawning `CARGO_BIN_EXE_rstrans-lsp` so host user configs and caches are never read or modified.
+- **Zed extension settings & env (`zed-extension/src/lib.rs`)**: seed command `env` from `worktree.shell_env()` before overlaying `binary.env`, trim `binary.path`, and route **both** `language_server_initialization_options` and `language_server_workspace_configuration` through `resolve_lsp_settings` (`s.settings.or(s.initialization_options)`).
+- **CLI E2E test isolation (`tests/cli_e2e.rs`)**: isolate `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, and `current_dir` to temporary directories on **every** `CARGO_BIN_EXE_rstrans-lsp` spawn (including `cache-path` fallback subtests) so host user configs and caches are never read or modified.
