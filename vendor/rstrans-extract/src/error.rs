@@ -1,22 +1,15 @@
-//! Errors produced during document indexing, parsing, and span lookup.
+//! Errors produced during internal tree-sitter parsing.
 
 use thiserror::Error;
 
-/// Errors returned by `rstrans-extract` operations.
+/// Internal error returned when a tree-sitter parser fails to initialize or produce a syntax tree.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[non_exhaustive]
-pub enum ExtractError {
-    /// The requested document URI has not been synchronized into `DocStore`.
-    #[error("document not synced: {0}")]
-    DocumentNotSynced(String),
-    /// A tree-sitter parser failed to initialize or produce a syntax tree.
-    #[error("parse error for language {language}: {message}")]
-    ParseFailed {
-        /// Normalized parser language identifier.
-        language: String,
-        /// Human-readable diagnostic message.
-        message: String,
-    },
+#[error("parse error for language {language}: {message}")]
+pub(crate) struct TsParseError {
+    /// Normalized parser language identifier.
+    pub(crate) language: String,
+    /// Human-readable diagnostic message.
+    pub(crate) message: String,
 }
 
 #[cfg(test)]
@@ -24,34 +17,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extract_error_display_equality_and_std_error() {
-        let not_synced = ExtractError::DocumentNotSynced("file:///missing.rs".to_owned());
-        assert_eq!(
-            not_synced.to_string(),
-            "document not synced: file:///missing.rs",
-            "DocumentNotSynced display format"
-        );
-        assert_eq!(
-            not_synced.clone(),
-            not_synced,
-            "DocumentNotSynced clone equality"
-        );
-
-        let parse_failed = ExtractError::ParseFailed {
+    fn ts_parse_error_display_equality_and_std_error() {
+        let parse_failed = TsParseError {
             language: "rust".to_owned(),
             message: "tree-sitter returned no syntax tree".to_owned(),
         };
         assert_eq!(
             parse_failed.to_string(),
             "parse error for language rust: tree-sitter returned no syntax tree",
-            "ParseFailed display format"
+            "TsParseError display format"
         );
-        assert_ne!(not_synced, parse_failed, "distinct variants are not equal");
+        assert_eq!(
+            parse_failed.clone(),
+            parse_failed,
+            "TsParseError clone equality"
+        );
+
+        let other = TsParseError {
+            language: "python".to_owned(),
+            message: "incompatible grammar ABI".to_owned(),
+        };
+        assert_ne!(parse_failed, other, "distinct parse errors are not equal");
 
         let err_ref: &dyn std::error::Error = &parse_failed;
         assert!(
             err_ref.source().is_none(),
-            "ExtractError variants have no nested source"
+            "TsParseError has no nested source"
         );
     }
 }

@@ -672,6 +672,62 @@ mod tests {
     }
 
     #[test]
+    fn network_config_debug_redacts_combined_at_delimiters_and_invalid_schemes() {
+        for (raw, secret_fragment, expected_host) in [
+            (
+                "http://alice:p@ss/123@127.0.0.1:8080",
+                "ss/123",
+                "http://[REDACTED]@127.0.0.1:8080",
+            ),
+            (
+                "http://alice:p@ss?foo@127.0.0.1:8080",
+                "ss?foo",
+                "http://[REDACTED]@127.0.0.1:8080",
+            ),
+            (
+                "http://alice:p@ss#bar@127.0.0.1:8080",
+                "ss#bar",
+                "http://[REDACTED]@127.0.0.1:8080",
+            ),
+            (
+                "socks5+tls://alice:p@ss/x@proxy.local:1080",
+                "ss/x",
+                "socks5+tls://[REDACTED]@proxy.local:1080",
+            ),
+        ] {
+            let cfg = NetworkConfig {
+                proxy: Some(raw.to_owned()),
+                timeout_ms: 1_000,
+            };
+            let formatted = format!("{cfg:?}");
+            assert!(
+                !formatted.contains("alice")
+                    && !formatted.contains("p@ss")
+                    && !formatted.contains(secret_fragment),
+                "Debug must not leak password with @ and delimiter: {formatted}"
+            );
+            assert!(
+                formatted.contains(expected_host),
+                "Debug must keep valid scheme and host: {formatted}"
+            );
+        }
+
+        let schemeless_with_sep = NetworkConfig {
+            proxy: Some("alice:p://w@127.0.0.1:8080".to_owned()),
+            timeout_ms: 1_000,
+        };
+        let sep_fmt = format!("{schemeless_with_sep:?}");
+        assert!(
+            !sep_fmt.contains("alice") && !sep_fmt.contains("p://w"),
+            "Debug must redact schemeless credentials containing ://: {sep_fmt}"
+        );
+        assert!(
+            sep_fmt.contains("\"[REDACTED]\""),
+            "invalid scheme with @ must collapse to [REDACTED]: {sep_fmt}"
+        );
+    }
+
+    #[test]
     fn position_and_range_ordering_and_serde_edge_cases() {
         use std::collections::HashSet;
 

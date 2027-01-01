@@ -657,6 +657,30 @@ mod markdown_split {
     }
 
     #[test]
+    fn top_level_empty_atx_headings_stay_verbatim_and_do_not_merge_into_prose() {
+        let with_para = "##\nParagraph below.";
+        let segs = split_hover_markdown(with_para, ClangdHeadingMode::KeepVerbatim);
+        assert_eq!(
+            segs.len(),
+            2,
+            "empty ATX heading must stay separate: {segs:?}"
+        );
+        assert_eq!(segs[0], HoverSegment::Verbatim("##".to_owned()));
+        assert!(matches!(
+            &segs[1],
+            HoverSegment::Prose { prefix, sentences, .. }
+                if prefix.is_empty() && sentences == &["Paragraph below."]
+        ));
+
+        let standalone = "###";
+        let standalone_segs = split_hover_markdown(standalone, ClangdHeadingMode::KeepVerbatim);
+        assert_eq!(
+            standalone_segs,
+            vec![HoverSegment::Verbatim("###".to_owned())]
+        );
+    }
+
+    #[test]
     fn setext_h1_vs_standalone_equals_and_horizontal_rules() {
         let standalone = "===\n\nRegular body.";
         let segs = split_hover_markdown(standalone, ClangdHeadingMode::KeepVerbatim);
@@ -1669,11 +1693,11 @@ mod link_masking {
         assert!(!defs.contains_key("in_fence"));
         assert!(!defs.contains_key("in_tilde"));
 
-        let line = "Read [the guide][], [click here][MY   DOC], [`Vec`][], [`Internal`][], and [see mod]. Empty [] and [][unknown] stay; [][my doc] resolves shortcut.";
+        let line = "Read [the guide][], [click here][MY   DOC], [`Vec`][], [`Internal`][], and [see mod]. Empty [] and [][unknown] stay; [][my doc] resolves full ref.";
         let (masked, targets) = mask_markdown_links_with_refs(line, &defs);
         assert_eq!(
             masked,
-            "Read [the guide](`LNK0`), [click here](`LNK1`), `SYM2`, `SYM3`, and [see mod]. Empty [] and [][unknown] stay; [][my doc](`LNK4`) resolves shortcut."
+            "Read [the guide](`LNK0`), [click here](`LNK1`), `SYM2`, `SYM3`, and [see mod]. Empty [] and [][unknown] stay; `SYM4` resolves full ref."
         );
         assert_eq!(
             targets[0],
@@ -1696,6 +1720,10 @@ mod link_masking {
             )
         );
         assert_eq!(targets[3], MaskedLink::Full("[`Internal`][]".to_owned()));
+        assert_eq!(
+            targets[4],
+            MaskedLink::Full("[](https://example.com/first)".to_owned())
+        );
 
         // parse_ref_link_def edge cases & resolvable destination schemes.
         assert_eq!(parse_ref_link_def("[]: https://example.com"), None);
@@ -1743,6 +1771,31 @@ mod link_masking {
                 &targets
             ),
             "![架构图](https://example.com/arch.png) 和 ![MyStruct](https://example.com/s.png) 和 ![流程图](https://example.com/flow.svg)"
+        );
+    }
+
+    #[test]
+    fn empty_and_whitespace_label_images_and_links_preserve_verbatim() {
+        let mut refs = HashMap::new();
+        refs.insert(
+            "badge".to_owned(),
+            "https://example.com/badge.svg".to_owned(),
+        );
+        let src = "See ![](https://example.com/img.png), [](https://example.com/empty), ![][badge], and ![   ][badge].";
+        let (masked, targets) = mask_markdown_links_with_refs(src, &refs);
+        assert_eq!(masked, "See !`SYM0`, `SYM1`, !`SYM2`, and !`SYM3`.");
+        assert_eq!(
+            targets,
+            vec![
+                MaskedLink::Full("[](https://example.com/img.png)".to_owned()),
+                MaskedLink::Full("[](https://example.com/empty)".to_owned()),
+                MaskedLink::Full("[](https://example.com/badge.svg)".to_owned()),
+                MaskedLink::Full("[   ](https://example.com/badge.svg)".to_owned()),
+            ]
+        );
+        assert_eq!(
+            restore_markdown_links("查看 !`SYM0`、`SYM1`、!`SYM2` 和 !`SYM3`。", &targets),
+            "查看 ![](https://example.com/img.png)、[](https://example.com/empty)、![](https://example.com/badge.svg) 和 ![   ](https://example.com/badge.svg)。"
         );
     }
 
@@ -3353,8 +3406,7 @@ mod diagnostics_and_hover {
         let engine = TranslationEngine::new(
             rt_cfg,
             Arc::new(crate::store::CacheStoreAdapter::new(cache.clone())),
-        )
-        .expect("eng");
+        );
         let interceptor =
             ProxyInterceptor::with_config_paths(engine, cfg, paths).with_cache(cache.clone());
 

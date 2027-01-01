@@ -36,7 +36,13 @@ where
     configured_path
         .and_then(|p| {
             let trimmed = p.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() == p.len() {
+                Some(p)
+            } else {
+                Some(trimmed.to_owned())
+            }
         })
         .or_else(|| lookup_in_path(BINARY_NAME))
         .ok_or_else(|| {
@@ -148,6 +154,12 @@ mod tests {
         })
         .expect("explicit trimmed path");
         assert_eq!(explicit, "/opt/bin/rstrans-lsp");
+
+        let exact = resolve_binary_command(Some("/opt/bin/rstrans-lsp".to_owned()), |_| {
+            Some("/usr/bin/rstrans-lsp".to_owned())
+        })
+        .expect("already-trimmed path");
+        assert_eq!(exact, "/opt/bin/rstrans-lsp");
 
         let whitespace_fallback = resolve_binary_command(Some("   \t  ".to_owned()), |bin| {
             assert_eq!(bin, BINARY_NAME, "fallback lookup must request rstrans-lsp");

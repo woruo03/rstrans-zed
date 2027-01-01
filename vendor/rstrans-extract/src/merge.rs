@@ -71,10 +71,6 @@ pub struct CommentLineMeta {
 pub struct CommentBlock {
     /// UTF-16 range covering the entire merged block.
     pub range: Range,
-    /// Zero-based starting line index.
-    pub start_line: u32,
-    /// Zero-based ending line index (inclusive).
-    pub end_line: u32,
     /// Extracted natural-language content with comment markers stripped.
     ///
     /// Paragraph breaks from blank comment lines are preserved as `"\n\n"`.
@@ -320,8 +316,6 @@ fn finalize_line_group(group: &mut Vec<PendingLine<'_>>) -> Option<CommentBlock>
         start: first.block_start_pos,
         end: last.end_pos,
     };
-    let start_line = first.line;
-    let end_line = last.line;
 
     let original_lines: Vec<CommentLineMeta> = group
         .drain(..)
@@ -344,8 +338,6 @@ fn finalize_line_group(group: &mut Vec<PendingLine<'_>>) -> Option<CommentBlock>
 
     Some(CommentBlock {
         range,
-        start_line,
-        end_line,
         clean_text,
         original_lines,
     })
@@ -353,35 +345,7 @@ fn finalize_line_group(group: &mut Vec<PendingLine<'_>>) -> Option<CommentBlock>
 
 /// Iterate over lines split on `\r\n`, `\n`, or standalone `\r` without allocating.
 pub fn split_lines_all_eols(text: &str) -> impl Iterator<Item = &str> {
-    let bytes = text.as_bytes();
-    let mut pos = 0_usize;
-    let mut finished = false;
-    std::iter::from_fn(move || {
-        if finished {
-            return None;
-        }
-        let start = pos;
-        let mut i = start;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'\r' => {
-                    pos = if bytes.get(i + 1) == Some(&b'\n') {
-                        i + 2
-                    } else {
-                        i + 1
-                    };
-                    return Some(&text[start..i]);
-                }
-                b'\n' => {
-                    pos = i + 1;
-                    return Some(&text[start..i]);
-                }
-                _ => i += 1,
-            }
-        }
-        finished = true;
-        Some(&text[start..])
-    })
+    crate::line_index::line_byte_ranges_all_eols(text).map(|range| &text[range])
 }
 
 fn build_block_from_raw(
@@ -441,8 +405,6 @@ fn build_block_from_raw(
 
     Some(CommentBlock {
         range,
-        start_line: raw.start_line,
-        end_line: raw.end_line,
         clean_text,
         original_lines,
     })
@@ -490,8 +452,6 @@ fn build_block_comment(
 
     Some(CommentBlock {
         range: line_index.byte_range_to_range(block_byte_start..raw.byte_range.end),
-        start_line: raw.start_line,
-        end_line: raw.end_line,
         clean_text,
         original_lines,
     })
@@ -778,29 +738,12 @@ pub(crate) fn format_long_bracket_close(eq_count: usize) -> String {
     close
 }
 
-/// Classify a raw block-comment opening and closing delimiter pair.
+/// Classify a raw tree-sitter block-comment opening and closing delimiter pair.
 pub(crate) fn block_comment_delimiters(raw: &str) -> (String, String) {
-    for prefix in ["--", "#"] {
-        if let Some(rest) = raw.strip_prefix(prefix)
-            && let Some((open_len, eq_count)) = match_long_bracket_open(rest)
-        {
-            let open = raw[..prefix.len() + open_len].to_owned();
-            return (open, format_long_bracket_close(eq_count));
-        }
-    }
     if raw.starts_with("/***") {
         return ("/*".to_owned(), "*/".to_owned());
     }
-    for (open, close) in [
-        ("/**", "*/"),
-        ("/*!", "*/"),
-        ("/*", "*/"),
-        ("<!--", "-->"),
-        ("{-", "-}"),
-        ("#|", "|#"),
-        ("<#", "#>"),
-        ("(*", "*)"),
-    ] {
+    for (open, close) in [("/**", "*/"), ("/*!", "*/"), ("/*", "*/"), ("<!--", "-->")] {
         // Avoid matching empty `/**/` as `open = "/**"` (it is `/*` + `*/`).
         if raw.starts_with(open) && !(open == "/**" && raw.starts_with("/**/")) {
             return (open.to_owned(), close.to_owned());
@@ -1517,16 +1460,14 @@ fn main() {}
     }
 
     #[test]
-    fn block_delimiters_handle_overlapping_unclosed_cmake_brackets_and_unclosed_banner() {
+    fn block_delimiters_handle_overlapping_delimiters_and_unclosed_banner() {
         for (raw, expected_open, expected_close) in [
             ("<!-->", "<!--", "-->"),
             ("<!--->", "<!--", "-->"),
-            ("{-}", "{-", "-}"),
-            ("#|#", "#|", "|#"),
-            ("<#>", "<#", "#>"),
-            ("(*)", "(*", "*)"),
-            ("#[[ note ]]", "#[[", "]]"),
-            ("#[=[ note ]=]", "#[=[", "]=]"),
+            ("/** doc */", "/**", "*/"),
+            ("/*! inner */", "/*!", "*/"),
+            ("/* plain */", "/*", "*/"),
+            ("/*** banner */", "/*", "*/"),
         ] {
             assert_eq!(
                 block_comment_delimiters(raw),
@@ -1535,14 +1476,23 @@ fn main() {}
             );
         }
 
-        for degenerate in ["<!-->", "<!--->", "{-}", "#|#", "<#>", "(*)"] {
-            let (open, close) = block_comment_delimiters(degenerate);
+        for (degenerate, open, close) in [
+            ("<!-->", "<!--", "-->"),
+            ("<!--->", "<!--", "-->"),
+            ("{-}", "{-", "-}"),
+            ("#|#", "#|", "|#"),
+            ("<#>", "<#", "#>"),
+            ("(*)", "(*", "*)"),
+        ] {
             let idx = LineIndex::new(degenerate);
             let raw = RawComment {
                 byte_range: 0..degenerate.len(),
                 start_line: 0,
                 end_line: 0,
-                kind: CommentKind::Block { open, close },
+                kind: CommentKind::Block {
+                    open: open.to_owned(),
+                    close: close.to_owned(),
+                },
             };
             assert_eq!(
                 merge_comments(vec![raw], degenerate, &idx),

@@ -34,42 +34,48 @@ pub struct LineIndex {
     total_bytes: usize,
 }
 
+/// Iterate over content byte ranges split on `\r\n`, `\n`, or standalone `\r` without allocating.
+pub(crate) fn line_byte_ranges_all_eols(text: &str) -> impl Iterator<Item = ByteRange<usize>> {
+    let bytes = text.as_bytes();
+    let mut pos = 0_usize;
+    let mut finished = false;
+    std::iter::from_fn(move || {
+        if finished {
+            return None;
+        }
+        let start = pos;
+        let mut i = start;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\r' => {
+                    pos = if bytes.get(i + 1) == Some(&b'\n') {
+                        i + 2
+                    } else {
+                        i + 1
+                    };
+                    return Some(start..i);
+                }
+                b'\n' => {
+                    pos = i + 1;
+                    return Some(start..i);
+                }
+                _ => i += 1,
+            }
+        }
+        finished = true;
+        Some(start..bytes.len())
+    })
+}
+
 impl LineIndex {
     /// Build a new `LineIndex` from a UTF-8 document string.
-    pub fn new(text: &str) -> Self {
+    pub(crate) fn new(text: &str) -> Self {
         let mut lines = Vec::new();
         let mut wide_chars = Vec::new();
 
-        let bytes = text.as_bytes();
-        let mut pos = 0_usize;
-
-        loop {
-            let line_start = pos;
-            let (content_end, has_newline) = {
-                let mut found = None;
-                while pos < bytes.len() {
-                    let b = bytes[pos];
-                    if b == b'\r' {
-                        let c_end = pos;
-                        pos = if bytes.get(pos + 1) == Some(&b'\n') {
-                            pos + 2
-                        } else {
-                            pos + 1
-                        };
-                        found = Some((c_end, true));
-                        break;
-                    }
-                    if b == b'\n' {
-                        let c_end = pos;
-                        pos += 1;
-                        found = Some((c_end, true));
-                        break;
-                    }
-                    pos += 1;
-                }
-                found.unwrap_or((bytes.len(), false))
-            };
-
+        for range in line_byte_ranges_all_eols(text) {
+            let line_start = range.start;
+            let content_end = range.end;
             let wide_start = wide_chars.len();
             let line_slice = &text[line_start..content_end];
             let utf16_len = if line_slice.is_ascii() {
@@ -105,10 +111,6 @@ impl LineIndex {
                 wide_start,
                 wide_end,
             });
-
-            if !has_newline {
-                break;
-            }
         }
 
         Self {
@@ -119,7 +121,7 @@ impl LineIndex {
     }
 
     /// Return the total number of lines in the indexed document (always at least 1).
-    pub fn line_count(&self) -> usize {
+    pub(crate) fn line_count(&self) -> usize {
         self.lines.len()
     }
 
@@ -134,7 +136,7 @@ impl LineIndex {
     /// Out-of-bounds offsets clamp to the end of the document. Offsets that land
     /// inside a line terminator clamp to the end of that line's content, and
     /// offsets inside a multi-byte UTF-8 character clamp to that character's start.
-    pub fn offset_to_position(&self, offset: usize) -> Position {
+    pub(crate) fn offset_to_position(&self, offset: usize) -> Position {
         let clamped = offset.min(self.total_bytes);
         let line_idx = self
             .lines
@@ -155,7 +157,7 @@ impl LineIndex {
     /// Out-of-bounds lines clamp to the end of the document; out-of-bounds
     /// characters clamp to the end of the line's content. Positions that land
     /// inside a UTF-16 surrogate pair clamp to the character's starting byte.
-    pub fn position_to_offset(&self, position: Position) -> usize {
+    pub(crate) fn position_to_offset(&self, position: Position) -> usize {
         let Ok(line_idx) = usize::try_from(position.line) else {
             return self.total_bytes;
         };
@@ -168,7 +170,7 @@ impl LineIndex {
     }
 
     /// Convert a UTF-8 byte range into a UTF-16 `Range`.
-    pub fn byte_range_to_range(&self, byte_range: ByteRange<usize>) -> Range {
+    pub(crate) fn byte_range_to_range(&self, byte_range: ByteRange<usize>) -> Range {
         Range {
             start: self.offset_to_position(byte_range.start),
             end: self.offset_to_position(byte_range.end),

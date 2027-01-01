@@ -41,13 +41,14 @@ pub enum CacheBackend {
 #[derive(Debug)]
 pub(crate) struct LookupRequest {
     pub(crate) index: usize,
+    pub(crate) hash: crate::CacheHash,
     pub(crate) digest: String,
 }
 
 #[derive(Debug)]
 pub(crate) struct LookupHit {
     pub(crate) index: usize,
-    pub(crate) digest: String,
+    pub(crate) hash: crate::CacheHash,
     pub(crate) translated: String,
     pub(crate) created_at: i64,
     /// `true` for exactly one hit per unique key so L1 promotion never duplicates work.
@@ -385,15 +386,16 @@ impl DbWorker {
 
         // Deduplicate lookup keys while preserving every caller index so duplicate
         // keys in one batch all receive their hit in request order.
-        let mut indices_by_key: HashMap<&str, Vec<usize>> = HashMap::with_capacity(lookups.len());
+        let mut indices_by_key: HashMap<&str, (crate::CacheHash, Vec<usize>)> =
+            HashMap::with_capacity(lookups.len());
         let mut unique_keys: Vec<&str> = Vec::with_capacity(lookups.len());
         for lookup in lookups {
             let key = lookup.digest.as_str();
-            if let Some(indices) = indices_by_key.get_mut(key) {
+            if let Some((_, indices)) = indices_by_key.get_mut(key) {
                 indices.push(lookup.index);
             } else {
                 unique_keys.push(key);
-                indices_by_key.insert(key, vec![lookup.index]);
+                indices_by_key.insert(key, (lookup.hash, vec![lookup.index]));
             }
         }
 
@@ -431,7 +433,9 @@ impl DbWorker {
                         Box::new(err),
                     )
                 })?;
-                let Some((&borrowed_key, indices)) = indices_by_key.get_key_value(cache_key) else {
+                let Some((&borrowed_key, &(hash, ref indices))) =
+                    indices_by_key.get_key_value(cache_key)
+                else {
                     continue;
                 };
                 let created_at: i64 = row.get(2)?;
@@ -447,7 +451,7 @@ impl DbWorker {
                         for &idx in rest {
                             hits.push(LookupHit {
                                 index: idx,
-                                digest: String::new(),
+                                hash,
                                 translated: translated.clone(),
                                 created_at,
                                 promote: false,
@@ -455,7 +459,7 @@ impl DbWorker {
                         }
                         hits.push(LookupHit {
                             index: last_idx,
-                            digest: borrowed_key.to_owned(),
+                            hash,
                             translated,
                             created_at,
                             promote: true,
@@ -1151,21 +1155,26 @@ mod tests {
             .put_batch(&[make_record("fresh-k", "新")], 86_500)
             .expect("put fresh");
 
+        let fresh_hash = crate::CacheHash::from_test_bytes(b"fresh-k");
         let lookups = vec![
             LookupRequest {
                 index: 0,
+                hash: fresh_hash,
                 digest: "fresh-k".to_owned(),
             },
             LookupRequest {
                 index: 1,
+                hash: crate::CacheHash::from_test_bytes(b"expired-k"),
                 digest: "expired-k".to_owned(),
             },
             LookupRequest {
                 index: 2,
+                hash: crate::CacheHash::from_test_bytes(b"missing-k"),
                 digest: "missing-k".to_owned(),
             },
             LookupRequest {
                 index: 3,
+                hash: fresh_hash,
                 digest: "fresh-k".to_owned(),
             },
         ];
@@ -1180,7 +1189,7 @@ mod tests {
         );
         assert_eq!(hits[1].index, 3);
         assert!(hits[1].promote, "last duplicate carries promote=true");
-        assert_eq!(hits[1].digest, "fresh-k");
+        assert_eq!(hits[1].hash, fresh_hash);
 
         assert_eq!(
             count_translations(&worker.conn).expect("count after expiry cleanup"),
@@ -1207,6 +1216,7 @@ mod tests {
 
         let lookup = [LookupRequest {
             index: 0,
+            hash: crate::CacheHash::from_test_bytes(b"k"),
             digest: "k".to_owned(),
         }];
         // 59s elapsed (< 60s threshold): must not touch.
@@ -1391,9 +1401,14 @@ mod tests {
 
         // Exact 500-key single chunk (no remainder chunk).
         let lookups_500: Vec<LookupRequest> = (0..GET_BATCH_CHUNK_SIZE)
-            .map(|i| LookupRequest {
-                index: i,
-                digest: format!("chunk-k-{i:04}"),
+            .map(|i| {
+                let digest = format!("chunk-k-{i:04}");
+                let hash = crate::CacheHash::from_test_bytes(digest.as_bytes());
+                LookupRequest {
+                    index: i,
+                    hash,
+                    digest,
+                }
             })
             .collect();
         let hits_500 = worker
@@ -1405,6 +1420,7 @@ mod tests {
         let mut lookups_501 = lookups_500;
         lookups_501.push(LookupRequest {
             index: GET_BATCH_CHUNK_SIZE,
+            hash: crate::CacheHash::from_test_bytes(b"chunk-k-0500"),
             digest: "chunk-k-0500".to_owned(),
         });
         let hits_501 = worker

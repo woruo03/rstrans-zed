@@ -2,7 +2,7 @@
 
 pub mod config;
 pub(crate) mod doc;
-pub mod features;
+pub(crate) mod features;
 pub mod proxy;
 pub mod server;
 pub mod store;
@@ -48,8 +48,7 @@ pub(crate) mod test_support {
         let cfg = mock_openai_config(base_url);
         let rt_cfg = cfg.to_runtime_config().expect("valid test runtime config");
         let cache = make_test_cache(rt_cfg.cache.clone());
-        let engine = TranslationEngine::new(rt_cfg, Arc::new(CacheStoreAdapter::new(cache)))
-            .expect("create test translation engine");
+        let engine = TranslationEngine::new(rt_cfg, Arc::new(CacheStoreAdapter::new(cache)));
         (cfg, engine)
     }
 }

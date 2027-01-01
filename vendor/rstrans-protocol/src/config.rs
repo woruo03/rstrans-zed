@@ -183,17 +183,20 @@ pub struct NetworkConfig {
     pub timeout_ms: u64,
 }
 
+fn is_valid_uri_scheme(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
 fn redact_proxy_url(raw: &str) -> String {
-    if let Some((scheme, rest)) = raw.split_once("://") {
-        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let authority = &rest[..authority_end];
-        if let Some((_, host)) = authority.rsplit_once('@') {
-            return format!("{scheme}://[REDACTED]@{host}{}", &rest[authority_end..]);
-        }
-        if let Some((_, after_at)) = rest.rsplit_once('@') {
-            return format!("{scheme}://[REDACTED]@{after_at}");
-        }
-        return raw.to_owned();
+    if let Some((scheme, rest)) = raw.split_once("://")
+        && is_valid_uri_scheme(scheme)
+    {
+        return match rest.rsplit_once('@') {
+            Some((_, after_at)) => format!("{scheme}://[REDACTED]@{after_at}"),
+            None => raw.to_owned(),
+        };
     }
     if raw.contains('@') {
         "[REDACTED]".to_owned()

@@ -474,6 +474,30 @@ fn match_csharp_verbatim_open(bytes: &[u8], pos: usize) -> Option<usize> {
     }
 }
 
+fn try_scan_long_bracket_comment(
+    text: &str,
+    pos: usize,
+    comment_prefix: &str,
+    comments: &mut Vec<RawComment>,
+    line_index: &LineIndex,
+) -> Option<usize> {
+    let rest = text[pos..].strip_prefix(comment_prefix)?;
+    let (open_len, eq_count) = match_long_bracket_open(rest)?;
+    let full_open_len = comment_prefix.len() + open_len;
+    let end = scan_long_bracket_end(text, pos + full_open_len, eq_count).unwrap_or(text.len());
+    let close = format_long_bracket_close(eq_count);
+    push_block_comment(
+        comments,
+        pos,
+        end,
+        &text[pos..pos + full_open_len],
+        &close,
+        text,
+        line_index,
+    );
+    Some(end)
+}
+
 fn try_scan_extra_syntax(
     text: &str,
     pos: usize,
@@ -491,41 +515,10 @@ fn try_scan_extra_syntax(
                 push_string(strings, pos..end, text, language_id, line_index);
                 return Some(end);
             }
-            if let Some(rest) = text[pos..].strip_prefix("--")
-                && let Some((open_len, eq_count)) = match_long_bracket_open(rest)
-            {
-                let full_open_len = 2 + open_len;
-                let end = scan_long_bracket_end(text, pos + full_open_len, eq_count).unwrap_or(len);
-                let close = format_long_bracket_close(eq_count);
-                push_block_comment(
-                    comments,
-                    pos,
-                    end,
-                    &text[pos..pos + full_open_len],
-                    &close,
-                    text,
-                    line_index,
-                );
-                return Some(end);
-            }
-            None
+            try_scan_long_bracket_comment(text, pos, "--", comments, line_index)
         }
         ExtraSyntax::CmakeBrackets => {
-            if let Some(rest) = text[pos..].strip_prefix('#')
-                && let Some((open_len, eq_count)) = match_long_bracket_open(rest)
-            {
-                let full_open_len = 1 + open_len;
-                let end = scan_long_bracket_end(text, pos + full_open_len, eq_count).unwrap_or(len);
-                let close = format_long_bracket_close(eq_count);
-                push_block_comment(
-                    comments,
-                    pos,
-                    end,
-                    &text[pos..pos + full_open_len],
-                    &close,
-                    text,
-                    line_index,
-                );
+            if let Some(end) = try_scan_long_bracket_comment(text, pos, "#", comments, line_index) {
                 return Some(end);
             }
             if (pos == 0

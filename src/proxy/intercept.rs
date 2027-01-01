@@ -21,7 +21,7 @@ use crate::features::{
     normalize_cjk_translation_punctuation, opening_fence, ordered_list_prefix_len,
     skip_backtick_run_or_span, skip_inline_code_span, skip_markdown_link_dest,
     split_doxygen_tag_prefix, split_heading_prefix, split_lines_all_eols, standard_batch_request,
-    strip_blockquote_markers,
+    strip_blockquote_markers, strip_n_blockquote_markers,
 };
 
 /// Maximum number of document URIs tracked concurrently for diagnostic restoration/cancellation.
@@ -50,25 +50,28 @@ impl RpcId {
     }
 }
 
+/// Zero-based LSP range tuple `(start_line, start_char, end_line, end_char)`.
+type DiagRange = (u32, u32, u32, u32);
+
 /// Span + message mapping stored per document URI for zero-allocation Quick Fix restoration.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct DiagRestoreEntry {
+struct DiagRestoreEntry {
     /// Zero-based LSP range tuple `(start_line, start_char, end_line, end_char)`.
-    pub(super) range: (u32, u32, u32, u32),
+    range: DiagRange,
     /// Bilingual diagnostic message emitted to the editor in phase 2.
-    pub(super) translated_message: String,
+    translated_message: String,
     /// Original backend diagnostic message restored on `textDocument/codeAction`.
-    pub(super) original_message: String,
+    original_message: String,
 }
 
 /// Bounded per-URI diagnostic state combining generation counter, cancellation token, LRU sequence,
 /// and Quick Fix restore entries in a single map entry.
 #[derive(Debug)]
-pub(super) struct DiagUriState {
-    pub(super) generation: u64,
-    pub(super) seq: u64,
-    pub(super) cancel: CancellationToken,
-    pub(super) originals: Vec<DiagRestoreEntry>,
+struct DiagUriState {
+    generation: u64,
+    seq: u64,
+    cancel: CancellationToken,
+    originals: Vec<DiagRestoreEntry>,
 }
 
 impl DiagUriState {
@@ -162,10 +165,10 @@ pub struct ProxyInterceptor {
     shutdown: RwLock<CancellationToken>,
     hover_seq: AtomicU64,
     diag_seq: AtomicU64,
-    pub(super) initialized_seen: AtomicBool,
-    pub(super) hover_cancels: DashMap<RpcId, (u64, CancellationToken)>,
-    pub(super) diag_states: DashMap<String, DiagUriState>,
-    pub(super) diag_commit_lock: AsyncMutex<()>,
+    initialized_seen: AtomicBool,
+    hover_cancels: DashMap<RpcId, (u64, CancellationToken)>,
+    diag_states: DashMap<String, DiagUriState>,
+    diag_commit_lock: AsyncMutex<()>,
 }
 
 impl fmt::Debug for ProxyInterceptor {
@@ -227,8 +230,7 @@ impl ProxyInterceptor {
         let engine = TranslationEngine::new(
             rt_cfg,
             Arc::new(crate::store::CacheStoreAdapter::new(cache)),
-        )
-        .expect("eng");
+        );
         Self::init(engine, cfg, paths)
     }
 
@@ -240,6 +242,9 @@ impl ProxyInterceptor {
     }
 
     /// Install a fresh proxy-wide shutdown token for a `run_proxy_io` session.
+    ///
+    /// # Panics
+    /// Panics if the internal shutdown token lock is poisoned.
     pub(super) fn set_shutdown_token(&self, token: CancellationToken) {
         *self.shutdown.write().expect("shutdown token lock poisoned") = token;
     }
@@ -250,6 +255,90 @@ impl ProxyInterceptor {
             .read()
             .expect("shutdown token lock poisoned")
             .child_token()
+    }
+
+    /// Return whether an LSP `initialize` frame has already been observed.
+    pub(super) fn is_initialized(&self) -> bool {
+        self.initialized_seen.load(Ordering::Relaxed)
+    }
+
+    /// Record that an LSP `initialize` frame has been observed.
+    pub(super) fn mark_initialized(&self) {
+        self.initialized_seen.store(true, Ordering::Relaxed);
+    }
+
+    /// Return whether any hover requests are currently tracked for cancellation/translation.
+    pub(super) fn has_pending_hovers(&self) -> bool {
+        !self.hover_cancels.is_empty()
+    }
+
+    /// Return whether any document URIs currently hold diagnostic tracking state.
+    pub(super) fn has_tracked_diagnostics(&self) -> bool {
+        !self.diag_states.is_empty()
+    }
+
+    /// Look up the sequence number and cancellation token for a tracked hover request ID.
+    pub(super) fn lookup_hover(&self, id: &RpcId) -> Option<(u64, CancellationToken)> {
+        self.hover_cancels.get(id).map(|entry| {
+            let (seq, tok) = entry.value();
+            (*seq, tok.clone())
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_hover(&self, id: &RpcId) -> bool {
+        self.hover_cancels.contains_key(id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn hover_token(&self, id: &RpcId) -> Option<CancellationToken> {
+        self.hover_cancels
+            .get(id)
+            .map(|entry| entry.value().1.clone())
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_diag_uri(&self, uri: &str) -> bool {
+        self.diag_states.contains_key(uri)
+    }
+
+    #[cfg(test)]
+    pub(super) fn diag_state_summary(&self, uri: &str) -> Option<(u64, usize)> {
+        self.diag_states
+            .get(uri)
+            .map(|state| (state.generation, state.originals.len()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_diag_state_for_test(
+        &self,
+        uri: &str,
+        generation: u64,
+        cancel: CancellationToken,
+        entry: Option<(DiagRange, &str, &str)>,
+    ) {
+        let originals = entry
+            .into_iter()
+            .map(|(range, translated, original)| DiagRestoreEntry {
+                range,
+                translated_message: translated.to_owned(),
+                original_message: original.to_owned(),
+            })
+            .collect();
+        self.diag_states.insert(
+            uri.to_owned(),
+            DiagUriState {
+                generation,
+                seq: 1,
+                cancel,
+                originals,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) async fn lock_diag_commit_for_test(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.diag_commit_lock.lock().await
     }
 
     /// Register a tracked hover request ID with a fresh sequence number and cancellation token.
@@ -299,6 +388,9 @@ impl ProxyInterceptor {
     }
 
     /// Cancel the proxy shutdown token plus every in-flight hover and diagnostic task token.
+    ///
+    /// # Panics
+    /// Panics if the internal shutdown token lock is poisoned.
     pub(super) fn cancel_all_in_flight(&self) {
         self.shutdown
             .read()
@@ -346,12 +438,9 @@ impl ProxyInterceptor {
         &self,
         cfg: ZedConfig,
         runtime_cfg: rstrans_protocol::config::RuntimeConfig,
-    ) -> bool {
+    ) {
         let cache_cfg = runtime_cfg.cache.clone();
-        if let Err(err) = self.engine.update_config(runtime_cfg) {
-            tracing::warn!(error = %err, "proxy hot-reload rejected by engine; keeping previous config");
-            return false;
-        }
+        let _ = self.engine.update_config(runtime_cfg);
         if let Some(cache) = &self.cache {
             cache.update_config_now(cache_cfg);
         }
@@ -362,7 +451,6 @@ impl ProxyInterceptor {
                 entry.value().cancel.cancel();
             }
         }
-        true
     }
 
     /// Bind the workspace root discovered from LSP `initialize` and reload project-level config.
@@ -390,9 +478,8 @@ impl ProxyInterceptor {
         drop(guard);
         if !self.reload_config() && switched_workspace {
             let default_cfg = ZedConfig::default();
-            if let Ok(default_rt) = default_cfg.to_runtime_config()
-                && self.apply_loaded_config(default_cfg, default_rt)
-            {
+            if let Ok(default_rt) = default_cfg.to_runtime_config() {
+                self.apply_loaded_config(default_cfg, default_rt);
                 tracing::warn!(
                     workspace = %root.display(),
                     "proxy workspace switch encountered invalid config; reset to defaults"
@@ -420,12 +507,9 @@ impl ProxyInterceptor {
             .and_then(|(cfg, source)| Ok((cfg.to_runtime_config()?, cfg, source)))
         {
             Ok((runtime_cfg, cfg, source)) => {
-                if self.apply_loaded_config(cfg, runtime_cfg) {
-                    tracing::info!(?source, "proxy configuration reloaded");
-                    true
-                } else {
-                    false
-                }
+                self.apply_loaded_config(cfg, runtime_cfg);
+                tracing::info!(?source, "proxy configuration reloaded");
+                true
             }
             Err(err) => {
                 tracing::warn!(error = %err, "proxy reload ignored invalid config file");
@@ -778,7 +862,7 @@ impl ProxyInterceptor {
     }
 }
 
-fn diag_range_tuple(diag: &Value) -> Option<(u32, u32, u32, u32)> {
+fn diag_range_tuple(diag: &Value) -> Option<DiagRange> {
     let range = diag.get("range")?;
     let start = range.get("start")?;
     let end = range.get("end")?;
@@ -832,43 +916,66 @@ impl<'a> HoverSplitter<'a> {
 
     fn flush_verbatim(&mut self) {
         self.in_table = false;
-        flush_verbatim(&mut self.verbatim_lines, &mut self.segments);
+        if !self.verbatim_lines.is_empty() {
+            self.segments
+                .push(HoverSegment::Verbatim(self.verbatim_lines.join("\n")));
+            self.verbatim_lines.clear();
+        }
     }
 
     fn flush_prose(&mut self) {
-        flush_prose(
-            &mut self.prose_prefix,
-            &mut self.prose_lines,
-            &self.ref_defs,
-            &mut self.segments,
-        );
+        let taken_prefix = std::mem::take(&mut self.prose_prefix);
+        if !self.prose_lines.is_empty() {
+            let joined = self.prose_lines.join(" ");
+            let (masked_text, link_targets) =
+                mask_markdown_links_with_refs(&joined, &self.ref_defs);
+            let link_presence = if link_targets.is_empty() {
+                LinkPresence::None
+            } else {
+                LinkPresence::Present
+            };
+            let sentences =
+                split_sentences_for_translation(masked_text.into_owned(), link_presence);
+            self.segments.push(HoverSegment::Prose {
+                prefix: taken_prefix.to_owned(),
+                sentences,
+                link_targets,
+            });
+            self.prose_lines.clear();
+        }
     }
 
     fn consume_active_fence(&mut self, line: &'a str) -> bool {
-        if let Some((_, _, FenceContext::Blockquote(depth), _)) = self.active_fence
-            && strip_n_blockquote_markers(line, depth).is_none()
-            && let Some((_, _, _, buf)) = self.active_fence.take()
-        {
-            self.segments.push(HoverSegment::Verbatim(buf.join("\n")));
-            self.prev_blank = true;
-        }
-        if let Some((fence_char, fence_len, ctx, ref mut buf)) = self.active_fence {
+        let Some((fence_char, fence_len, ctx)) = self
+            .active_fence
+            .as_ref()
+            .map(|(fc, fl, ctx, _)| (*fc, *fl, *ctx))
+        else {
+            return false;
+        };
+        let close_candidate = match ctx {
+            FenceContext::TopLevel => line,
+            FenceContext::Blockquote(depth) => {
+                let Some(inner) = strip_n_blockquote_markers(line, depth) else {
+                    if let Some((_, _, _, buf)) = self.active_fence.take() {
+                        self.segments.push(HoverSegment::Verbatim(buf.join("\n")));
+                        self.prev_blank = true;
+                    }
+                    return false;
+                };
+                inner
+            }
+        };
+        if let Some((_, _, _, buf)) = self.active_fence.as_mut() {
             buf.push(line);
-            let close_candidate = match ctx {
-                FenceContext::TopLevel => line,
-                FenceContext::Blockquote(depth) => {
-                    strip_n_blockquote_markers(line, depth).map_or(line, |(_, inner)| inner)
-                }
-            };
             if is_closing_fence(close_candidate, fence_char, fence_len) {
                 let block = buf.join("\n");
                 self.active_fence = None;
                 self.segments.push(HoverSegment::Verbatim(block));
                 self.prev_blank = true;
             }
-            return true;
         }
-        false
+        true
     }
 
     fn push_line(&mut self, line: &'a str, next_line: Option<&'a str>) {
@@ -948,20 +1055,9 @@ impl<'a> HoverSplitter<'a> {
             return;
         }
 
-        if let Some((_, heading_body)) = split_heading_prefix(trimmed)
-            && !heading_body.is_empty()
-        {
-            self.flush_prose();
+        if let Some((_, heading_body)) = split_heading_prefix(trimmed) {
             let prefix_len = trimmed.len() - heading_body.len();
-            let heading_prefix = &trimmed[..prefix_len];
-            let (masked_text, link_targets) =
-                mask_markdown_links_with_refs(heading_body, &self.ref_defs);
-            self.segments.push(HoverSegment::Prose {
-                prefix: heading_prefix.to_owned(),
-                sentences: vec![masked_text.into_owned()],
-                link_targets,
-            });
-            self.prev_blank = false;
+            self.push_heading(line, &trimmed[..prefix_len], heading_body);
             return;
         }
 
@@ -975,6 +1071,22 @@ impl<'a> HoverSplitter<'a> {
         }
 
         self.push_plain_prose_line(line, trimmed);
+    }
+
+    fn push_heading(&mut self, line: &'a str, heading_prefix: &'a str, heading_body: &'a str) {
+        self.flush_prose();
+        if heading_body.is_empty() {
+            self.segments.push(HoverSegment::Verbatim(line.to_owned()));
+        } else {
+            let (masked_text, link_targets) =
+                mask_markdown_links_with_refs(heading_body, &self.ref_defs);
+            self.segments.push(HoverSegment::Prose {
+                prefix: heading_prefix.to_owned(),
+                sentences: vec![masked_text.into_owned()],
+                link_targets,
+            });
+        }
+        self.prev_blank = false;
     }
 
     fn push_plain_prose_line(&mut self, line: &'a str, trimmed: &'a str) {
@@ -1046,22 +1158,10 @@ impl<'a> HoverSplitter<'a> {
             return;
         }
         if let Some((_, heading_body)) = split_heading_prefix(q_trimmed) {
-            self.flush_prose();
-            if heading_body.is_empty() {
-                self.segments.push(HoverSegment::Verbatim(line.to_owned()));
-            } else {
-                let body_leading_ws = q_body.len() - q_body.trim_start().len();
-                let heading_prefix_len = q_trimmed.len() - heading_body.len();
-                let combined_len = q_prefix.len() + body_leading_ws + heading_prefix_len;
-                let (masked_text, link_targets) =
-                    mask_markdown_links_with_refs(heading_body, &self.ref_defs);
-                self.segments.push(HoverSegment::Prose {
-                    prefix: line[..combined_len].to_owned(),
-                    sentences: vec![masked_text.into_owned()],
-                    link_targets,
-                });
-            }
-            self.prev_blank = false;
+            let body_leading_ws = q_body.len() - q_body.trim_start().len();
+            let heading_prefix_len = q_trimmed.len() - heading_body.len();
+            let combined_len = q_prefix.len() + body_leading_ws + heading_prefix_len;
+            self.push_heading(line, &line[..combined_len], heading_body);
             return;
         }
         if let Some((item_prefix, item_body)) = split_list_prefix(q_body) {
@@ -1111,38 +1211,6 @@ fn strip_hard_break<'a>(line: &'a str, body: &'a str) -> (&'a str, bool) {
         body
     };
     (clean, line.ends_with("  ") || trailing_bs)
-}
-
-fn flush_verbatim(lines: &mut Vec<&str>, out: &mut Vec<HoverSegment>) {
-    if !lines.is_empty() {
-        out.push(HoverSegment::Verbatim(lines.join("\n")));
-        lines.clear();
-    }
-}
-
-fn flush_prose(
-    prefix: &mut &str,
-    lines: &mut Vec<&str>,
-    ref_defs: &HashMap<String, String>,
-    out: &mut Vec<HoverSegment>,
-) {
-    let taken_prefix = std::mem::take(prefix);
-    if !lines.is_empty() {
-        let joined = lines.join(" ");
-        let (masked_text, link_targets) = mask_markdown_links_with_refs(&joined, ref_defs);
-        let link_presence = if link_targets.is_empty() {
-            LinkPresence::None
-        } else {
-            LinkPresence::Present
-        };
-        let sentences = split_sentences_for_translation(masked_text.into_owned(), link_presence);
-        out.push(HoverSegment::Prose {
-            prefix: taken_prefix.to_owned(),
-            sentences,
-            link_targets,
-        });
-        lines.clear();
-    }
 }
 
 fn eq_ignore_cr(a: &str, b: &str) -> bool {
@@ -1578,6 +1646,13 @@ impl<'a, 'b> LinkMasker<'a, 'b> {
         self.out.truncate(open_bracket);
     }
 
+    fn emit_target_link(&mut self, label: String, target: String) {
+        let idx = self.targets.len();
+        self.targets.push(MaskedLink::Target { label, target });
+        let _ = write!(self.out, "](`LNK{idx}`)");
+        let _ = self.open_brackets.pop();
+    }
+
     fn try_mask_inline_link(&mut self, bracket_pos: usize) -> Option<usize> {
         let dest_end = skip_markdown_link_dest(self.bytes, bracket_pos)?;
         if dest_end <= bracket_pos + 3 {
@@ -1588,7 +1663,7 @@ impl<'a, 'b> LinkMasker<'a, 'b> {
         let label_start = open_bracket + 1;
         let raw_has_lnk = self.out[label_start..].contains("`LNK");
         let expanded = self.expand_nested_syms(label_start);
-        if !raw_has_lnk && is_untranslatable_code_label(&expanded) {
+        if !raw_has_lnk && (expanded.trim().is_empty() || is_untranslatable_code_label(&expanded)) {
             let full = format!("[{expanded}]({target})");
             drop(expanded);
             self.truncate_and_reclaim_nested_syms(open_bracket);
@@ -1596,22 +1671,13 @@ impl<'a, 'b> LinkMasker<'a, 'b> {
             return Some(dest_end);
         }
         let label = expanded.into_owned();
-        let idx = self.targets.len();
-        self.targets.push(MaskedLink::Target {
-            label,
-            target: target.to_owned(),
-        });
-        let _ = write!(self.out, "](`LNK{idx}`)");
-        let _ = self.open_brackets.pop();
+        self.emit_target_link(label, target.to_owned());
         Some(dest_end)
     }
 
     fn try_mask_ref_link(&mut self, bracket_pos: usize) -> Option<usize> {
         let open_bracket = *self.open_brackets.last()?;
         let label_start = open_bracket + 1;
-        if self.out[label_start..].is_empty() {
-            return None;
-        }
         let raw_has_lnk = self.out[label_start..].contains("`LNK");
         let expanded = self.expand_nested_syms(label_start);
         let (lookup_key, ref_suffix, end_pos) = if self.bytes.get(bracket_pos + 1) == Some(&b'[')
@@ -1629,8 +1695,11 @@ impl<'a, 'b> LinkMasker<'a, 'b> {
             (normalize_ref_label(&expanded), None, bracket_pos + 1)
         };
 
+        if lookup_key.is_empty() {
+            return None;
+        }
         let dest = self.ref_defs.get(&lookup_key)?;
-        if !raw_has_lnk && is_untranslatable_code_label(&expanded) {
+        if !raw_has_lnk && (expanded.trim().is_empty() || is_untranslatable_code_label(&expanded)) {
             let full = if is_resolvable_link_dest(dest) {
                 format!("[{expanded}]({dest})")
             } else if let Some(suffix) = ref_suffix {
@@ -1647,10 +1716,7 @@ impl<'a, 'b> LinkMasker<'a, 'b> {
         if is_resolvable_link_dest(dest) {
             let target = dest.clone();
             let label = expanded.into_owned();
-            let idx = self.targets.len();
-            self.targets.push(MaskedLink::Target { label, target });
-            let _ = write!(self.out, "](`LNK{idx}`)");
-            let _ = self.open_brackets.pop();
+            self.emit_target_link(label, target);
             return Some(end_pos);
         }
         None
@@ -1930,6 +1996,23 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+fn parse_placeholder_index<'a>(s: &'a str, prefix: &str) -> Option<(usize, &'a str)> {
+    let mut cur = s.strip_prefix(prefix)?;
+    if let Some(after_space) = cur.strip_prefix(' ') {
+        cur = after_space;
+    }
+    let digits_len = cur.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 {
+        return None;
+    }
+    let idx = cur[..digits_len].parse::<usize>().ok()?;
+    let rest = &cur[digits_len..];
+    if rest.as_bytes().first().copied().is_some_and(is_ident_byte) {
+        return None;
+    }
+    Some((idx, rest))
+}
+
 /// Parse `]` (optional when MT drops it) followed by `(` or fullwidth `（`, optional backticks/spaces,
 /// `LNK{idx}` (allowing optional single space after `LNK`), and matching `)` or `）`.
 /// Returns `(had_bracket, target_index, end_byte_offset)` on match.
@@ -1953,19 +2036,7 @@ fn match_link_placeholder(text: &str, pos: usize) -> Option<(bool, usize, usize)
     if let Some(after) = cur.strip_prefix('`') {
         cur = after.trim_start();
     }
-    cur = cur.strip_prefix("LNK")?;
-    if let Some(after_space) = cur.strip_prefix(' ') {
-        cur = after_space;
-    }
-    let digits_len = cur.bytes().take_while(u8::is_ascii_digit).count();
-    if digits_len == 0 {
-        return None;
-    }
-    let idx = cur[..digits_len].parse::<usize>().ok()?;
-    cur = &cur[digits_len..];
-    if cur.as_bytes().first().copied().is_some_and(is_ident_byte) {
-        return None;
-    }
+    let (idx, mut cur) = parse_placeholder_index(cur, "LNK")?;
     cur = cur.trim_start();
     if let Some(after) = cur.strip_prefix('`') {
         cur = after.trim_start();
@@ -2031,24 +2102,12 @@ fn match_prefixed_placeholder(text: &str, pos: usize, prefix: &str) -> Option<(u
         return None;
     }
 
-    let mut cur = if has_open_tick {
+    let cur = if has_open_tick {
         rest[1..].trim_start()
     } else {
         rest
     };
-    cur = cur.strip_prefix(prefix)?;
-    if let Some(after_space) = cur.strip_prefix(' ') {
-        cur = after_space;
-    }
-    let digits_len = cur.bytes().take_while(u8::is_ascii_digit).count();
-    if digits_len == 0 {
-        return None;
-    }
-    let idx = cur[..digits_len].parse::<usize>().ok()?;
-    cur = &cur[digits_len..];
-    if cur.as_bytes().first().copied().is_some_and(is_ident_byte) {
-        return None;
-    }
+    let (idx, mut cur) = parse_placeholder_index(cur, prefix)?;
 
     if has_open_tick {
         let trimmed_after = cur.trim_start();
@@ -2379,12 +2438,6 @@ fn is_list_item(trimmed: &str) -> bool {
 fn strip_blockquote_prefix_with_depth(line: &str) -> Option<(&str, &str, usize)> {
     let (prefix, rest, depth) = strip_blockquote_markers(line, usize::MAX);
     (depth > 0).then_some((prefix, rest, depth))
-}
-
-/// Strip exactly `required_depth` Markdown blockquote markers from `line`.
-fn strip_n_blockquote_markers(line: &str, required_depth: usize) -> Option<(&str, &str)> {
-    let (prefix, rest, depth) = strip_blockquote_markers(line, required_depth);
-    (depth == required_depth).then_some((prefix, rest))
 }
 
 fn split_list_prefix(line: &str) -> Option<(&str, &str)> {

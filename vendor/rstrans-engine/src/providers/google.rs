@@ -269,10 +269,6 @@ impl GoogleProvider {
 }
 
 impl TranslationProvider for GoogleProvider {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
     fn provider_type(&self) -> ProviderType {
         ProviderType::Google
     }

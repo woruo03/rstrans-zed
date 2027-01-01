@@ -56,17 +56,22 @@ impl TestLspClient {
     }
 
     pub(crate) fn send_request(&mut self, method: &str, params: Value) -> RequestId {
-        let id = RequestId::from(self.next_id);
+        let id = self.next_id;
         self.next_id += 1;
+        self.send_request_with_id(id, method, params)
+    }
+
+    pub(crate) fn send_request_with_id(&self, id: i32, method: &str, params: Value) -> RequestId {
+        let req_id = RequestId::from(id);
         self.conn
             .sender
             .send(Message::Request(Request::new(
-                id.clone(),
+                req_id.clone(),
                 method.to_owned(),
                 params,
             )))
             .expect("send request");
-        id
+        req_id
     }
 
     pub(crate) fn request(&mut self, method: &str, params: Value) -> Response {
@@ -128,11 +133,15 @@ impl TestLspClient {
         );
     }
 
-    pub(crate) fn shutdown(mut self) {
-        let _ = self.request("shutdown", Value::Null);
+    pub(crate) fn direct_exit(mut self) {
         self.notify("exit", Value::Null);
         if let Some(handle) = self.handle.take() {
             handle.join().expect("server thread joined");
         }
+    }
+
+    pub(crate) fn shutdown(mut self) {
+        let _ = self.request("shutdown", Value::Null);
+        self.direct_exit();
     }
 }

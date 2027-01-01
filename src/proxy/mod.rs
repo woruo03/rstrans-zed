@@ -6,7 +6,6 @@ use std::ffi::OsString;
 use std::io::Write as _;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -45,8 +44,8 @@ const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 /// `PR_SET_PDEATHSIG` triggers `SIGKILL` on the child when the spawning parent thread exits.
 ///
 /// # Errors
-/// Returns an error if `target` is empty, configuration/cache/engine initialization fails,
-/// spawning the child language server fails, or the proxy I/O loop exits with an error.
+/// Returns an error if `target` is empty, spawning the child language server fails, or the proxy
+/// I/O loop exits with an error.
 pub async fn run_proxy(target: Vec<OsString>) -> Result<()> {
     let Some((program, args)) = target.split_first() else {
         bail!("proxy requires a target language server command after `--`");
@@ -58,8 +57,7 @@ pub async fn run_proxy(target: Vec<OsString>) -> Result<()> {
     let opened = open_shared_cache(&default_cache_db_path(), runtime_cfg.cache.clone());
     let cache = opened.cache;
     let engine =
-        TranslationEngine::new(runtime_cfg, Arc::new(CacheStoreAdapter::new(cache.clone())))
-            .map_err(|err| anyhow::anyhow!("failed to initialize translation engine: {err}"))?;
+        TranslationEngine::new(runtime_cfg, Arc::new(CacheStoreAdapter::new(cache.clone())));
     let paths = ConfigPaths::discover(std::env::current_dir().ok().as_deref());
     let interceptor =
         Arc::new(ProxyInterceptor::with_config_paths(engine, cfg, paths).with_cache(cache.clone()));
@@ -239,14 +237,13 @@ async fn drain_or_abort(task: &mut tokio::task::JoinHandle<()>) {
 /// Uses slash-free suffix needles so JSON-escaped `"textDocument\/hover"` etc. are never missed.
 async fn handle_uplink_frame(interceptor: &ProxyInterceptor, raw: Vec<u8>) -> Vec<u8> {
     let track_hover = interceptor.current_config().proxy.translate_hover;
-    let check_init = !interceptor.initialized_seen.load(Ordering::Relaxed)
-        && contains_bytes(&raw, b"\"initialize\"");
+    let check_init = !interceptor.is_initialized() && contains_bytes(&raw, b"\"initialize\"");
     let check_did_change_cfg = contains_bytes(&raw, b"didChangeConfiguration\"");
-    let has_diag_states = !interceptor.diag_states.is_empty();
+    let has_diag_states = interceptor.has_tracked_diagnostics();
     let needs_parse = check_init
         || check_did_change_cfg
         || (track_hover && contains_bytes(&raw, b"hover\""))
-        || (!interceptor.hover_cancels.is_empty() && contains_bytes(&raw, b"cancelRequest\""))
+        || (interceptor.has_pending_hovers() && contains_bytes(&raw, b"cancelRequest\""))
         || (has_diag_states && contains_bytes(&raw, b"codeAction\""))
         || (has_diag_states && contains_bytes(&raw, b"didClose\""));
 
@@ -263,7 +260,7 @@ async fn handle_uplink_frame(interceptor: &ProxyInterceptor, raw: Vec<u8>) -> Ve
 
     match method {
         "initialize" => {
-            interceptor.initialized_seen.store(true, Ordering::Relaxed);
+            interceptor.mark_initialized();
             if let Some(root) = msg.get("params").and_then(extract_workspace_root_from_json) {
                 interceptor.set_workspace_root(&root);
             }
@@ -319,9 +316,9 @@ async fn handle_downlink_frame(
     to_client: &mpsc::Sender<Vec<u8>>,
 ) {
     let cfg = interceptor.current_config();
-    let has_pending_hovers = !interceptor.hover_cancels.is_empty();
+    let has_pending_hovers = interceptor.has_pending_hovers();
     let maybe_hover = has_pending_hovers && contains_bytes(&raw, b"\"id\"");
-    let maybe_diag = (cfg.proxy.translate_diagnostics || !interceptor.diag_states.is_empty())
+    let maybe_diag = (cfg.proxy.translate_diagnostics || interceptor.has_tracked_diagnostics())
         && contains_bytes(&raw, b"publishDiagnostics\"");
 
     if !maybe_diag && !maybe_hover {
@@ -350,10 +347,7 @@ async fn handle_downlink_frame(
     if maybe_hover
         && msg.get("method").is_none()
         && let Some(id_key) = msg.get("id").and_then(RpcId::from_json)
-        && let Some((seq, cancel)) = interceptor.hover_cancels.get(&id_key).map(|entry| {
-            let (s, tok) = entry.value();
-            (*s, tok.clone())
-        })
+        && let Some((seq, cancel)) = interceptor.lookup_hover(&id_key)
     {
         if !cfg.proxy.translate_hover || msg.get("result").is_none_or(Value::is_null) {
             interceptor.remove_hover_if_seq(&id_key, seq);
@@ -658,19 +652,19 @@ mod tests {
         let escaped_hover =
             br#"{"jsonrpc":"2.0","id":12,"method":"textDocument\/hover","params":{}}"#;
         let _ = handle_uplink_frame(&interceptor, escaped_hover.to_vec()).await;
-        assert!(interceptor.hover_cancels.contains_key(&RpcId::Num(12)));
+        assert!(interceptor.has_hover(&RpcId::Num(12)));
 
         // JSON-escaped `$\/cancelRequest` must cancel and remove it.
         let escaped_cancel = br#"{"jsonrpc":"2.0","method":"$\/cancelRequest","params":{"id":12}}"#;
         let _ = handle_uplink_frame(&interceptor, escaped_cancel.to_vec()).await;
-        assert!(interceptor.hover_cancels.is_empty());
+        assert!(!interceptor.has_pending_hovers());
 
         // JSON-escaped `textDocument\/publishDiagnostics` must trigger generation bump.
         let (tx, mut rx) = mpsc::channel(4);
         let escaped_diag = br#"{"jsonrpc":"2.0","method":"textDocument\/publishDiagnostics","params":{"uri":"file:///tmp/esc.rs","diagnostics":[]}}"#.to_vec();
         handle_downlink_frame(&interceptor, escaped_diag.clone(), &tx).await;
         assert_eq!(rx.recv().await.expect("forwarded"), escaped_diag);
-        assert!(interceptor.diag_states.contains_key("file:///tmp/esc.rs"));
+        assert!(interceptor.has_diag_uri("file:///tmp/esc.rs"));
     }
 
     #[tokio::test]
@@ -685,41 +679,34 @@ mod tests {
             handle_uplink_frame(&interceptor, hover_raw.clone()).await,
             hover_raw
         );
-        assert!(interceptor.hover_cancels.is_empty());
+        assert!(!interceptor.has_pending_hovers());
 
         // When enabled, hover inserts a token and $/cancelRequest cancels & removes it.
         let enabled_interceptor = make_default_interceptor(ZedConfig::default());
         handle_uplink_frame(&enabled_interceptor, hover_raw).await;
         let token = enabled_interceptor
-            .hover_cancels
-            .get(&RpcId::Num(9))
-            .expect("tracked")
-            .value()
-            .1
-            .clone();
+            .hover_token(&RpcId::Num(9))
+            .expect("tracked");
         assert!(!token.is_cancelled());
 
         let cancel_raw =
             br#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":9}}"#.to_vec();
         handle_uplink_frame(&enabled_interceptor, cancel_raw).await;
         assert!(token.is_cancelled());
-        assert!(enabled_interceptor.hover_cancels.is_empty());
+        assert!(!enabled_interceptor.has_pending_hovers());
 
         // didClose cleans up diagnostic state and cancels token for the closed URI.
         let diag_token = CancellationToken::new();
-        enabled_interceptor.diag_states.insert(
-            "file:///tmp/closed.rs".to_owned(),
-            crate::proxy::intercept::DiagUriState {
-                generation: 3,
-                seq: 1,
-                cancel: diag_token.clone(),
-                originals: Vec::new(),
-            },
+        enabled_interceptor.seed_diag_state_for_test(
+            "file:///tmp/closed.rs",
+            3,
+            diag_token.clone(),
+            None,
         );
         let close_raw = br#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///tmp/closed.rs"}}}"#.to_vec();
         handle_uplink_frame(&enabled_interceptor, close_raw).await;
         assert!(diag_token.is_cancelled());
-        assert!(enabled_interceptor.diag_states.is_empty());
+        assert!(!enabled_interceptor.has_tracked_diagnostics());
     }
 
     #[tokio::test]
@@ -729,12 +716,12 @@ mod tests {
         let hover_req =
             br#"{"jsonrpc":"2.0","id":77,"method":"textDocument/hover","params":{}}"#.to_vec();
         let _ = handle_uplink_frame(&interceptor, hover_req).await;
-        assert!(interceptor.hover_cancels.contains_key(&RpcId::Num(77)));
+        assert!(interceptor.has_hover(&RpcId::Num(77)));
 
         let (tx, mut rx) = mpsc::channel(4);
         let null_resp = br#"{"jsonrpc":"2.0","id":77,"result":null}"#.to_vec();
         handle_downlink_frame(&interceptor, null_resp.clone(), &tx).await;
-        assert!(interceptor.hover_cancels.is_empty());
+        assert!(!interceptor.has_pending_hovers());
         assert_eq!(rx.recv().await.expect("frame"), null_resp);
     }
 
@@ -763,7 +750,7 @@ mod tests {
         let hover_req =
             br#"{"jsonrpc":"2.0","id":99,"method":"textDocument/hover","params":{}}"#.to_vec();
         let _ = handle_uplink_frame(&interceptor, hover_req).await;
-        assert!(interceptor.hover_cancels.contains_key(&RpcId::Num(99)));
+        assert!(interceptor.has_hover(&RpcId::Num(99)));
 
         let (tx, mut rx) = mpsc::channel(4);
         let hover_resp = br#"{"jsonrpc":"2.0","id":99,"result":{"contents":{"kind":"markdown","value":"Original doc."}}}"#.to_vec();
@@ -781,7 +768,7 @@ mod tests {
         let text = String::from_utf8(out).expect("utf8");
         assert!(text.contains("Original doc."));
         assert!(!text.contains("不应返回此译文"));
-        assert!(interceptor.hover_cancels.is_empty());
+        assert!(!interceptor.has_pending_hovers());
     }
 
     #[tokio::test]
@@ -865,7 +852,7 @@ mod tests {
         let hover_req =
             br#"{"jsonrpc":"2.0","id":55,"method":"textDocument/hover","params":{}}"#.to_vec();
         let _ = handle_uplink_frame(&interceptor, hover_req).await;
-        assert!(interceptor.hover_cancels.contains_key(&RpcId::Num(55)));
+        assert!(interceptor.has_hover(&RpcId::Num(55)));
 
         std::fs::write(&cfg_file, r#"{ "proxy": { "translateHover": false } }"#).expect("write");
         assert!(interceptor.reload_config());
@@ -876,7 +863,7 @@ mod tests {
         handle_downlink_frame(&interceptor, raw_resp.clone(), &tx).await;
 
         assert!(
-            interceptor.hover_cancels.is_empty(),
+            !interceptor.has_pending_hovers(),
             "hover_cancels entry must be evicted even when translate_hover was toggled off"
         );
         assert_eq!(rx.recv().await.expect("forwarded"), raw_resp);
@@ -891,13 +878,7 @@ mod tests {
         let hover_req =
             br#"{"jsonrpc":"2.0","id":88,"method":"textDocument/hover","params":{}}"#.to_vec();
         let _ = handle_uplink_frame(&interceptor, hover_req).await;
-        let token = interceptor
-            .hover_cancels
-            .get(&RpcId::Num(88))
-            .expect("tracked")
-            .value()
-            .1
-            .clone();
+        let token = interceptor.hover_token(&RpcId::Num(88)).expect("tracked");
 
         std::fs::write(&cfg_file, r#"{ "proxy": { "translateHover": false } }"#).expect("write");
         assert!(interceptor.reload_config());
@@ -909,7 +890,7 @@ mod tests {
             token.is_cancelled(),
             "in-flight hover token must still be cancelled after translateHover toggled off"
         );
-        assert!(interceptor.hover_cancels.is_empty());
+        assert!(!interceptor.has_pending_hovers());
     }
 
     #[tokio::test]
@@ -920,18 +901,11 @@ mod tests {
 
         let uri = "file:///tmp/toggled_off.rs";
         let old_cancel = CancellationToken::new();
-        interceptor.diag_states.insert(
-            uri.to_owned(),
-            crate::proxy::intercept::DiagUriState {
-                generation: 1,
-                seq: 1,
-                cancel: old_cancel.clone(),
-                originals: vec![crate::proxy::intercept::DiagRestoreEntry {
-                    range: (0, 0, 0, 1),
-                    translated_message: "orig\n译文".to_owned(),
-                    original_message: "orig".to_owned(),
-                }],
-            },
+        interceptor.seed_diag_state_for_test(
+            uri,
+            1,
+            old_cancel.clone(),
+            Some(((0, 0, 0, 1), "orig\n译文", "orig")),
         );
 
         let (tx, mut rx) = mpsc::channel(4);
@@ -948,16 +922,16 @@ mod tests {
 
         assert_eq!(rx.recv().await.expect("forwarded"), raw_diag);
         assert!(old_cancel.is_cancelled());
-        let state = interceptor.diag_states.get(uri).expect("state retained");
+        let (generation, originals_len) =
+            interceptor.diag_state_summary(uri).expect("state retained");
         assert_eq!(
-            state.generation, 2,
+            generation, 2,
             "generation must bump even when translateDiagnostics is off"
         );
-        assert!(
-            state.originals.is_empty(),
+        assert_eq!(
+            originals_len, 0,
             "stale originals must be cleared when new diagnostics arrive"
         );
-        drop(state);
 
         // An untracked URI arriving while translateDiagnostics is off must NOT allocate a dead entry.
         let untracked_uri = "file:///tmp/untracked_while_off.rs";
@@ -973,7 +947,7 @@ mod tests {
         handle_downlink_frame(&interceptor, untracked_diag.clone(), &tx).await;
         assert_eq!(rx.recv().await.expect("forwarded"), untracked_diag);
         assert!(
-            interceptor.diag_states.get(untracked_uri).is_none(),
+            !interceptor.has_diag_uri(untracked_uri),
             "untracked URI must not be inserted into diag_states when translateDiagnostics is off"
         );
     }
@@ -987,13 +961,7 @@ mod tests {
         let (server_out_w, server_out_r) = tokio::io::duplex(4096);
 
         interceptor.register_hover(RpcId::Num(1));
-        let tracked_tok = interceptor
-            .hover_cancels
-            .get(&RpcId::Num(1))
-            .expect("tracked")
-            .value()
-            .1
-            .clone();
+        let tracked_tok = interceptor.hover_token(&RpcId::Num(1)).expect("tracked");
 
         let task = tokio::spawn(run_proxy_io(
             client_in_r,
@@ -1013,8 +981,8 @@ mod tests {
             .expect("join ok");
         assert!(res.is_ok());
         assert!(tracked_tok.is_cancelled());
-        assert!(interceptor.hover_cancels.is_empty());
-        assert!(interceptor.diag_states.is_empty());
+        assert!(!interceptor.has_pending_hovers());
+        assert!(!interceptor.has_tracked_diagnostics());
     }
 
     #[tokio::test]
@@ -1059,7 +1027,7 @@ mod tests {
         // Hold diag_commit_lock after starting gen-1 so gen-1's translation finishes while
         // gen-2 waits to enter commit lock.
         handle_downlink_frame(&interceptor, gen1, &tx).await;
-        let guard = interceptor.diag_commit_lock.lock().await;
+        let guard = interceptor.lock_diag_commit_for_test().await;
         tokio::time::sleep(Duration::from_millis(80)).await;
 
         let i_clone = Arc::clone(&interceptor);
@@ -1083,9 +1051,9 @@ mod tests {
             Some(0),
             "last frame must be empty gen-2 clear, got: {frames:?}"
         );
-        let state = interceptor.diag_states.get(uri).expect("state exists");
-        assert!(
-            state.originals.is_empty(),
+        let (_, originals_len) = interceptor.diag_state_summary(uri).expect("state exists");
+        assert_eq!(
+            originals_len, 0,
             "stale gen-1 originals must not remain after gen-2 clear"
         );
     }
@@ -1153,7 +1121,7 @@ mod tests {
         // Acquire diag_commit_lock immediately and queue didClose FIRST on the FIFO mutex
         // before the mock finishes responding so translate_batch completes cleanly while
         // gen-1 queues behind didClose on diag_commit_lock.
-        let guard = interceptor.diag_commit_lock.lock().await;
+        let guard = interceptor.lock_diag_commit_for_test().await;
         let phase1: Value =
             serde_json::from_slice(&rx.recv().await.expect("phase1")).expect("json");
         assert_eq!(phase1["params"]["diagnostics"][0]["message"], "stale diag");
@@ -1173,7 +1141,7 @@ mod tests {
         close_task.await.expect("close join");
 
         assert!(
-            interceptor.diag_states.get(uri).is_none(),
+            !interceptor.has_diag_uri(uri),
             "didClose must remove URI state"
         );
         assert!(
@@ -1513,7 +1481,7 @@ mod tests {
                 .to_vec();
         handle_downlink_frame(&interceptor, err_resp.clone(), &tx).await;
         assert_eq!(rx.recv().await.expect("err"), err_resp);
-        assert!(!interceptor.hover_cancels.contains_key(&RpcId::Num(77)));
+        assert!(!interceptor.has_hover(&RpcId::Num(77)));
 
         // 2. Server-initiated request with colliding ID 88 MUST NOT evict pending hover 88.
         let srv_req =
@@ -1522,7 +1490,7 @@ mod tests {
         handle_downlink_frame(&interceptor, srv_req.clone(), &tx).await;
         assert_eq!(rx.recv().await.expect("srv_req"), srv_req);
         assert!(
-            interceptor.hover_cancels.contains_key(&RpcId::Num(88)),
+            interceptor.has_hover(&RpcId::Num(88)),
             "server-to-client request sharing numeric ID must not evict pending hover"
         );
 
@@ -1530,35 +1498,28 @@ mod tests {
         let other_resp = br#"{"jsonrpc":"2.0","id":999,"result":[]}"#.to_vec();
         handle_downlink_frame(&interceptor, other_resp.clone(), &tx).await;
         assert_eq!(rx.recv().await.expect("other"), other_resp);
-        assert!(interceptor.hover_cancels.contains_key(&RpcId::Num(88)));
+        assert!(interceptor.has_hover(&RpcId::Num(88)));
 
         // 4. String RpcId null hover response cleans up cleanly.
         let str_null = br#"{"jsonrpc":"2.0","id":"str-hover","result":null}"#.to_vec();
         handle_downlink_frame(&interceptor, str_null.clone(), &tx).await;
         assert_eq!(rx.recv().await.expect("str_null"), str_null);
-        assert!(
-            !interceptor
-                .hover_cancels
-                .contains_key(&RpcId::Str("str-hover".to_owned()))
-        );
+        assert!(!interceptor.has_hover(&RpcId::Str("str-hover".to_owned())));
     }
 
     #[tokio::test]
     async fn uplink_code_action_rewrites_matching_and_passes_unmatched_unchanged() {
         let interceptor = make_default_interceptor(ZedConfig::default());
         let uri = "file:///tmp/uplink_ca.rs";
-        interceptor.diag_states.insert(
-            uri.to_owned(),
-            crate::proxy::intercept::DiagUriState {
-                generation: 1,
-                seq: 1,
-                cancel: CancellationToken::new(),
-                originals: vec![crate::proxy::intercept::DiagRestoreEntry {
-                    range: (1, 0, 1, 4),
-                    translated_message: "missing semicolon\n缺少分号".to_owned(),
-                    original_message: "missing semicolon".to_owned(),
-                }],
-            },
+        interceptor.seed_diag_state_for_test(
+            uri,
+            1,
+            CancellationToken::new(),
+            Some((
+                (1, 0, 1, 4),
+                "missing semicolon\n缺少分号",
+                "missing semicolon",
+            )),
         );
 
         let matching = serde_json::to_vec(&serde_json::json!({
@@ -1608,13 +1569,7 @@ mod tests {
         let (server_out_w, server_out_r) = tokio::io::duplex(4096);
 
         interceptor.register_hover(RpcId::Num(42));
-        let hover_tok = interceptor
-            .hover_cancels
-            .get(&RpcId::Num(42))
-            .expect("tracked")
-            .value()
-            .1
-            .clone();
+        let hover_tok = interceptor.hover_token(&RpcId::Num(42)).expect("tracked");
 
         let task = tokio::spawn(run_proxy_io(
             client_in_r,
@@ -1633,7 +1588,7 @@ mod tests {
             .expect("run_proxy_io ok");
         assert!(hover_tok.is_cancelled());
         assert!(
-            interceptor.hover_cancels.is_empty(),
+            !interceptor.has_pending_hovers(),
             "hover_cancels must be cleared on backend EOF"
         );
     }

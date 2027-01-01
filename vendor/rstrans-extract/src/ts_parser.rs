@@ -4,7 +4,7 @@ use std::cell::RefCell;
 
 use tree_sitter::{Language, Parser, Tree};
 
-use crate::error::ExtractError;
+use crate::error::TsParseError;
 use crate::line_index::LineIndex;
 use crate::merge::{
     CommentKind, RawComment, StringSpan, block_comment_delimiters, line_comment_prefix,
@@ -111,12 +111,12 @@ impl CachedParser {
         }
     }
 
-    fn parse(&mut self, language: TsLanguage, text: &str) -> Result<Tree, ExtractError> {
+    fn parse(&mut self, language: TsLanguage, text: &str) -> Result<Tree, TsParseError> {
         if self.lang != Some(language) {
             self.lang = None;
             self.parser
                 .set_language(&language.to_tree_sitter_language())
-                .map_err(|err| ExtractError::ParseFailed {
+                .map_err(|err| TsParseError {
                     language: language.name().to_owned(),
                     message: err.to_string(),
                 })?;
@@ -125,7 +125,7 @@ impl CachedParser {
         self.parser.reset();
         let Some(tree) = self.parser.parse(text, None) else {
             self.parser.reset();
-            return Err(ExtractError::ParseFailed {
+            return Err(TsParseError {
                 language: language.name().to_owned(),
                 message: "tree-sitter returned no syntax tree".to_owned(),
             });
@@ -144,7 +144,7 @@ pub(crate) fn extract_with_tree_sitter(
     language: TsLanguage,
     text: &str,
     line_index: &LineIndex,
-) -> Result<ExtractedSpans, ExtractError> {
+) -> Result<ExtractedSpans, TsParseError> {
     let tree = CACHED_PARSER.with(|cell| {
         if let Ok(mut cached) = cell.try_borrow_mut() {
             cached.parse(language, text)
@@ -235,7 +235,7 @@ fn string_may_have_interpolated_comments(language: TsLanguage, kind: &str) -> bo
 
 fn is_comment_node(language: TsLanguage, kind: &str) -> bool {
     match language {
-        TsLanguage::Rust => matches!(kind, "line_comment" | "block_comment" | "doc_comment"),
+        TsLanguage::Rust => matches!(kind, "line_comment" | "block_comment"),
         TsLanguage::Java => matches!(kind, "line_comment" | "block_comment"),
         TsLanguage::TypeScript | TsLanguage::Tsx | TsLanguage::JavaScript => {
             matches!(kind, "comment" | "html_comment")

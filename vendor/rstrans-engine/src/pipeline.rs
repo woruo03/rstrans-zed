@@ -199,10 +199,7 @@ const _: fn() = || {
 
 impl TranslationEngine {
     /// Construct a new [`TranslationEngine`] with the default [`SystemClock`].
-    pub fn new(
-        config: RuntimeConfig,
-        store: Arc<dyn TranslationStore>,
-    ) -> Result<Self, EngineError> {
+    pub fn new(config: RuntimeConfig, store: Arc<dyn TranslationStore>) -> Self {
         Self::with_clock(config, store, Arc::new(SystemClock))
     }
 
@@ -211,11 +208,11 @@ impl TranslationEngine {
         config: RuntimeConfig,
         store: Arc<dyn TranslationStore>,
         clock: Arc<dyn Clock>,
-    ) -> Result<Self, EngineError> {
+    ) -> Self {
         let glossary = Glossary::from_config(&config.glossary);
         let slots = build_slots(&config, &HashMap::new(), &clock).0;
 
-        Ok(Self {
+        Self {
             inner: Arc::new(EngineInner {
                 state: RwLock::new(EngineState {
                     config,
@@ -226,7 +223,7 @@ impl TranslationEngine {
                 clock,
                 dedup: SingleFlight::new(),
             }),
-        })
+        }
     }
 
     /// Return `(state_kind, retry_after_secs)` for each configured provider slot.
@@ -245,23 +242,20 @@ impl TranslationEngine {
     ///
     /// Returns the IDs of providers whose circuit breakers were reset because their
     /// connection/auth/timeout settings changed.
-    pub fn update_config(&self, config: RuntimeConfig) -> Result<Vec<String>, EngineError> {
-        let reset_ids = {
-            let mut state = write_state(&self.inner.state);
-            // Borrow existing slots without draining so state stays intact if building unwinds.
-            let existing: HashMap<&str, &ProviderSlot> = state
-                .slots
-                .iter()
-                .map(|slot| (slot.id.as_ref(), slot))
-                .collect();
-            let (new_slots, reset_ids) = build_slots(&config, &existing, &self.inner.clock);
-            let new_glossary = Glossary::from_config(&config.glossary);
-            state.glossary = new_glossary;
-            state.config = config;
-            state.slots = new_slots;
-            reset_ids
-        };
-        Ok(reset_ids)
+    pub fn update_config(&self, config: RuntimeConfig) -> Vec<String> {
+        let mut state = write_state(&self.inner.state);
+        // Borrow existing slots without draining so state stays intact if building unwinds.
+        let existing: HashMap<&str, &ProviderSlot> = state
+            .slots
+            .iter()
+            .map(|slot| (slot.id.as_ref(), slot))
+            .collect();
+        let (new_slots, reset_ids) = build_slots(&config, &existing, &self.inner.clock);
+        let new_glossary = Glossary::from_config(&config.glossary);
+        state.glossary = new_glossary;
+        state.config = config;
+        state.slots = new_slots;
+        reset_ids
     }
 
     /// Translate a batch of items, returning any Layer-2 cache hits if all providers are cooling down.
@@ -1208,7 +1202,7 @@ fn deduplicate_unresolved(
 }
 
 fn record_permit_success(slot: &ProviderSlot, permit: crate::circuit::AcquirePermit) {
-    let _ = permit.record_success(&slot.circuit);
+    permit.record_success(&slot.circuit);
 }
 
 fn record_permit_failure(
@@ -1217,12 +1211,7 @@ fn record_permit_failure(
     err: &EngineError,
 ) {
     if let Some(reason) = err.trips_circuit() {
-        let _ = permit.record_failure(
-            &slot.circuit,
-            reason,
-            err.retry_after(),
-            Some(err.to_string()),
-        );
+        permit.record_failure(&slot.circuit, reason, err.retry_after());
     }
 }
 

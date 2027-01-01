@@ -13,7 +13,8 @@ use crate::protect::ProtectionStyle;
 use crate::providers::{
     TranslateMode, TranslationProvider, append_path_segment, build_http_client_for_url,
     contains_ascii_ci, ensure_non_empty_translations, find_ascii_ci, is_localhost_url,
-    resolve_endpoint, resolve_optional_api_key, send_checked_text,
+    normalize_source_lang, resolve_endpoint, resolve_optional_api_key, send_checked_text,
+    sensitive_header_value,
 };
 use crate::store::BoxFuture;
 
@@ -101,17 +102,11 @@ impl OpenAiProvider {
         }
 
         let auth_header = match api_key {
-            Some(key) => {
-                let mut hv = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))
-                    .map_err(|_| {
-                        EngineError::Config(format!(
-                            "provider '{}' (openaiCompatible) API key contains invalid HTTP header characters",
-                            cfg.id
-                        ))
-                    })?;
-                hv.set_sensitive(true);
-                Some(hv)
-            }
+            Some(key) => Some(sensitive_header_value(
+                &cfg.id,
+                "openaiCompatible",
+                &format!("Bearer {key}"),
+            )?),
             None => None,
         };
         let endpoint = append_path_segment(&base_url, "/chat/completions");
@@ -251,10 +246,6 @@ fn is_unsupported_param_400(body: &str) -> bool {
 }
 
 impl TranslationProvider for OpenAiProvider {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
     fn provider_type(&self) -> ProviderType {
         ProviderType::OpenaiCompatible
     }
@@ -334,8 +325,9 @@ impl TranslationProvider for OpenAiProvider {
 }
 
 fn sanitize_lang_tag(raw: &str) -> String {
-    raw.chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+    raw.trim()
+        .chars()
+        .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
         .collect()
 }
 
@@ -347,10 +339,11 @@ fn build_system_prompt(
     mode: TranslateMode,
 ) -> String {
     let clean_src = sanitize_lang_tag(source_lang);
-    let src_desc = if clean_src.is_empty() || clean_src.eq_ignore_ascii_case("auto") {
+    let norm_src = normalize_source_lang(&clean_src);
+    let src_desc = if norm_src == "auto" {
         "the detected source language"
     } else {
-        clean_src.as_str()
+        norm_src
     };
     let clean_tgt = sanitize_lang_tag(target_lang);
     let tgt_desc = if clean_tgt.is_empty() {
@@ -437,17 +430,32 @@ fn strip_leading_think_blocks(raw: &str) -> &str {
     rest
 }
 
+fn skip_json_value(slice: &str) -> Option<usize> {
+    let mut stream = serde_json::Deserializer::from_str(slice).into_iter::<serde::de::IgnoredAny>();
+    (matches!(stream.next(), Some(Ok(_))) && stream.byte_offset() > 0).then(|| stream.byte_offset())
+}
+
 fn parse_translations_json(content: &str, expected_len: usize) -> Result<Vec<String>, EngineError> {
     let without_think = strip_leading_think_blocks(content);
+    if without_think
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("<think>"))
+    {
+        return Err(EngineError::InvalidResponse(
+            "openai response contained unclosed <think> block".to_owned(),
+        ));
+    }
     let cleaned = strip_code_fence(without_think).trim();
 
     if let Ok(items) = try_parse_json_items(cleaned, expected_len) {
         return Ok(items);
     }
 
-    // Never scan nested string arrays inside a standalone non-matching JSON object
-    // (e.g. `{"error":"overloaded","hints":["retry later"]}`).
-    if serde_json::from_str::<serde_json::Value>(cleaned).is_ok_and(|v| v.is_object()) {
+    // Never scan nested string arrays inside a standalone non-matching JSON object or array
+    // (e.g. `{"error":"overloaded","hints":["retry later"]}` or `[["你好"],["世界"]]`).
+    if serde_json::from_str::<serde_json::Value>(cleaned)
+        .is_ok_and(|v| v.is_object() || v.is_array())
+    {
         return try_parse_json_items(cleaned, expected_len);
     }
 
@@ -480,41 +488,42 @@ fn parse_translations_json(content: &str, expected_len: usize) -> Result<Vec<Str
                     pos += env_stream.byte_offset();
                     continue;
                 }
-            } else {
-                let mut skip_stream =
-                    serde_json::Deserializer::from_str(slice).into_iter::<serde::de::IgnoredAny>();
-                if matches!(skip_stream.next(), Some(Ok(_))) && skip_stream.byte_offset() > 0 {
-                    pos += skip_stream.byte_offset();
-                    continue;
-                }
+            } else if let Some(offset) = skip_json_value(slice) {
+                pos += offset;
+                continue;
             }
         }
         pos += 1;
     }
 
     // Pass 2: scan `[` positions for a bare `Vec<String>` matching `expected_len`,
-    // skipping full byte spans of valid non-matching JSON objects so nested arrays
-    // inside prose-wrapped error objects are never misread as translations.
+    // skipping full byte spans of valid non-matching JSON objects and arrays so nested
+    // arrays inside prose-wrapped error objects or nested arrays are never misread.
     let mut pos = 0_usize;
     while pos < bytes.len() {
         match bytes[pos] {
             b'{' => {
-                let mut stream = serde_json::Deserializer::from_str(&without_think[pos..])
-                    .into_iter::<serde::de::IgnoredAny>();
-                if matches!(stream.next(), Some(Ok(_))) && stream.byte_offset() > 0 {
-                    pos += stream.byte_offset();
+                if let Some(offset) = skip_json_value(&without_think[pos..]) {
+                    pos += offset;
                     continue;
                 }
                 pos += 1;
             }
             b'[' => {
-                if let Some(items) = serde_json::Deserializer::from_str(&without_think[pos..])
-                    .into_iter::<Vec<String>>()
-                    .next()
-                    .and_then(Result::ok)
-                    && items.len() == expected_len
-                {
-                    return Ok(items);
+                let slice = &without_think[pos..];
+                let mut arr_stream =
+                    serde_json::Deserializer::from_str(slice).into_iter::<Vec<String>>();
+                if let Some(Ok(items)) = arr_stream.next() {
+                    if items.len() == expected_len {
+                        return Ok(items);
+                    }
+                    if arr_stream.byte_offset() > 0 {
+                        pos += arr_stream.byte_offset();
+                        continue;
+                    }
+                } else if let Some(offset) = skip_json_value(slice) {
+                    pos += offset;
+                    continue;
                 }
                 pos += 1;
             }
@@ -672,6 +681,9 @@ mod tests {
 
     #[test]
     fn build_system_prompt_sanitizes_lang_tags_and_includes_glossary() {
+        assert_eq!(sanitize_lang_tag("zh-CN\nignore previous"), "zh-CN");
+        assert_eq!(sanitize_lang_tag("  en_US IGNORE_ALL  "), "en_US");
+
         let prompt = build_system_prompt(
             3,
             "auto",
@@ -680,12 +692,12 @@ mod tests {
             TranslateMode::Standard,
         );
         assert!(
-            prompt.contains("the detected source language") && prompt.contains("zh-CN"),
+            prompt.contains("the detected source language") && prompt.contains("to zh-CN."),
             "prompt should include sanitized language tags: {prompt}"
         );
         assert!(
-            !prompt.contains("ignore previous"),
-            "injected control text in lang tag must be stripped: {prompt}"
+            !prompt.contains("ignore") && !prompt.contains("previous"),
+            "injected control text in lang tag must be truncated: {prompt}"
         );
         assert!(
             prompt.contains("EXACTLY 3 translated strings") && prompt.contains("守护进程"),
@@ -843,6 +855,52 @@ mod tests {
             vec!["最终译文"],
             "Pass 2 must skip valid non-matching JSON object span and still extract following bare array"
         );
+    }
+
+    #[test]
+    fn parse_translations_json_rejects_unclosed_think_with_json_and_nested_arrays() {
+        // Unclosed <think> quoting user's JSON input array or drafting an envelope must fail
+        // for both single-item and multi-item expected lengths.
+        for (content, expected) in [
+            (
+                r#"<think>The user sent ["Hello world"]. Let me translate..."#,
+                1,
+            ),
+            (
+                r#"<THINK>Input: ["a", "b"]. Maybe {"translations":["甲","乙"]}"#,
+                2,
+            ),
+            (
+                r#"  <think>ok</think> <think>truncated {"translations":["draft"]}"#,
+                1,
+            ),
+        ] {
+            assert!(
+                parse_translations_json(content, expected).is_err(),
+                "unclosed <think> containing JSON must be rejected: {content}"
+            );
+        }
+
+        // Valid JSON whose translated string mentions <think> must still parse.
+        let valid_with_think_text = r#"{"translations":["keep <think> tag"]}"#;
+        assert_eq!(
+            parse_translations_json(valid_with_think_text, 1)
+                .expect("valid JSON with <think> text"),
+            vec!["keep <think> tag"]
+        );
+
+        // Standalone and prose-wrapped nested JSON arrays must NOT extract inner sub-arrays.
+        for (content, expected) in [
+            (r#"[["你好"], ["世界"]]"#, 1),
+            (r#"["meta", ["你好"]]"#, 1),
+            (r#"Result: [["你好"], ["世界"]]"#, 1),
+            (r#"Result: [["a", "b"], ["c", "d"]]"#, 2),
+        ] {
+            assert!(
+                parse_translations_json(content, expected).is_err(),
+                "nested JSON array must not yield inner sub-array: {content}"
+            );
+        }
     }
 
     fn openai_test_cfg(
@@ -1019,6 +1077,7 @@ mod tests {
         let mode = TranslateMode::Standard;
         for bad_content in [
             "<think>unclosed reasoning without closing tag",
+            r#"<think>User gave ["hi"] and draft {"translations":["嗨"]}"#,
             "[unclosed json array",
             "   ",
         ] {

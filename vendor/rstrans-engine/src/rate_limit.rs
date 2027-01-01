@@ -7,7 +7,9 @@ use rstrans_protocol::config::RateLimitConfig;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-use crate::circuit::{Clock, SystemClock};
+use crate::circuit::Clock;
+#[cfg(any(test, feature = "test-util"))]
+use crate::circuit::SystemClock;
 use crate::error::EngineError;
 
 const MIN_REFILL_PER_SEC: f64 = 0.05;
@@ -120,6 +122,7 @@ pub struct RateLimiter {
 
 impl RateLimiter {
     /// Construct a new [`RateLimiter`] from `config` using [`SystemClock`].
+    #[cfg(any(test, feature = "test-util"))]
     pub fn new(config: &RateLimitConfig) -> Self {
         Self::with_clock(config, Arc::new(SystemClock))
     }

@@ -8,8 +8,7 @@ mod line_index;
 mod merge;
 mod ts_parser;
 
-pub use doc_store::{DocStore, DocumentSnapshot, SyncOutcome};
-pub use error::ExtractError;
+pub use doc_store::{DocStore, DocumentSnapshot};
 pub use filter::is_meaningful_content;
 pub use line_index::LineIndex;
 pub use merge::{

@@ -18,7 +18,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) struct TestProxyHarness {
     zed_w: DuplexStream,
     zed_r: BufReader<DuplexStream>,
-    srv_w: DuplexStream,
+    srv_w: Option<DuplexStream>,
     srv_r: BufReader<DuplexStream>,
     proxy_task: JoinHandle<anyhow::Result<()>>,
 }
@@ -28,8 +28,7 @@ impl TestProxyHarness {
         let rt_cfg = cfg.to_runtime_config().expect("runtime cfg");
         let cache =
             TranslationCache::open(CacheBackend::InMemory, rt_cfg.cache.clone()).expect("cache");
-        let engine =
-            TranslationEngine::new(rt_cfg, Arc::new(CacheStoreAdapter::new(cache))).expect("eng");
+        let engine = TranslationEngine::new(rt_cfg, Arc::new(CacheStoreAdapter::new(cache)));
         let interceptor = Arc::new(ProxyInterceptor::new(engine, cfg));
 
         let (zed_w, proxy_in_r) = duplex(16 * 1024);
@@ -48,7 +47,7 @@ impl TestProxyHarness {
         Self {
             zed_w,
             zed_r: BufReader::new(zed_side_r),
-            srv_w,
+            srv_w: Some(srv_w),
             srv_r: BufReader::new(srv_in_r),
             proxy_task,
         }
@@ -61,9 +60,16 @@ impl TestProxyHarness {
     }
 
     pub(crate) async fn send_from_server(&mut self, msg: &Value) {
-        write_lsp_frame(&mut self.srv_w, &serde_json::to_vec(msg).expect("ser"))
-            .await
-            .expect("write server frame");
+        write_lsp_frame(
+            self.srv_w.as_mut().expect("server writer open"),
+            &serde_json::to_vec(msg).expect("ser"),
+        )
+        .await
+        .expect("write server frame");
+    }
+
+    pub(crate) fn drop_server_writer(&mut self) {
+        self.srv_w.take();
     }
 
     pub(crate) async fn recv_at_zed(&mut self) -> Value {
@@ -82,6 +88,22 @@ impl TestProxyHarness {
             .expect("read server frame")
             .expect("some server frame");
         serde_json::from_slice(&raw).expect("parse server frame")
+    }
+
+    pub(crate) async fn wait_for_proxy_exit(self, timeout: Duration) {
+        let Self {
+            zed_w,
+            srv_w,
+            proxy_task,
+            ..
+        } = self;
+        tokio::time::timeout(timeout, proxy_task)
+            .await
+            .expect("timed out waiting for proxy exit")
+            .expect("proxy task join")
+            .expect("proxy task ok");
+        drop(srv_w);
+        drop(zed_w);
     }
 
     pub(crate) async fn finish(self) {

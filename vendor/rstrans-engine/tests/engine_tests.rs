@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use rstrans_engine::{
     BatchTranslateItem, BatchTranslateRequest, BoxFuture, CircuitBreaker, Clock, EngineError,
-    Glossary, NoopStore, ProtectionStyle, ProviderEnabled, SkipTargetLang, StoreEntry, StoreKey,
-    TranslationEngine, TranslationStore, TripReason, detect_language, is_target_language,
-    parse_retry_after, protect, restore,
+    Glossary, NoopStore, ProtectionStyle, SkipTargetLang, StoreEntry, StoreKey, TranslationEngine,
+    TranslationStore, TripReason, detect_language, is_target_language, parse_retry_after, protect,
+    restore,
 };
 use rstrans_protocol::config::{
     CircuitBreakerConfig, GlossaryConfig, ProviderConfig, ProviderType, RateLimitConfig,
@@ -211,8 +211,7 @@ async fn test_429_trips_open_immediately_with_zero_retries() {
         base_config(vec![google2_cfg("google2", &server.uri())]),
         Arc::new(NoopStore),
         clock,
-    )
-    .unwrap();
+    );
 
     let err = translate_single(
         &engine,
@@ -273,8 +272,7 @@ async fn test_http_200_captcha_html_trips_open_with_captcha_cooldown() {
     cfg.circuit_breaker.jitter_ratio = 0.0;
 
     let engine =
-        TranslationEngine::with_clock(cfg, Arc::new(NoopStore), Arc::<MockClock>::clone(&clock))
-            .unwrap();
+        TranslationEngine::with_clock(cfg, Arc::new(NoopStore), Arc::<MockClock>::clone(&clock));
 
     let err = translate_single(
         &engine,
@@ -334,8 +332,7 @@ async fn test_retry_after_overrides_backoff_and_clamps() {
     cfg.circuit_breaker.jitter_ratio = 0.0;
 
     let engine =
-        TranslationEngine::with_clock(cfg, Arc::new(NoopStore), Arc::<MockClock>::clone(&clock))
-            .unwrap();
+        TranslationEngine::with_clock(cfg, Arc::new(NoopStore), Arc::<MockClock>::clone(&clock));
     let _ = translate_single(
         &engine,
         "hello",
@@ -493,8 +490,7 @@ async fn test_cache_hit_succeeds_when_all_providers_open() {
         base_config(vec![google2_cfg("google2", &server.uri())]),
         store,
         clock,
-    )
-    .unwrap();
+    );
 
     // Trip the only provider Open.
     let err = translate_single(
@@ -566,8 +562,7 @@ async fn test_dynamic_ordered_providers_failover_and_reorder() {
         base_config(vec![google2_cfg("google2", &google_srv.uri())]),
         Arc::new(NoopStore),
         clock,
-    )
-    .unwrap();
+    );
 
     let err = translate_single(
         &engine,
@@ -585,12 +580,10 @@ async fn test_dynamic_ordered_providers_failover_and_reorder() {
     );
 
     // [google2, bing] fails over to bing.
-    engine
-        .update_config(base_config(vec![
-            google2_cfg("google2", &google_srv.uri()),
-            bing_cfg("bing", &bing_srv.uri()),
-        ]))
-        .unwrap();
+    engine.update_config(base_config(vec![
+        google2_cfg("google2", &google_srv.uri()),
+        bing_cfg("bing", &bing_srv.uri()),
+    ]));
 
     let res = translate_single(
         &engine,
@@ -614,12 +607,10 @@ async fn test_dynamic_ordered_providers_failover_and_reorder() {
         .mount(&untouched_google)
         .await;
 
-    engine
-        .update_config(base_config(vec![
-            bing_cfg("bing", &bing_srv.uri()),
-            google2_cfg("google2", &untouched_google.uri()),
-        ]))
-        .unwrap();
+    engine.update_config(base_config(vec![
+        bing_cfg("bing", &bing_srv.uri()),
+        google2_cfg("google2", &untouched_google.uri()),
+    ]));
 
     let res2 = translate_single(
         &engine,
@@ -672,8 +663,7 @@ async fn test_bing_401_refreshes_jwt_once_then_trips_on_second_401() {
         base_config(vec![bing_cfg("bing", &bing_srv.uri())]),
         Arc::new(NoopStore),
         Arc::<MockClock>::clone(&clock),
-    )
-    .unwrap();
+    );
 
     let ok = translate_single(
         &engine,
@@ -719,8 +709,7 @@ async fn assert_persistent_bing_401_trips_breaker(clock: Arc<MockClock>) {
         base_config(vec![bing_cfg("bing", &bad_srv.uri())]),
         Arc::new(NoopStore),
         clock,
-    )
-    .expect("build engine2");
+    );
     let err = translate_single(
         &engine2,
         "still unauthorized",
@@ -901,7 +890,7 @@ async fn test_openai_batch_json_fallback_and_glossary_prompt() {
         ..RuntimeConfig::default()
     };
 
-    let engine = TranslationEngine::new(cfg, Arc::new(NoopStore)).unwrap();
+    let engine = TranslationEngine::new(cfg, Arc::new(NoopStore));
     let res = engine
         .translate_batch(
             BatchTranslateRequest {
@@ -1011,8 +1000,7 @@ async fn test_google_single_flight_and_selective_config_reset() {
         base_config(vec![g_cfg.clone()]),
         Arc::<InMemoryTestStore>::clone(&store),
         clock,
-    )
-    .unwrap();
+    );
 
     // Launch 5 identical concurrent requests — SingleFlight must coalesce into 1 HTTP call.
     let mut handles = Vec::new();
@@ -1076,14 +1064,9 @@ async fn assert_selective_breaker_reset(
     );
 
     // Update config with unchanged URL (must keep breaker Open) vs changed URL (must reset to Closed).
-    let cb_status = ProviderEnabled::from(true);
-    assert!(cb_status.as_flag(), "enabled flag round-trip");
-
     let mut unchanged = base_config(vec![g_cfg.clone()]);
     "ja".clone_into(&mut unchanged.languages.target);
-    let resets = engine
-        .update_config(unchanged)
-        .expect("unchanged update_config ok");
+    let resets = engine.update_config(unchanged);
     assert!(resets.is_empty(), "unchanged provider must not reset");
     assert_eq!(
         engine.provider_circuit_states()[0].0,
@@ -1093,9 +1076,7 @@ async fn assert_selective_breaker_reset(
 
     let mut changed_cfg = g_cfg;
     changed_cfg.base_url = Some("http://127.0.0.1:9".to_owned());
-    let resets2 = engine
-        .update_config(base_config(vec![changed_cfg]))
-        .expect("changed update_config ok");
+    let resets2 = engine.update_config(base_config(vec![changed_cfg]));
     assert_eq!(
         resets2,
         vec!["google".to_owned()],
@@ -1132,7 +1113,7 @@ async fn test_google2_wire_payload_content_type_and_api_key() {
 
     let mut cfg = google2_cfg("google2", &srv.uri());
     cfg.api_key = Some("test-key".to_owned());
-    let engine = TranslationEngine::new(base_config(vec![cfg]), Arc::new(NoopStore)).unwrap();
+    let engine = TranslationEngine::new(base_config(vec![cfg]), Arc::new(NoopStore));
 
     let res = engine
         .translate_batch(
@@ -1214,8 +1195,7 @@ async fn test_401_and_config_errors_not_masked_as_rate_limited() {
             openai_cfg("deepseek", "https://api.deepseek.com/v1", None),
         ]),
         Arc::new(NoopStore),
-    )
-    .unwrap();
+    );
     let err = translate_single(
         &engine,
         "hello world",
@@ -1240,8 +1220,7 @@ async fn test_401_and_config_errors_not_masked_as_rate_limited() {
     let engine_401 = TranslationEngine::new(
         base_config(vec![openai_cfg("openai", &oai_srv.uri(), Some("bad-key"))]),
         Arc::new(NoopStore),
-    )
-    .unwrap();
+    );
     let err_401 = translate_single(
         &engine_401,
         "hello",
@@ -1286,8 +1265,7 @@ async fn test_partial_chunk_cached_before_later_chunk_429() {
     let engine = TranslationEngine::new(
         base_config(vec![cfg]),
         Arc::<InMemoryTestStore>::clone(&store),
-    )
-    .unwrap();
+    );
 
     let err = engine
         .translate_batch(
@@ -1354,8 +1332,7 @@ async fn test_provider_cache_isolation_on_switch() {
     let engine = TranslationEngine::new(
         base_config(vec![google2_cfg("google2", &g2_srv.uri())]),
         store,
-    )
-    .unwrap();
+    );
 
     let first = translate_single(
         &engine,
@@ -1369,13 +1346,11 @@ async fn test_provider_cache_isolation_on_switch() {
     .unwrap();
     assert_eq!(first.text, "来自G2", "initial google2 translation mismatch");
 
-    engine
-        .update_config(base_config(vec![openai_cfg(
-            "deepseek",
-            &oai_srv.uri(),
-            Some("sk-test"),
-        )]))
-        .unwrap();
+    engine.update_config(base_config(vec![openai_cfg(
+        "deepseek",
+        &oai_srv.uri(),
+        Some("sk-test"),
+    )]));
     let second = translate_single(
         &engine,
         "hello cache",
@@ -1408,8 +1383,7 @@ async fn test_openai_single_item_plain_text_and_bing_zh_lang_normalization() {
     let oai_engine = TranslationEngine::new(
         base_config(vec![openai_cfg("openai", &oai_srv.uri(), Some("sk-test"))]),
         Arc::new(NoopStore),
-    )
-    .unwrap();
+    );
     let plain = translate_single(
         &oai_engine,
         "plain text",
@@ -1452,8 +1426,7 @@ async fn test_openai_single_item_plain_text_and_bing_zh_lang_normalization() {
     let bing_engine = TranslationEngine::new(
         base_config(vec![bing_cfg("bing", &bing_srv.uri())]),
         Arc::new(NoopStore),
-    )
-    .unwrap();
+    );
     let simplified = translate_single(
         &bing_engine,
         "hello",
@@ -1580,8 +1553,7 @@ async fn test_json_response_mentioning_div_and_captcha_does_not_trip() {
     let engine = TranslationEngine::new(
         base_config(vec![google2_cfg("google2", &srv.uri())]),
         Arc::new(NoopStore),
-    )
-    .unwrap();
+    );
     let res = translate_single(
         &engine,
         "<div>verify captcha form</div>",
@@ -1685,8 +1657,7 @@ async fn test_update_config_preserves_rate_limiter_state() {
         requests_per_sec: 1.0,
         burst: 1,
     });
-    let engine =
-        TranslationEngine::new(base_config(vec![cfg.clone()]), Arc::new(NoopStore)).unwrap();
+    let engine = TranslationEngine::new(base_config(vec![cfg.clone()]), Arc::new(NoopStore));
 
     // First call consumes the single burst token.
     let _ = translate_single(
@@ -1703,7 +1674,7 @@ async fn test_update_config_preserves_rate_limiter_state() {
     // Unrelated language update must NOT replenish the burst token.
     let mut updated = base_config(vec![cfg]);
     updated.languages.target = "ja".to_owned();
-    let resets = engine.update_config(updated).unwrap();
+    let resets = engine.update_config(updated);
     assert!(resets.is_empty(), "unchanged provider must not reset");
 
     let started = Instant::now();
@@ -1734,9 +1705,9 @@ fn test_circuit_epoch_prevents_burst_escalation_and_stale_probe() {
     let p1 = cb.acquire().unwrap();
     let p2 = cb.acquire().unwrap();
     let p3 = cb.acquire().unwrap();
-    p1.record_failure(&cb, TripReason::RateLimited429, None, None);
-    p2.record_failure(&cb, TripReason::RateLimited429, None, None);
-    p3.record_failure(&cb, TripReason::RateLimited429, None, None);
+    p1.record_failure(&cb, TripReason::RateLimited429, None);
+    p2.record_failure(&cb, TripReason::RateLimited429, None);
+    p3.record_failure(&cb, TripReason::RateLimited429, None);
 
     assert_eq!(
         cb.state_kind(),
@@ -1759,7 +1730,7 @@ fn test_circuit_epoch_prevents_burst_escalation_and_stale_probe() {
         CircuitBreakerStateKind::Closed,
         "reset must close breaker"
     );
-    stale_probe.record_failure(&cb, TripReason::RateLimited429, None, None);
+    stale_probe.record_failure(&cb, TripReason::RateLimited429, None);
     assert_eq!(
         cb.state_kind(),
         CircuitBreakerStateKind::Closed,
@@ -1828,8 +1799,7 @@ async fn test_store_get_batch_error_degrades_gracefully() {
     let engine = TranslationEngine::new(
         base_config(vec![google2_cfg("google2", &srv.uri())]),
         Arc::new(FailingReadStore),
-    )
-    .unwrap();
+    );
     let res = translate_single(
         &engine,
         "fallback works",
@@ -1868,8 +1838,7 @@ async fn test_openai_rejects_empty_and_malformed_json_responses() {
     let engine = TranslationEngine::new(
         base_config(vec![openai_cfg("openai", &srv.uri(), Some("sk-test"))]),
         Arc::new(NoopStore),
-    )
-    .unwrap();
+    );
 
     let err1 = translate_single(
         &engine,
@@ -1925,7 +1894,7 @@ async fn test_google_rejects_empty_non_string_segments() {
         batch: None,
         timeout_ms: Some(5_000),
     };
-    let engine = TranslationEngine::new(base_config(vec![g]), Arc::new(NoopStore)).unwrap();
+    let engine = TranslationEngine::new(base_config(vec![g]), Arc::new(NoopStore));
     let err = translate_single(
         &engine,
         "hello",
@@ -1966,8 +1935,7 @@ async fn test_bing_401_captcha_trips_without_auth_retry() {
     let engine = TranslationEngine::new(
         base_config(vec![bing_cfg("bing", &srv.uri())]),
         Arc::new(NoopStore),
-    )
-    .unwrap();
+    );
     let err = translate_single(
         &engine,
         "hello",
@@ -2010,8 +1978,7 @@ async fn test_google2_parses_nested_multi_item_arrays() {
     let engine = TranslationEngine::new(
         base_config(vec![google2_cfg("google2", &srv.uri())]),
         Arc::new(NoopStore),
-    )
-    .unwrap();
+    );
     let res = engine
         .translate_batch(
             BatchTranslateRequest {
@@ -2260,7 +2227,7 @@ async fn test_google2_requires_explicit_api_key() {
     let err_blank = rstrans_engine::providers::google2::Google2Provider::new(
         "google2".to_owned(),
         "https://translate-pa.googleapis.com",
-        Some("   ".to_owned()),
+        Some("   "),
         None,
         5_000,
     )
@@ -2279,7 +2246,7 @@ async fn test_google2_requires_explicit_api_key() {
     let provider = rstrans_engine::providers::google2::Google2Provider::new(
         "google2".to_owned(),
         &srv.uri(),
-        Some("user-explicit-key".to_owned()),
+        Some("user-explicit-key"),
         None,
         5_000,
     )
@@ -2892,12 +2859,7 @@ fn test_concurrent_closed_success_does_not_swallow_429_trip() {
     let p2 = cb.acquire().expect("permit 2 in Closed");
     // p1 completes successfully while p2 is still in flight; Closed epoch must NOT bump.
     p1.record_success(&cb);
-    let transition = p2.record_failure(&cb, TripReason::RateLimited429, None, None);
-    assert_eq!(
-        transition,
-        rstrans_engine::Transition::Changed(CircuitBreakerStateKind::Open),
-        "in-flight 429 in Closed state must still trip breaker Open after a concurrent success"
-    );
+    p2.record_failure(&cb, TripReason::RateLimited429, None);
     assert_eq!(
         cb.state_kind(),
         CircuitBreakerStateKind::Open,
@@ -2913,12 +2875,7 @@ fn test_concurrent_closed_success_does_not_swallow_429_trip() {
     );
     let pre_reset = cb.acquire().expect("permit before reset");
     cb.reset();
-    let stale_transition = pre_reset.record_failure(&cb, TripReason::RateLimited429, None, None);
-    assert_eq!(
-        stale_transition,
-        rstrans_engine::Transition::Unchanged,
-        "pre-reset permit must be ignored after explicit reset"
-    );
+    pre_reset.record_failure(&cb, TripReason::RateLimited429, None);
     assert_eq!(
         cb.state_kind(),
         CircuitBreakerStateKind::Closed,
@@ -2992,7 +2949,7 @@ async fn test_google2_misparsed_shape_5xx_retry_and_timeout_no_retry() {
     let g2_shape = rstrans_engine::providers::google2::Google2Provider::new(
         "g2".to_owned(),
         &srv_shape.uri(),
-        Some("key".to_owned()),
+        Some("key"),
         None,
         5_000,
     )
@@ -3033,7 +2990,7 @@ async fn test_google2_misparsed_shape_5xx_retry_and_timeout_no_retry() {
     let g2_503 = rstrans_engine::providers::google2::Google2Provider::new(
         "g2".to_owned(),
         &srv_503.uri(),
-        Some("key".to_owned()),
+        Some("key"),
         None,
         5_000,
     )
@@ -3066,7 +3023,7 @@ async fn test_google2_misparsed_shape_5xx_retry_and_timeout_no_retry() {
     let g2_to = rstrans_engine::providers::google2::Google2Provider::new(
         "g2".to_owned(),
         &srv_timeout.uri(),
-        Some("key".to_owned()),
+        Some("key"),
         None,
         500,
     )
@@ -3519,8 +3476,7 @@ async fn test_pipeline_en_source_guard_dedup_cache_and_multichunk_failover() {
         base_config(vec![cfg_a, cfg_b]),
         Arc::<CountingStore>::clone(&store),
         Arc::new(MockClock::new()),
-    )
-    .expect("engine");
+    );
 
     // Duplicate items should only look up 2 unique keys per runnable provider (4 total for 2 providers).
     let res = engine
@@ -3609,8 +3565,7 @@ async fn test_localhost_bypasses_global_proxy_and_en_probe_and_partial_status() 
     cfg.languages.secondary = "zh-CN".to_owned();
 
     let engine =
-        TranslationEngine::with_clock(cfg, Arc::new(NoopStore), Arc::new(MockClock::new()))
-            .expect("engine");
+        TranslationEngine::with_clock(cfg, Arc::new(NoopStore), Arc::new(MockClock::new()));
 
     let res = translate_single(
         &engine,
@@ -3641,8 +3596,7 @@ async fn test_init_failed_not_masked_and_partial_returns_rate_limited() {
         openai_cfg("broken", "https://api.deepseek.com/v1", None),
     ]);
     let cooling_engine =
-        TranslationEngine::with_clock(cooling_cfg, Arc::new(NoopStore), Arc::new(MockClock::new()))
-            .expect("cooling engine");
+        TranslationEngine::with_clock(cooling_cfg, Arc::new(NoopStore), Arc::new(MockClock::new()));
     // Config error on fallback provider still surfaces as Err(Config(_)) without masking.
     let err = cooling_engine
         .translate_batch_partial(
@@ -3671,8 +3625,7 @@ async fn test_init_failed_not_masked_and_partial_returns_rate_limited() {
         )]),
         Arc::new(NoopStore),
         Arc::new(MockClock::new()),
-    )
-    .expect("pure cooling engine");
+    );
     let partial = pure_cooling
         .translate_batch_partial(
             BatchTranslateRequest {
@@ -3736,8 +3689,7 @@ async fn test_openai_single_item_fallback_preserves_succeeded_items_on_mid_chunk
         openai_cfg("p2", &format!("{}/v1", p2.uri()), Some("k2")),
     ]);
     let engine =
-        TranslationEngine::with_clock(cfg, Arc::new(NoopStore), Arc::new(MockClock::new()))
-            .expect("engine");
+        TranslationEngine::with_clock(cfg, Arc::new(NoopStore), Arc::new(MockClock::new()));
 
     let batch = engine
         .translate_batch(
@@ -3962,8 +3914,7 @@ async fn test_translate_batch_partial_preserves_in_call_chunks_before_429() {
     let engine = TranslationEngine::new(
         base_config(vec![prov]),
         Arc::new(InMemoryTestStore::default()),
-    )
-    .expect("engine");
+    );
     let outcome = engine
         .translate_batch_partial(
             BatchTranslateRequest {
@@ -4259,7 +4210,7 @@ async fn test_openai_reasoning_model_sends_minimal_first_request_and_rejects_bla
         batch: None,
         timeout_ms: Some(5_000),
     };
-    let engine = TranslationEngine::new(base_config(vec![cfg]), Arc::new(NoopStore)).unwrap();
+    let engine = TranslationEngine::new(base_config(vec![cfg]), Arc::new(NoopStore));
     let ok = translate_single(
         &engine,
         "Hello reasoning model",
@@ -4405,7 +4356,7 @@ async fn assert_google2_empty_and_blank_rejection() {
     let g2 = rstrans_engine::providers::google2::Google2Provider::new(
         "g2".to_owned(),
         &g2_srv.uri(),
-        Some("test-google2-key".to_owned()),
+        Some("test-google2-key"),
         None,
         5_000,
     )
@@ -4464,8 +4415,7 @@ async fn test_openai_rejects_nested_error_hints_and_prefers_envelope_over_prose_
             Some("sk-test"),
         )]),
         Arc::new(NoopStore),
-    )
-    .expect("engine");
+    );
 
     let err = translate_single(
         &engine,
@@ -4500,8 +4450,7 @@ async fn test_openai_rejects_nested_error_hints_and_prefers_envelope_over_prose_
 
 #[tokio::test]
 async fn test_empty_and_noise_only_batches_fast_path_and_no_providers_configured() {
-    let engine = TranslationEngine::new(base_config(Vec::new()), Arc::new(NoopStore))
-        .expect("engine with no providers");
+    let engine = TranslationEngine::new(base_config(Vec::new()), Arc::new(NoopStore));
 
     // Empty batch fast path.
     let empty = engine
@@ -4559,9 +4508,7 @@ async fn test_empty_and_noise_only_batches_fast_path_and_no_providers_configured
     // Translatable item with no enabled providers returns NoProvidersConfigured.
     let mut disabled = google2_cfg("g2-off", "http://127.0.0.1:9");
     disabled.enabled = false;
-    engine
-        .update_config(base_config(vec![disabled]))
-        .expect("update to disabled provider");
+    engine.update_config(base_config(vec![disabled]));
     let err = translate_single(
         &engine,
         "Hello world",
@@ -4633,8 +4580,7 @@ async fn test_mixed_skip_target_lang_enabled_vs_disabled_and_batch_dedup() {
     let engine = TranslationEngine::new(
         base_config(vec![g2]),
         Arc::<InMemoryTestStore>::clone(&store),
-    )
-    .expect("engine");
+    );
 
     let batch_enabled = engine
         .translate_batch(
@@ -4732,8 +4678,7 @@ async fn test_translate_batch_partial_combines_skipped_cached_in_call_and_429() 
         base_config(vec![g2]),
         Arc::<InMemoryTestStore>::clone(&store),
         Arc::new(MockClock::new()),
-    )
-    .expect("engine");
+    );
 
     let outcome = engine
         .translate_batch_partial(
@@ -4816,8 +4761,7 @@ async fn test_cancellation_mid_batch_preserves_completed_chunk_in_cache() {
     let engine = TranslationEngine::new(
         base_config(vec![g2]),
         Arc::<InMemoryTestStore>::clone(&store),
-    )
-    .expect("engine");
+    );
 
     let err = engine
         .translate_batch(
@@ -4888,8 +4832,7 @@ async fn test_multi_provider_priority_failover_skips_disabled_and_falls_through_
         ]),
         Arc::new(NoopStore),
         Arc::new(MockClock::new()),
-    )
-    .expect("engine");
+    );
 
     let item = translate_single(
         &engine,
@@ -4933,8 +4876,7 @@ async fn test_update_config_fingerprint_diff_proxy_and_glossary_cache_isolation(
         base_config(vec![cfg_a.clone(), cfg_b.clone()]),
         Arc::new(NoopStore),
         Arc::<MockClock>::clone(&clock),
-    )
-    .expect("engine");
+    );
 
     // Trip both providers Open.
     let _ = translate_single(
@@ -4959,9 +4901,7 @@ async fn test_update_config_fingerprint_diff_proxy_and_glossary_cache_isolation(
     let mut cfg_b_mod = cfg_b;
     cfg_b_mod.api_key = Some("rotated-key".to_owned());
     let cfg_new = google2_cfg("p-new", &srv_b.uri());
-    let resets = engine
-        .update_config(base_config(vec![cfg_a.clone(), cfg_b_mod.clone(), cfg_new]))
-        .expect("update_config");
+    let resets = engine.update_config(base_config(vec![cfg_a.clone(), cfg_b_mod.clone(), cfg_new]));
     assert_eq!(resets, vec!["p-changed".to_owned()]);
     let states = engine.provider_circuit_states();
     assert_eq!(states[0].0, CircuitBreakerStateKind::Open);
@@ -4971,7 +4911,7 @@ async fn test_update_config_fingerprint_diff_proxy_and_glossary_cache_isolation(
     // Changing network.proxy changes fingerprint of p-unchanged and resets it too.
     let mut with_proxy = base_config(vec![cfg_a, cfg_b_mod]);
     with_proxy.network.proxy = Some("http://127.0.0.1:7890".to_owned());
-    let proxy_resets = engine.update_config(with_proxy).expect("proxy update");
+    let proxy_resets = engine.update_config(with_proxy);
     assert_eq!(
         proxy_resets,
         vec!["p-unchanged".to_owned(), "p-changed".to_owned()]
@@ -5021,8 +4961,7 @@ async fn test_store_put_batch_error_degrades_gracefully_and_google2_html_entitie
         max_items: 10,
         max_chars: 40,
     });
-    let engine =
-        TranslationEngine::new(base_config(vec![g2]), Arc::new(FailingWriteStore)).expect("engine");
+    let engine = TranslationEngine::new(base_config(vec![g2]), Arc::new(FailingWriteStore));
 
     let batch = engine
         .translate_batch(
@@ -5082,8 +5021,7 @@ async fn test_bing_edge_batch_chunking() {
         max_items: 2,
         max_chars: 5000,
     });
-    let engine =
-        TranslationEngine::new(base_config(vec![b_cfg]), Arc::new(NoopStore)).expect("engine");
+    let engine = TranslationEngine::new(base_config(vec![b_cfg]), Arc::new(NoopStore));
     let res = engine
         .translate_batch(
             BatchTranslateRequest {
@@ -5195,8 +5133,7 @@ async fn test_update_config_concurrency_change_rebuilds_rate_limiter_and_glossar
     let engine = TranslationEngine::new(
         base_config(vec![cfg.clone()]),
         Arc::<InMemoryTestStore>::clone(&store),
-    )
-    .expect("engine");
+    );
 
     // Raise max_concurrency to 3 via update_config; limiter rebuilds without resetting circuit.
     cfg.rate_limit = Some(RateLimitConfig {
@@ -5211,7 +5148,7 @@ async fn test_update_config_concurrency_change_rebuilds_rate_limiter_and_glossar
         do_not_translate: vec!["Widget".to_owned()],
         terms: BTreeMap::new(),
     };
-    let resets = engine.update_config(updated).expect("update_config");
+    let resets = engine.update_config(updated);
     assert_eq!(resets, Vec::<String>::new());
 
     let (r1, r2, r3) = tokio::join!(
@@ -5261,7 +5198,7 @@ async fn test_update_config_concurrency_change_rebuilds_rate_limiter_and_glossar
         do_not_translate: Vec::new(),
         terms: BTreeMap::new(),
     };
-    engine.update_config(g_changed).expect("glossary update");
+    engine.update_config(g_changed);
     let fresh = translate_single(
         &engine,
         "first unique",
@@ -5403,8 +5340,7 @@ async fn test_openai_end_to_end_prose_fenced_placeholder_restore_and_401_trip() 
         )]),
         Arc::new(NoopStore),
         Arc::new(MockClock::new()),
-    )
-    .expect("engine");
+    );
 
     let item = translate_single(
         &engine,

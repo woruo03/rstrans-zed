@@ -361,7 +361,7 @@ cargo fmt --check
 cargo check --workspace
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-# Run all workspace unit, CLI, and end-to-end tests (781 tests)
+# Run all workspace unit, CLI, and end-to-end tests (794 tests)
 cargo test --workspace
 
 # Generate workspace documentation without warnings

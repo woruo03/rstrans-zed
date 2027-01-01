@@ -412,6 +412,36 @@ pub(crate) fn contains_term(haystack: &str, term: &str) -> bool {
     find_term_span(haystack, term, 0).is_some()
 }
 
+#[derive(Clone, Copy)]
+struct AsciiEdgeChecks {
+    left: bool,
+    right: bool,
+}
+
+impl AsciiEdgeChecks {
+    fn for_term(term: &str) -> Self {
+        let bytes = term.as_bytes();
+        Self {
+            left: bytes.first().is_some_and(|&b| is_word_byte(b)),
+            right: bytes.last().is_some_and(|&b| is_word_byte(b)),
+        }
+    }
+
+    fn matches(self, haystack: &str, start: usize, end: usize) -> bool {
+        let left_ok = !self.left
+            || haystack[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_');
+        let right_ok = !self.right
+            || haystack[end..]
+                .chars()
+                .next()
+                .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_');
+        left_ok && right_ok
+    }
+}
+
 /// Find the first byte range `(start, end)` of `term` in `haystack[from..]`,
 /// matching case-insensitively (both ASCII and Unicode) and honoring word boundaries.
 pub(crate) fn find_term_span(haystack: &str, term: &str, from: usize) -> Option<(usize, usize)> {
@@ -420,6 +450,7 @@ pub(crate) fn find_term_span(haystack: &str, term: &str, from: usize) -> Option<
     }
 
     let hay_slice = haystack.get(from..)?;
+    let edges = AsciiEdgeChecks::for_term(term);
 
     if term.is_ascii() {
         let term_bytes = term.as_bytes();
@@ -427,8 +458,6 @@ pub(crate) fn find_term_span(haystack: &str, term: &str, from: usize) -> Option<
         if term_bytes.len() > hay_bytes.len() {
             return None;
         }
-        let check_left = is_word_byte(term_bytes[0]);
-        let check_right = is_word_byte(term_bytes[term_bytes.len() - 1]);
 
         let mut idx = 0;
         while idx + term_bytes.len() <= hay_bytes.len() {
@@ -436,17 +465,7 @@ pub(crate) fn find_term_span(haystack: &str, term: &str, from: usize) -> Option<
             if window.eq_ignore_ascii_case(term_bytes) {
                 let abs_start = from + idx;
                 let abs_end = abs_start + term_bytes.len();
-                let left_ok = !check_left
-                    || haystack[..abs_start]
-                        .chars()
-                        .next_back()
-                        .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_');
-                let right_ok = !check_right
-                    || haystack[abs_end..]
-                        .chars()
-                        .next()
-                        .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_');
-                if left_ok && right_ok {
+                if edges.matches(haystack, abs_start, abs_end) {
                     return Some((abs_start, abs_end));
                 }
             }
@@ -454,19 +473,25 @@ pub(crate) fn find_term_span(haystack: &str, term: &str, from: usize) -> Option<
         }
         None
     } else {
-        // Unicode case-insensitive substring match preserving exact byte offsets in `haystack`.
-        find_unicode_case_insensitive(hay_slice, term).map(|(s, e)| (from + s, from + e))
+        // Unicode case-insensitive match preserving exact byte offsets and ASCII edge boundaries.
+        find_unicode_case_insensitive(haystack, from, term, edges)
     }
 }
 
-fn find_unicode_case_insensitive(haystack: &str, needle: &str) -> Option<(usize, usize)> {
+fn find_unicode_case_insensitive(
+    haystack: &str,
+    from: usize,
+    needle: &str,
+    edges: AsciiEdgeChecks,
+) -> Option<(usize, usize)> {
     let needle_lower: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
     if needle_lower.is_empty() {
         return None;
     }
 
-    for (start_byte, _) in haystack.char_indices() {
-        let mut hay_chars = haystack[start_byte..].char_indices();
+    let hay_slice = haystack.get(from..)?;
+    for (rel_start, _) in hay_slice.char_indices() {
+        let mut hay_chars = hay_slice[rel_start..].char_indices();
         let mut matched_len = 0usize;
         let mut needle_pos = 0usize;
         let mut matched_ok = true;
@@ -493,7 +518,11 @@ fn find_unicode_case_insensitive(haystack: &str, needle: &str) -> Option<(usize,
         }
 
         if matched_ok && needle_pos == needle_lower.len() {
-            return Some((start_byte, start_byte + matched_len));
+            let abs_start = from + rel_start;
+            let abs_end = abs_start + matched_len;
+            if edges.matches(haystack, abs_start, abs_end) {
+                return Some((abs_start, abs_end));
+            }
         }
     }
     None
@@ -656,7 +685,7 @@ mod tests {
             "adding a dnt term must change the glossary cache hash"
         );
         assert_eq!(
-            find_unicode_case_insensitive("éİ", "éi"),
+            find_term_span("éİ", "éi", 0),
             None,
             "partial multi-char lowercase expansion must not return truncated prefix match"
         );
@@ -901,6 +930,43 @@ mod tests {
         assert_eq!(found, vec!["Alpha"]);
         assert!(contains_term("use alpha here", "ALPHA"));
         assert!(!contains_term("use alpha_beta here", "alpha"));
+    }
+
+    #[test]
+    fn find_term_span_enforces_ascii_word_boundaries_for_unicode_terms() {
+        assert_eq!(
+            find_term_span("McCafé", "Café", 0),
+            None,
+            "left ASCII edge of Café must reject embedded McCafé"
+        );
+        assert_eq!(
+            find_term_span("übers", "über", 0),
+            None,
+            "right ASCII edge of über must reject embedded übers"
+        );
+        assert_eq!(
+            find_term_span("unnaïve naïves", "naïve", 0),
+            None,
+            "both ASCII edges of naïve must reject embedded words"
+        );
+
+        let mixed = "McCafé Café übers über";
+        let cafe = find_term_span(mixed, "café", 0).expect("standalone Café after McCafé");
+        assert_eq!(&mixed[cafe.0..cafe.1], "Café");
+        assert_eq!(cafe.0, "McCafé ".len());
+
+        let uber = find_term_span(mixed, "ÜBER", 0).expect("standalone über after übers");
+        assert_eq!(&mixed[uber.0..uber.1], "über");
+
+        // CJK neighbors are non-ASCII and must still match; non-zero `from` inside ASCII word must reject.
+        let cjk = "启动Café服务";
+        let cjk_span = find_term_span(cjk, "café", 0).expect("CJK-adjacent Café");
+        assert_eq!(&cjk[cjk_span.0..cjk_span.1], "Café");
+        assert_eq!(
+            find_term_span("McCafé", "Café", 2),
+            None,
+            "non-zero `from` immediately after ASCII word char must still reject left edge"
+        );
     }
 
     #[test]

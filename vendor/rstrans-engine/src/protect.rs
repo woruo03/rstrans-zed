@@ -201,18 +201,14 @@ fn encode_html_fragment_into(raw: &str, out: &mut String) {
     encode_escaped_html_newlines_into(&escaped, out);
 }
 
-fn encode_escaped_html_newlines_into(escaped: &str, out: &mut String) {
-    if !escaped.contains(['\n', '\r']) {
-        out.push_str(escaped);
-        return;
-    }
-    let bytes = escaped.as_bytes();
+fn replace_eols_into(input: &str, replacement: &str, out: &mut String) {
+    let bytes = input.as_bytes();
     let mut start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'\r' {
-            out.push_str(&escaped[start..i]);
-            out.push_str("<br>");
+            out.push_str(&input[start..i]);
+            out.push_str(replacement);
             i += if bytes.get(i + 1) == Some(&b'\n') {
                 2
             } else {
@@ -220,17 +216,25 @@ fn encode_escaped_html_newlines_into(escaped: &str, out: &mut String) {
             };
             start = i;
         } else if bytes[i] == b'\n' {
-            out.push_str(&escaped[start..i]);
-            out.push_str("<br>");
+            out.push_str(&input[start..i]);
+            out.push_str(replacement);
             i += 1;
             start = i;
         } else {
             i += 1;
         }
     }
-    if start < escaped.len() {
-        out.push_str(&escaped[start..]);
+    if start < input.len() {
+        out.push_str(&input[start..]);
     }
+}
+
+fn encode_escaped_html_newlines_into(escaped: &str, out: &mut String) {
+    if !escaped.contains(['\n', '\r']) {
+        out.push_str(escaped);
+        return;
+    }
+    replace_eols_into(escaped, "<br>", out);
 }
 
 #[cfg(test)]
@@ -249,26 +253,7 @@ fn normalize_eols_to_lf(s: &str) -> Cow<'_, str> {
         return Cow::Borrowed(s);
     }
     let mut out = String::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' {
-            out.push_str(&s[start..i]);
-            out.push('\n');
-            i += if bytes.get(i + 1) == Some(&b'\n') {
-                2
-            } else {
-                1
-            };
-            start = i;
-        } else {
-            i += 1;
-        }
-    }
-    if start < s.len() {
-        out.push_str(&s[start..]);
-    }
+    replace_eols_into(s, "\n", &mut out);
     Cow::Owned(out)
 }
 
@@ -313,20 +298,20 @@ fn restore_html_spans(protected: &ProtectedText, translated: &str) -> RestoreRes
 
     let mut missing_tokens = Vec::new();
     for ph in &protected.placeholders {
-        let rep_lf = normalize_eols_to_lf(&ph.replacement);
-        let orig_lf = normalize_eols_to_lf(&ph.original);
-        // Restore exact CR/CRLF line endings for protected spans whose source contained '\r'.
-        if ph.replacement.contains('\r')
-            && !text.contains(&ph.replacement)
-            && text.contains(rep_lf.as_ref())
-        {
-            text = text.replace(rep_lf.as_ref(), &ph.replacement);
+        if text.contains(&ph.replacement) {
+            continue;
         }
-        if !text.contains(&ph.replacement)
-            && !text.contains(&ph.original)
-            && !text.contains(rep_lf.as_ref())
-            && !text.contains(orig_lf.as_ref())
-        {
+        let rep_lf = normalize_eols_to_lf(&ph.replacement);
+        // Restore exact CR/CRLF line endings for protected spans whose source contained '\r'.
+        if ph.replacement.contains('\r') && text.contains(rep_lf.as_ref()) {
+            text = text.replace(rep_lf.as_ref(), &ph.replacement);
+            continue;
+        }
+        if text.contains(&ph.original) || text.contains(rep_lf.as_ref()) {
+            continue;
+        }
+        let orig_lf = normalize_eols_to_lf(&ph.original);
+        if !text.contains(orig_lf.as_ref()) {
             missing_tokens.push(ph.original.clone());
         }
     }

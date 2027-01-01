@@ -37,12 +37,12 @@ pub enum BrowseMode {
 
 impl BrowseMode {
     /// Whether `textDocument/inlayHint` should emit comment hints.
-    pub const fn inlay_hint_enabled(self) -> bool {
+    pub(crate) const fn inlay_hint_enabled(self) -> bool {
         matches!(self, Self::InlayHint | Self::Both)
     }
 
     /// Whether `textDocument/codeLens` should emit comment lenses.
-    pub const fn code_lens_enabled(self) -> bool {
+    pub(crate) const fn code_lens_enabled(self) -> bool {
         matches!(self, Self::CodeLens | Self::Both)
     }
 }
@@ -326,17 +326,22 @@ fn xdg_cache_home() -> Option<PathBuf> {
     xdg_dir_from(env::var_os("XDG_CACHE_HOME"), env::var_os("HOME"), ".cache")
 }
 
-fn fallback_cache_root() -> PathBuf {
-    let user = env::var("USER")
-        .or_else(|_| env::var("LOGNAME"))
-        .ok()
+fn fallback_cache_root_from(user_val: Option<&str>, logname_val: Option<&str>) -> PathBuf {
+    let user = user_val
+        .filter(|u| !u.is_empty())
+        .or_else(|| logname_val.filter(|u| !u.is_empty()))
         .filter(|u| {
-            !u.is_empty()
-                && u.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            u.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         })
-        .unwrap_or_else(|| "default".to_owned());
+        .unwrap_or("default");
     env::temp_dir().join(format!("rstrans-{user}"))
+}
+
+fn fallback_cache_root() -> PathBuf {
+    let user = env::var("USER").ok();
+    let logname = env::var("LOGNAME").ok();
+    fallback_cache_root_from(user.as_deref(), logname.as_deref())
 }
 
 /// Project-level standalone config path: `<workspace_root>/.zed/rstrans.json`.
@@ -395,19 +400,27 @@ impl ConfigPaths {
     }
 }
 
-fn read_standalone_file(path: &Path) -> Result<ZedConfig> {
+fn read_jsonc_file(path: &Path) -> Result<Value> {
     let raw =
         fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
-    let value = parse_jsonc(&raw).with_context(|| format!("failed to parse {}", path.display()))?;
+    parse_jsonc(&raw).with_context(|| format!("failed to parse {}", path.display()))
+}
+
+fn read_standalone_file(path: &Path) -> Result<ZedConfig> {
+    let value = read_jsonc_file(path)?;
     ZedConfig::from_json_value(value)
         .with_context(|| format!("invalid config in {}", path.display()))
 }
 
 fn read_zed_settings_section(path: &Path) -> Result<Option<Value>> {
-    let raw =
-        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
-    let root = parse_jsonc(&raw).with_context(|| format!("failed to parse {}", path.display()))?;
-    Ok(extract_zed_lsp_section(root))
+    Ok(extract_zed_lsp_section(read_jsonc_file(path)?))
+}
+
+fn read_optional_zed_section(path: Option<&Path>) -> Result<Option<(&Path, Value)>> {
+    match path {
+        Some(path) if path.is_file() => Ok(read_zed_settings_section(path)?.map(|val| (path, val))),
+        _ => Ok(None),
+    }
 }
 
 fn merge_json_values(base: &mut Value, overlay: Value) {
@@ -458,14 +471,8 @@ pub(crate) fn load_config_from_paths(paths: &ConfigPaths) -> Result<(ZedConfig, 
 }
 
 fn load_zed_settings_layers(paths: &ConfigPaths) -> Result<(ZedConfig, ConfigSource)> {
-    let global_layer = match paths.global_zed_settings.as_deref() {
-        Some(path) if path.is_file() => read_zed_settings_section(path)?.map(|val| (path, val)),
-        _ => None,
-    };
-    let project_layer = match paths.project_zed_settings.as_deref() {
-        Some(path) if path.is_file() => read_zed_settings_section(path)?.map(|val| (path, val)),
-        _ => None,
-    };
+    let global_layer = read_optional_zed_section(paths.global_zed_settings.as_deref())?;
+    let project_layer = read_optional_zed_section(paths.project_zed_settings.as_deref())?;
 
     match (global_layer, project_layer) {
         (Some((_, mut base)), Some((proj_path, overlay))) => {
@@ -524,7 +531,7 @@ fn load_validated_config_from_paths_or_default(
             let default_cfg = ZedConfig::default();
             let default_runtime = default_cfg
                 .to_runtime_config()
-                .unwrap_or_else(|_| RuntimeConfig::default());
+                .expect("built-in default ZedConfig must always validate");
             (default_cfg, default_runtime, ConfigSource::Default)
         }
     }
@@ -1894,6 +1901,41 @@ mod tests {
         assert_eq!(
             cfg_multi.languages.target, "es",
             "multi-key object must not unwrap inner rstrans key"
+        );
+    }
+
+    #[test]
+    fn fallback_cache_root_handles_empty_user_logname_and_unsafe_values() {
+        let tmp = env::temp_dir();
+        assert_eq!(
+            fallback_cache_root_from(Some("dev_1"), Some("alice")),
+            tmp.join("rstrans-dev_1"),
+            "valid USER wins over LOGNAME"
+        );
+        assert_eq!(
+            fallback_cache_root_from(Some(""), Some("alice")),
+            tmp.join("rstrans-alice"),
+            "empty USER must fall back to LOGNAME"
+        );
+        assert_eq!(
+            fallback_cache_root_from(None, Some("bob-2")),
+            tmp.join("rstrans-bob-2"),
+            "missing USER must fall back to LOGNAME"
+        );
+        assert_eq!(
+            fallback_cache_root_from(Some("../escape"), Some("alice")),
+            tmp.join("rstrans-default"),
+            "non-empty unsafe USER must fall back to default"
+        );
+        assert_eq!(
+            fallback_cache_root_from(Some(""), Some("../bad")),
+            tmp.join("rstrans-default"),
+            "empty USER with unsafe LOGNAME must fall back to default"
+        );
+        assert_eq!(
+            fallback_cache_root_from(None, None),
+            tmp.join("rstrans-default"),
+            "missing USER and LOGNAME must fall back to default"
         );
     }
 }

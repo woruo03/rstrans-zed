@@ -36,7 +36,8 @@ use crate::config::{
     load_config_from_paths, load_validated_config_or_default, resolve_for_lsp_update_with_paths,
 };
 use crate::doc::DocumentManager;
-use crate::features::code_lens::{SHOW_TRANSLATION_COMMAND, handle_code_lens};
+pub use crate::features::code_lens::SHOW_TRANSLATION_COMMAND;
+use crate::features::code_lens::handle_code_lens;
 use crate::features::format_markdown_hard_breaks;
 use crate::features::hover::handle_hover;
 use crate::features::inlay_hint::handle_inlay_hint;
@@ -81,6 +82,7 @@ pub struct ServerState {
     next_server_req_id: AtomicU64,
     inlay_hint_refresh_supported: AtomicBool,
     code_lens_refresh_supported: AtomicBool,
+    shutting_down: AtomicBool,
 }
 
 impl fmt::Debug for ServerState {
@@ -97,6 +99,7 @@ impl fmt::Debug for ServerState {
                 "code_lens_refresh_supported",
                 &self.code_lens_refresh_supported.load(Ordering::Relaxed),
             )
+            .field("shutting_down", &self.shutting_down.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
@@ -131,8 +134,8 @@ impl ServerState {
     /// via [`Self::new_with_workspace`] when loading project-level `.zed/` files.
     ///
     /// # Errors
-    /// Returns an error if `initial_config` fails validation, the translation cache cannot be
-    /// opened, or the translation engine fails to initialize.
+    /// Returns an error if `initial_config` fails validation or the translation cache cannot be
+    /// opened.
     pub fn new(cache_backend: CacheBackend, initial_config: ZedConfig) -> Result<Self> {
         Self::new_with_workspace(cache_backend, initial_config, None)
     }
@@ -144,11 +147,10 @@ impl ServerState {
         runtime_cfg: rstrans_protocol::config::RuntimeConfig,
         workspace_root: Option<PathBuf>,
         global_settings_policy: GlobalSettingsPolicy,
-    ) -> Result<Self> {
+    ) -> Self {
         let store = Arc::new(CacheStoreAdapter::new(cache.clone()));
-        let engine = TranslationEngine::new(runtime_cfg, store)
-            .map_err(|err| anyhow::anyhow!("failed to initialize translation engine: {err}"))?;
-        Ok(Self {
+        let engine = TranslationEngine::new(runtime_cfg, store);
+        Self {
             docs: DocumentManager::new(),
             engine,
             cache,
@@ -161,14 +163,15 @@ impl ServerState {
             next_server_req_id: AtomicU64::new(1),
             inlay_hint_refresh_supported: AtomicBool::new(true),
             code_lens_refresh_supported: AtomicBool::new(true),
-        })
+            shutting_down: AtomicBool::new(false),
+        }
     }
 
     /// Construct server state with an explicit cache backend, initial config, and workspace root.
     ///
     /// # Errors
-    /// Returns an error if `initial_config` fails validation, the translation cache cannot be
-    /// opened, or the translation engine fails to initialize.
+    /// Returns an error if `initial_config` fails validation or the translation cache cannot be
+    /// opened.
     pub fn new_with_workspace(
         cache_backend: CacheBackend,
         initial_config: ZedConfig,
@@ -181,14 +184,14 @@ impl ServerState {
         };
         let cache = TranslationCache::open(cache_backend, runtime_cfg.cache.clone())
             .map_err(|err| anyhow::anyhow!("failed to open translation cache: {err}"))?;
-        Self::from_parts(
+        Ok(Self::from_parts(
             cache,
             cache_db_path,
             initial_config,
             runtime_cfg,
             workspace_root,
             GlobalSettingsPolicy::Exclude,
-        )
+        ))
     }
 
     fn from_shared_cache(
@@ -197,7 +200,7 @@ impl ServerState {
         initial_config: ZedConfig,
         runtime_cfg: rstrans_protocol::config::RuntimeConfig,
         workspace_root: Option<PathBuf>,
-    ) -> Result<Self> {
+    ) -> Self {
         Self::from_parts(
             cache,
             cache_db_path,
@@ -247,9 +250,7 @@ impl ServerState {
     fn apply_config(&self, next: ZedConfig) -> Result<()> {
         let runtime_cfg = next.to_runtime_config()?;
         let next_cache_cfg = runtime_cfg.cache.clone();
-        self.engine
-            .update_config(runtime_cfg)
-            .map_err(|err| anyhow::anyhow!("failed to hot-reload engine config: {err}"))?;
+        let _ = self.engine.update_config(runtime_cfg);
         self.cache.update_config_now(next_cache_cfg);
         let next_mode = merge_line_comments_mode(&next);
         let next_max_bytes = next.extract.max_file_size_bytes;
@@ -315,7 +316,7 @@ pub fn run_stdio() -> Result<()> {
         cfg,
         runtime_cfg,
         std::env::current_dir().ok(),
-    )?);
+    ));
     let rt = Runtime::new().context("failed to start tokio runtime")?;
 
     let loop_res = run_connection(&connection, &state, &rt);
@@ -355,20 +356,18 @@ pub fn run_connection(
     let opts = init_params_val
         .get_mut("initializationOptions")
         .map_or(Value::Null, Value::take);
-    match resolve_for_lsp_update_with_paths(&paths, opts) {
-        Ok((resolved, source)) if source != ConfigSource::Default || reset_on_switch => {
-            if let Err(err) = state.apply_config(resolved) {
-                tracing::warn!(error = %err, "ignoring invalid initialize config");
-                if reset_on_switch {
-                    let _ = state.apply_config(ZedConfig::default());
-                }
-            } else {
-                tracing::info!(%source, "resolved rstrans-lsp config on initialize");
-            }
+    match resolve_for_lsp_update_with_paths(&paths, opts).and_then(|(resolved, source)| {
+        if source != ConfigSource::Default || reset_on_switch {
+            state.apply_config(resolved)?;
+            Ok(Some(source))
+        } else {
+            Ok(None)
         }
-        Ok(_) => {}
+    }) {
+        Ok(Some(source)) => tracing::info!(%source, "resolved rstrans-lsp config on initialize"),
+        Ok(None) => {}
         Err(err) => {
-            tracing::warn!(error = %err, "failed to resolve config on initialize");
+            tracing::warn!(error = %err, "failed to apply initialize config");
             if reset_on_switch {
                 let _ = state.apply_config(ZedConfig::default());
             }
@@ -398,6 +397,7 @@ pub fn run_connection(
         Ok(())
     })();
 
+    state.shutting_down.store(true, Ordering::Release);
     state.in_flight.retain(|_, (_, token)| {
         token.cancel();
         false
@@ -510,6 +510,26 @@ fn handle_notification(notif: Notification, state: &Arc<ServerState>, connection
     }
 }
 
+fn parse_request_params<P: DeserializeOwned>(
+    id: &RequestId,
+    method: &'static str,
+    raw: Value,
+    connection: &Connection,
+) -> Option<P> {
+    match serde_json::from_value(raw) {
+        Ok(params) => Some(params),
+        Err(err) => {
+            tracing::warn!(method, error = %err, "invalid LSP request params");
+            let _ = connection.sender.send(Message::Response(err_response(
+                id.clone(),
+                lsp_server::ErrorCode::InvalidParams,
+                format!("invalid params for {method}: {err}"),
+            )));
+            None
+        }
+    }
+}
+
 fn spawn_cancellable_request<P, R, F, Fut>(
     id: RequestId,
     method: &'static str,
@@ -524,19 +544,10 @@ fn spawn_cancellable_request<P, R, F, Fut>(
     F: FnOnce(P, Arc<ServerState>, Arc<ZedConfig>, CancellationToken) -> Fut + Send + 'static,
     Fut: Future<Output = R> + Send + 'static,
 {
-    let sender = connection.sender.clone();
-    let params = match serde_json::from_value::<P>(raw_params) {
-        Ok(params) => params,
-        Err(err) => {
-            tracing::warn!(method, error = %err, "invalid LSP request params");
-            let _ = sender.send(Message::Response(err_response(
-                id,
-                lsp_server::ErrorCode::InvalidParams,
-                format!("invalid params for {method}: {err}"),
-            )));
-            return;
-        }
+    let Some(params) = parse_request_params::<P>(&id, method, raw_params, connection) else {
+        return;
     };
+    let sender = connection.sender.clone();
     let seq = state.next_in_flight_seq.fetch_add(1, Ordering::Relaxed);
     let cancel = CancellationToken::new();
     if let Some((_, prev_token)) = state.in_flight.insert(id.clone(), (seq, cancel.clone())) {
@@ -547,6 +558,9 @@ fn spawn_cancellable_request<P, R, F, Fut>(
         let cfg = state.current_config();
         let res = handler(params, Arc::clone(&state), cfg, cancel.clone()).await;
         state.in_flight.remove_if(&id, |_, (s, _)| *s == seq);
+        if state.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
         let resp = if cancel.is_cancelled() {
             err_response(
                 id,
@@ -605,18 +619,15 @@ fn dispatch_request(req: Request, state: &Arc<ServerState>, connection: &Connect
             );
         }
         CodeLensResolve::METHOD => {
-            let resp = match serde_json::from_value::<lsp_types::CodeLens>(params) {
-                Ok(lens) => Response::new_ok(id, serde_json::to_value(lens).unwrap_or(Value::Null)),
-                Err(err) => {
-                    tracing::warn!(method = CodeLensResolve::METHOD, error = %err, "invalid LSP request params");
-                    err_response(
-                        id,
-                        lsp_server::ErrorCode::InvalidParams,
-                        format!("invalid params for {}: {err}", CodeLensResolve::METHOD),
-                    )
-                }
-            };
-            let _ = connection.sender.send(Message::Response(resp));
+            if let Some(lens) = parse_request_params::<lsp_types::CodeLens>(
+                &id,
+                CodeLensResolve::METHOD,
+                params,
+                connection,
+            ) {
+                let resp = Response::new_ok(id, serde_json::to_value(lens).unwrap_or(Value::Null));
+                let _ = connection.sender.send(Message::Response(resp));
+            }
         }
         ExecuteCommand::METHOD => {
             handle_execute_command(params, id, state, connection, rt);
@@ -631,14 +642,21 @@ fn dispatch_request(req: Request, state: &Arc<ServerState>, connection: &Connect
     }
 }
 
-fn show_message_notification(typ: MessageType, message: String) -> Option<Message> {
-    let params = ShowMessageParams { typ, message };
-    serde_json::to_value(params).ok().map(|val| {
-        Message::Notification(Notification {
+fn send_show_message<E>(
+    send: impl FnOnce(Message) -> std::result::Result<(), E>,
+    typ: MessageType,
+    message: impl Into<String>,
+) {
+    let params = ShowMessageParams {
+        typ,
+        message: message.into(),
+    };
+    if let Ok(val) = serde_json::to_value(params) {
+        let _ = send(Message::Notification(Notification {
             method: ShowMessage::METHOD.to_owned(),
             params: val,
-        })
-    })
+        }));
+    }
 }
 
 fn handle_execute_command(
@@ -648,17 +666,13 @@ fn handle_execute_command(
     connection: &Connection,
     rt: &Runtime,
 ) {
-    let params = match serde_json::from_value::<lsp_types::ExecuteCommandParams>(raw_params) {
-        Ok(params) => params,
-        Err(err) => {
-            tracing::warn!(error = %err, "invalid workspace/executeCommand params");
-            let _ = connection.sender.send(Message::Response(err_response(
-                id,
-                lsp_server::ErrorCode::InvalidParams,
-                format!("invalid params for workspace/executeCommand: {err}"),
-            )));
-            return;
-        }
+    let Some(params) = parse_request_params::<lsp_types::ExecuteCommandParams>(
+        &id,
+        ExecuteCommand::METHOD,
+        raw_params,
+        connection,
+    ) else {
+        return;
     };
 
     match params.command.as_str() {
@@ -735,28 +749,30 @@ fn exec_clear_cache(
     let sender = connection.sender.clone();
     let state = Arc::clone(state);
     rt.spawn(async move {
-        let resp = match state.cache.clear().await {
+        let result = state.cache.clear().await;
+        if state.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let resp = match result {
             Ok(()) => {
                 tracing::info!("cleared translation cache via rstrans.clearCache");
                 for msg in workspace_refresh_messages(&state) {
                     let _ = sender.send(msg);
                 }
-                if let Some(msg) = show_message_notification(
+                send_show_message(
+                    |msg| sender.send(msg),
                     MessageType::INFO,
-                    "RsTrans: cleared translation cache (memory + SQLite).".to_owned(),
-                ) {
-                    let _ = sender.send(msg);
-                }
+                    "RsTrans: cleared translation cache (memory + SQLite).",
+                );
                 Response::new_ok(id, json!({ "cleared": true }))
             }
             Err(err) => {
                 tracing::warn!(error = %err, "failed to clear translation cache");
-                if let Some(msg) = show_message_notification(
+                send_show_message(
+                    |msg| sender.send(msg),
                     MessageType::ERROR,
                     format!("RsTrans: failed to clear cache: {err}"),
-                ) {
-                    let _ = sender.send(msg);
-                }
+                );
                 err_response(id, lsp_server::ErrorCode::InternalError, err.to_string())
             }
         };
@@ -771,30 +787,31 @@ fn exec_cache_stats(
     rt: &Runtime,
 ) {
     let sender = connection.sender.clone();
-    let cache = state.cache.clone();
+    let state = Arc::clone(state);
     let db_label = state
         .cache_db_path
         .as_ref()
         .map_or_else(|| "in-memory".to_owned(), |p| p.display().to_string());
     rt.spawn(async move {
-        let resp = match cache.stats().await {
+        let result = state.cache.stats().await;
+        if state.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let resp = match result {
             Ok(report) => {
                 let text = format!(
                     "RsTrans cache: memory={} disk={} hits={} misses={} db={db_label}",
                     report.memory_entries, report.disk_entries, report.hits, report.misses,
                 );
-                if let Some(msg) = show_message_notification(MessageType::INFO, text) {
-                    let _ = sender.send(msg);
-                }
+                send_show_message(|msg| sender.send(msg), MessageType::INFO, text);
                 Response::new_ok(id, serde_json::to_value(report).unwrap_or(Value::Null))
             }
             Err(err) => {
-                if let Some(msg) = show_message_notification(
+                send_show_message(
+                    |msg| sender.send(msg),
                     MessageType::ERROR,
                     format!("RsTrans: failed to read cache stats: {err}"),
-                ) {
-                    let _ = sender.send(msg);
-                }
+                );
                 err_response(id, lsp_server::ErrorCode::InternalError, err.to_string())
             }
         };
@@ -812,21 +829,19 @@ fn exec_reload_config(id: RequestId, state: &Arc<ServerState>, connection: &Conn
             for msg in workspace_refresh_messages(state) {
                 let _ = connection.sender.send(msg);
             }
-            if let Some(msg) = show_message_notification(
+            send_show_message(
+                |msg| connection.sender.send(msg),
                 MessageType::INFO,
                 format!("RsTrans: reloaded config from {source}."),
-            ) {
-                let _ = connection.sender.send(msg);
-            }
+            );
             Response::new_ok(id, json!({ "reloaded": true }))
         }
         Err(err) => {
-            if let Some(msg) = show_message_notification(
+            send_show_message(
+                |msg| connection.sender.send(msg),
                 MessageType::ERROR,
                 format!("RsTrans: failed to reload config: {err}"),
-            ) {
-                let _ = connection.sender.send(msg);
-            }
+            );
             err_response(id, lsp_server::ErrorCode::InternalError, err.to_string())
         }
     };
@@ -1238,8 +1253,7 @@ mod tests {
         let rt_cfg = cfg.to_runtime_config().expect("runtime cfg");
         let cache =
             TranslationCache::open(CacheBackend::InMemory, rt_cfg.cache.clone()).expect("cache");
-        let shared =
-            ServerState::from_shared_cache(cache, None, cfg, rt_cfg, None).expect("shared state");
+        let shared = ServerState::from_shared_cache(cache, None, cfg, rt_cfg, None);
         assert_eq!(
             shared.config_paths(Some(ws)).global_zed_settings,
             ConfigPaths::discover(Some(ws)).global_zed_settings,
@@ -1393,9 +1407,9 @@ mod tests {
 
     #[test]
     fn malformed_notifications_and_client_responses_do_not_disrupt_session() {
-        let state = Arc::new(
-            ServerState::new(CacheBackend::InMemory, ZedConfig::default()).expect("state"),
-        );
+        let mut cfg = ZedConfig::default();
+        cfg.browse.mode = crate::config::BrowseMode::Off;
+        let state = Arc::new(ServerState::new(CacheBackend::InMemory, cfg).expect("state"));
         let mut harness = MemServerHarness::start(Arc::clone(&state));
         harness.initialize(json!({ "capabilities": {} }));
 
@@ -1946,5 +1960,75 @@ mod tests {
             crate::config::BrowseMode::InlayHint
         );
         assert_eq!(state2.current_config().languages.target, "fr");
+    }
+
+    #[test]
+    fn in_flight_request_cancelled_on_shutdown_emits_no_post_exit_response() {
+        let rt = Runtime::new().expect("tokio runtime");
+        let mock = rt.block_on(async {
+            let srv = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path("/v1/chat/completions"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_delay(std::time::Duration::from_millis(500))
+                        .set_body_json(json!({
+                            "choices": [{ "message": { "content": "关闭取消译文" } }]
+                        })),
+                )
+                .mount(&srv)
+                .await;
+            srv
+        });
+
+        let cfg = crate::test_support::mock_openai_config(format!("{}/v1", mock.uri()));
+        let state = Arc::new(ServerState::new(CacheBackend::InMemory, cfg).expect("state"));
+        let mut harness = MemServerHarness::start(Arc::clone(&state));
+        harness.initialize(json!({ "capabilities": {} }));
+
+        let uri = "file:///tmp/shutdown_inflight.rs";
+        harness.notify(
+            DidOpenTextDocument::METHOD,
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "rust",
+                    "version": 1,
+                    "text": "// Slow comment cancelled by shutdown\n"
+                }
+            }),
+        );
+
+        let _hover_id = harness.send_req(
+            HoverRequest::METHOD,
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": 0, "character": 5 }
+            }),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while state.in_flight.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            state.in_flight.len(),
+            1,
+            "hover request must be in flight before shutdown"
+        );
+
+        let shutdown_resp = harness.req("shutdown", Value::Null);
+        assert!(shutdown_resp.error.is_none());
+        harness.notify("exit", Value::Null);
+        harness
+            .handle
+            .take()
+            .expect("server thread handle")
+            .join()
+            .expect("server thread joined cleanly");
+
+        assert!(
+            harness.conn.receiver.try_recv().is_err(),
+            "in-flight request cancelled on shutdown must not emit any post-exit response"
+        );
     }
 }

@@ -15,9 +15,9 @@ use lsp_types::{
 };
 use rstrans_cache::CacheBackend;
 use rstrans_lsp::config::{BrowseMode, ZedConfig};
-use rstrans_lsp::features::code_lens::SHOW_TRANSLATION_COMMAND;
 use rstrans_lsp::server::{
-    CACHE_STATS_COMMAND, CLEAR_CACHE_COMMAND, RELOAD_CONFIG_COMMAND, ServerState,
+    CACHE_STATS_COMMAND, CLEAR_CACHE_COMMAND, RELOAD_CONFIG_COMMAND, SHOW_TRANSLATION_COMMAND,
+    ServerState,
 };
 use serde_json::{Value, json};
 use wiremock::MockServer;
@@ -743,46 +743,10 @@ fn standalone_lsp_e2e_merge_comments_and_code_lens_position_hot_reload() {
 
 #[test]
 fn standalone_lsp_e2e_direct_exit_without_shutdown_terminates_cleanly() {
-    let (client_conn, server_conn) = lsp_server::Connection::memory();
-    let state =
-        Arc::new(ServerState::new(CacheBackend::InMemory, ZedConfig::default()).expect("state"));
-    let handle = std::thread::spawn(move || {
-        let rt = tokio::runtime::Runtime::new().expect("rt");
-        rstrans_lsp::server::run_connection(&server_conn, &state, &rt).expect("run_connection");
-    });
-
-    client_conn
-        .sender
-        .send(Message::Request(lsp_server::Request::new(
-            lsp_server::RequestId::from(1),
-            "initialize".to_owned(),
-            json!({ "capabilities": {} }),
-        )))
-        .expect("send init");
-    let init_msg = client_conn
-        .receiver
-        .recv_timeout(Duration::from_secs(3))
-        .expect("recv init");
-    assert!(matches!(init_msg, Message::Response(r) if r.error.is_none()));
-
-    client_conn
-        .sender
-        .send(Message::Notification(lsp_server::Notification::new(
-            "initialized".to_owned(),
-            json!({}),
-        )))
-        .expect("send initialized");
-    client_conn
-        .sender
-        .send(Message::Notification(lsp_server::Notification::new(
-            "exit".to_owned(),
-            Value::Null,
-        )))
-        .expect("send direct exit");
-
-    handle
-        .join()
-        .expect("server thread must exit cleanly on direct exit");
+    let mut client = TestLspClient::start_with_config(CacheBackend::InMemory, ZedConfig::default());
+    let init_resp = client.initialize(json!({ "capabilities": {} }));
+    assert!(init_resp.error.is_none());
+    client.direct_exit();
 }
 
 #[test]
@@ -1179,67 +1143,24 @@ fn standalone_lsp_e2e_duplicate_request_id_cancels_earlier_flight() {
     });
 
     let cfg = mock_openai_config(format!("{}/v1", mock_server.uri()));
-    let state = Arc::new(ServerState::new(CacheBackend::InMemory, cfg).expect("state"));
-    let (client_conn, server_conn) = lsp_server::Connection::memory();
-    let handle = std::thread::spawn(move || {
-        let srv_rt = tokio::runtime::Runtime::new().expect("srv_rt");
-        rstrans_lsp::server::run_connection(&server_conn, &state, &srv_rt).expect("run_connection");
-    });
-
-    let send_req = |id: i32, method: &str, params: Value| {
-        client_conn
-            .sender
-            .send(Message::Request(lsp_server::Request::new(
-                lsp_server::RequestId::from(id),
-                method.to_owned(),
-                params,
-            )))
-            .expect("send req");
-    };
-    send_req(1, "initialize", json!({ "capabilities": {} }));
-    let _ = client_conn
-        .receiver
-        .recv_timeout(Duration::from_secs(3))
-        .expect("init resp");
-    client_conn
-        .sender
-        .send(Message::Notification(lsp_server::Notification::new(
-            "initialized".to_owned(),
-            json!({}),
-        )))
-        .expect("initialized");
+    let mut client = TestLspClient::start_with_config(CacheBackend::InMemory, cfg);
+    let init_resp = client.initialize(json!({ "capabilities": {} }));
+    assert!(init_resp.error.is_none());
 
     let uri: Uri = "file:///tmp/dup_id.rs".parse().expect("uri");
-    client_conn
-        .sender
-        .send(Message::Notification(lsp_server::Notification::new(
-            "textDocument/didOpen".to_owned(),
-            json!({
-                "textDocument": {
-                    "uri": uri.as_str(),
-                    "languageId": "rust",
-                    "version": 1,
-                    "text": "// Duplicate id test comment\n"
-                }
-            }),
-        )))
-        .expect("didOpen");
+    client.open_rust(&uri, "// Duplicate id test comment\n");
 
     // Issue two hover requests with the exact same RequestId=99.
-    send_req(99, "textDocument/hover", hover_params(&uri, 0, 5));
+    let dup_id = client.send_request_with_id(99, "textDocument/hover", hover_params(&uri, 0, 5));
     std::thread::sleep(Duration::from_millis(20));
-    send_req(99, "textDocument/hover", hover_params(&uri, 0, 5));
+    let _ = client.send_request_with_id(99, "textDocument/hover", hover_params(&uri, 0, 5));
 
     let mut saw_canceled = false;
     let mut saw_ok = false;
     for _ in 0..2 {
-        match client_conn
-            .receiver
-            .recv_timeout(Duration::from_secs(3))
-            .expect("recv dup id resp")
-        {
+        match client.recv_timeout(Duration::from_secs(3)) {
             Message::Response(r) => {
-                assert_eq!(r.id, lsp_server::RequestId::from(99));
+                assert_eq!(r.id, dup_id);
                 if let Some(err) = r.error {
                     assert_eq!(err.code, -32800);
                     saw_canceled = true;
@@ -1261,17 +1182,5 @@ fn standalone_lsp_e2e_duplicate_request_id_cancels_earlier_flight() {
         "earlier duplicate id must cancel and newer must succeed"
     );
 
-    send_req(2, "shutdown", Value::Null);
-    let _ = client_conn
-        .receiver
-        .recv_timeout(Duration::from_secs(3))
-        .expect("shutdown resp");
-    client_conn
-        .sender
-        .send(Message::Notification(lsp_server::Notification::new(
-            "exit".to_owned(),
-            Value::Null,
-        )))
-        .expect("exit");
-    handle.join().expect("server thread join");
+    client.shutdown();
 }

@@ -2,6 +2,26 @@
 
 use std::borrow::Cow;
 
+/// Opaque 32-byte BLAKE3 digest hash of a normalized translation cache key.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CacheHash(blake3::Hash);
+
+impl CacheHash {
+    /// Encode this digest as a 64-character lowercase hexadecimal string for SQLite storage.
+    #[must_use]
+    pub(crate) fn to_hex(self) -> String {
+        self.0.to_hex().to_string()
+    }
+
+    /// Construct a deterministic [`CacheHash`] from raw bytes for unit tests.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn from_test_bytes(bytes: &[u8]) -> Self {
+        Self(blake3::hash(bytes))
+    }
+}
+
 /// Borrowed view of a cache key enabling zero-allocation BLAKE3 hashing and L1 lookups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CacheKeyRef<'a> {
@@ -56,13 +76,13 @@ impl<'a> CacheKeyRef<'a> {
         self
     }
 
-    /// Compute the stack-allocated BLAKE3 digest hash using length-prefixed field encoding.
+    /// Compute the opaque stack-allocated BLAKE3 digest hash using length-prefixed field encoding.
     ///
-    /// Callers can convert the returned [`crate::CacheHash`] with `.to_hex()` on the stack to
-    /// probe L1 without heap allocations. Language tags are streamed directly into the
+    /// The returned [`CacheHash`] can be stored in [`crate::CachePutOwned`] and is used directly
+    /// as the L1 cache key without heap allocations. Language tags are streamed directly into the
     /// hasher without allocating intermediate `String`s.
     #[must_use]
-    pub fn digest_hash(&self) -> crate::CacheHash {
+    pub fn digest_hash(&self) -> CacheHash {
         let normalized_text = normalize_text(self.text);
 
         let mut hasher = blake3::Hasher::new();
@@ -73,7 +93,7 @@ impl<'a> CacheKeyRef<'a> {
         update_len_prefixed(&mut hasher, self.mode);
         update_len_prefixed(&mut hasher, self.glossary_hash);
         update_len_prefixed(&mut hasher, &normalized_text);
-        hasher.finalize()
+        CacheHash(hasher.finalize())
     }
 }
 
@@ -143,7 +163,7 @@ impl CacheKey {
     }
 
     fn digest(&self) -> String {
-        self.as_ref_key().digest_hash().to_hex().to_string()
+        self.as_ref_key().digest_hash().to_hex()
     }
 }
 
@@ -351,7 +371,7 @@ mod tests {
         );
         assert_eq!(
             owned.digest(),
-            borrowed.digest_hash().to_hex().to_string(),
+            borrowed.digest_hash().to_hex(),
             "CacheKey and CacheKeyRef must produce identical hex digests"
         );
         assert_eq!(
@@ -403,7 +423,7 @@ mod tests {
     fn digest_handles_unicode_cjk_emoji_and_huge_inputs() {
         let all_empty = CacheKeyRef::new("", "", "", "", "").digest_hash();
         assert_eq!(
-            all_empty.to_hex().as_str().len(),
+            all_empty.to_hex().len(),
             64,
             "all-empty key still yields 64-hex BLAKE3 digest"
         );

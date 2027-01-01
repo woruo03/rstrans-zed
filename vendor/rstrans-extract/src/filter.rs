@@ -78,8 +78,17 @@ pub(crate) fn strip_string_quotes_for_language<'a>(raw: &'a str, language_id: &s
 fn strip_long_brackets(trimmed: &str) -> Option<&str> {
     let (open_len, eq_count) = crate::merge::match_long_bracket_open(trimmed)?;
     let after_open = trimmed.get(open_len..)?;
-    let close = crate::merge::format_long_bracket_close(eq_count);
-    after_open.strip_suffix(close.as_str())
+    let before_last = after_open.strip_suffix(']')?;
+    let eq_start = before_last.len().checked_sub(eq_count)?;
+    if !before_last
+        .as_bytes()
+        .get(eq_start..)?
+        .iter()
+        .all(|&b| b == b'=')
+    {
+        return None;
+    }
+    before_last.get(..eq_start)?.strip_suffix(']')
 }
 
 fn is_python_language(language_id: &str) -> bool {

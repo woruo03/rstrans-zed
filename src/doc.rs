@@ -129,7 +129,7 @@ impl DocumentManager {
 
     /// Retrieve the latest extracted [`DocumentSnapshot`] for `uri`.
     pub(crate) fn snapshot(&self, uri: &str) -> Option<DocumentSnapshot> {
-        self.store.get_snapshot(uri).ok()
+        self.store.snapshot(uri)
     }
 
     /// Re-extract all open documents when `merge_adjacent_line_comments` changes on config reload.

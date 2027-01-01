@@ -13,13 +13,15 @@ pub mod rate_limit;
 pub mod store;
 
 pub use circuit::{
-    AcquirePermit, CircuitBreaker, Clock, ProbeGuard, ProviderEnabled, SystemClock, Transition,
-    TripReason, parse_retry_after,
+    AcquirePermit, CircuitBreaker, Clock, ProbeGuard, ProviderEnabled, SystemClock, TripReason,
+    parse_retry_after,
 };
 pub use dedup::SingleFlight;
 pub use error::EngineError;
 pub use glossary::Glossary;
-pub use lang::{detect_language, is_target_language};
+#[cfg(feature = "test-util")]
+pub use lang::detect_language;
+pub use lang::is_target_language;
 pub use pipeline::{
     BatchTranslateItem, BatchTranslateRequest, BatchTranslateResult, PartialBatchOutcome,
     SkipTargetLang, TranslationEngine,

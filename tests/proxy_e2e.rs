@@ -170,7 +170,11 @@ async fn proxy_e2e_handles_string_rpc_ids_and_cancel_request() {
     harness.finish().await;
 }
 
-fn write_proxy_mode(cfg_file: &std::path::Path, mock_uri: &str, mode: &str) {
+fn write_proxy_config_file(
+    cfg_file: &std::path::Path,
+    mock_uri: &str,
+    proxy_section: &serde_json::Value,
+) {
     std::fs::write(
         cfg_file,
         serde_json::to_string(&json!({
@@ -182,11 +186,15 @@ fn write_proxy_mode(cfg_file: &std::path::Path, mock_uri: &str, mode: &str) {
                 "model": "test",
                 "apiKey": "k"
             }],
-            "proxy": { "hoverContentMode": mode }
+            "proxy": proxy_section,
         }))
         .expect("json"),
     )
     .expect("write cfg");
+}
+
+fn write_proxy_mode(cfg_file: &std::path::Path, mock_uri: &str, mode: &str) {
+    write_proxy_config_file(cfg_file, mock_uri, &json!({ "hoverContentMode": mode }));
 }
 
 #[tokio::test]
@@ -381,25 +389,14 @@ fn write_proxy_toggles(
     hover: ToggleState,
     diagnostics: ToggleState,
 ) {
-    std::fs::write(
+    write_proxy_config_file(
         cfg_file,
-        serde_json::to_string(&json!({
-            "providers": [{
-                "id": "mock",
-                "type": "openaiCompatible",
-                "enabled": true,
-                "baseUrl": format!("{mock_uri}/v1"),
-                "model": "test",
-                "apiKey": "k"
-            }],
-            "proxy": {
-                "translateHover": hover.as_flag(),
-                "translateDiagnostics": diagnostics.as_flag()
-            }
-        }))
-        .expect("json"),
-    )
-    .expect("write cfg");
+        mock_uri,
+        &json!({
+            "translateHover": hover.as_flag(),
+            "translateDiagnostics": diagnostics.as_flag()
+        }),
+    );
 }
 
 #[tokio::test]
@@ -882,14 +879,7 @@ async fn proxy_e2e_hot_reload_toggles_hover_and_diagnostics_mid_session() {
 
 #[tokio::test]
 async fn proxy_e2e_shutdown_exit_direct_exit_and_early_backend_eof() {
-    use rstrans_cache::{CacheBackend, TranslationCache};
-    use rstrans_engine::TranslationEngine;
-    use rstrans_lsp::proxy::intercept::ProxyInterceptor;
-    use rstrans_lsp::proxy::{read_lsp_frame, run_proxy_io, write_lsp_frame};
-    use rstrans_lsp::store::CacheStoreAdapter;
-    use std::sync::Arc;
     use std::time::Duration;
-    use tokio::io::{BufReader, duplex};
 
     // A: Clean shutdown + exit sequence.
     let mock_a = MockServer::start().await;
@@ -915,50 +905,23 @@ async fn proxy_e2e_shutdown_exit_direct_exit_and_early_backend_eof() {
     // C: Backend early EOF while client stdin remains open and a slow hover is in flight.
     let mock_c = MockServer::start().await;
     mount_openai_translation(&mock_c, "不应卡死", 500).await;
-    let cfg = mock_openai_config(format!("{}/v1", mock_c.uri()));
-    let rt_cfg = cfg.to_runtime_config().expect("rt");
-    let cache =
-        TranslationCache::open(CacheBackend::InMemory, rt_cfg.cache.clone()).expect("cache");
-    let engine =
-        TranslationEngine::new(rt_cfg, Arc::new(CacheStoreAdapter::new(cache))).expect("eng");
-    let interceptor = Arc::new(ProxyInterceptor::new(engine, cfg));
+    let mut harness_c = TestProxyHarness::spawn(mock_openai_config(format!("{}/v1", mock_c.uri())));
 
-    let (mut zed_w, proxy_in_r) = duplex(8192);
-    let (proxy_out_w, _zed_r) = duplex(8192);
-    let (proxy_to_srv_w, srv_in_r) = duplex(8192);
-    let (mut srv_w, proxy_from_srv_r) = duplex(8192);
-    let proxy_task = tokio::spawn(run_proxy_io(
-        proxy_in_r,
-        proxy_out_w,
-        proxy_to_srv_w,
-        proxy_from_srv_r,
-        interceptor,
-    ));
-
-    let h_req = br#"{"jsonrpc":"2.0","id":9,"method":"textDocument/hover","params":{}}"#;
-    write_lsp_frame(&mut zed_w, h_req).await.expect("zed write");
-    let mut srv_reader = BufReader::new(srv_in_r);
-    assert_eq!(
-        read_lsp_frame(&mut srv_reader)
-            .await
-            .expect("r")
-            .expect("f"),
-        h_req
-    );
-    let h_resp = br#"{"jsonrpc":"2.0","id":9,"result":{"contents":{"kind":"markdown","value":"Slow hover."}}}"#;
-    write_lsp_frame(&mut srv_w, h_resp)
-        .await
-        .expect("srv write");
+    let h_req = json!({ "jsonrpc": "2.0", "id": 9, "method": "textDocument/hover", "params": {} });
+    harness_c.send_from_zed(&h_req).await;
+    assert_eq!(harness_c.recv_at_server().await, h_req);
+    let h_resp = json!({
+        "jsonrpc": "2.0",
+        "id": 9,
+        "result": { "contents": { "kind": "markdown", "value": "Slow hover." } }
+    });
+    harness_c.send_from_server(&h_resp).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
-    // Backend abruptly exits (EOF) while zed_w is still held open!
-    drop(srv_w);
-
-    tokio::time::timeout(Duration::from_millis(400), proxy_task)
-        .await
-        .expect("proxy must terminate promptly on backend early EOF")
-        .expect("join ok")
-        .expect("proxy ok");
-    drop(zed_w);
+    // Backend abruptly exits (EOF) while client stdin remains held open!
+    harness_c.drop_server_writer();
+    harness_c
+        .wait_for_proxy_exit(Duration::from_millis(400))
+        .await;
 }
 
 #[tokio::test]

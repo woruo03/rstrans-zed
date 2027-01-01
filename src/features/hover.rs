@@ -75,9 +75,6 @@ pub(crate) async fn handle_hover(
                 return None;
             }
             let specs = build_line_specs(source_text, LineSplitMode::VerbatimLines, &mut texts);
-            if texts.is_empty() {
-                return None;
-            }
             (Cow::Borrowed(source_text), specs)
         }
     };
@@ -113,12 +110,12 @@ mod tests {
 
     use lsp_types::{Position, TextDocumentIdentifier, TextDocumentPositionParams, Uri};
     use rstrans_protocol::config::HoverDisplayMode;
-    use serde_json::json;
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
-    use crate::test_support::make_test_engine;
+    use crate::features::test_helpers::{
+        mock_chat_engine, mount_chat_429, mount_chat_status, open_test_doc, open_test_doc_version,
+        test_doc,
+    };
 
     fn hover_params(uri: &str, line: u32, character: u32) -> HoverParams {
         HoverParams {
@@ -132,76 +129,70 @@ mod tests {
         }
     }
 
+    fn hover_markdown(hover: Hover) -> MarkupContent {
+        match hover.contents {
+            HoverContents::Markup(mc) => mc,
+            _ => panic!("expected markdown hover"),
+        }
+    }
+
     #[tokio::test]
     async fn translates_comment_and_meaningful_string_while_ignoring_code_and_urls() {
-        let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "choices": [{ "message": { "content": "连接数据库失败" } }]
-            })))
-            .mount(&mock)
-            .await;
-
-        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
-        let docs = DocumentManager::new();
+        let (_mock, mut cfg, engine) = mock_chat_engine("连接数据库失败").await;
         let uri = "file:///tmp/hover.rs";
-        docs.open(
-            uri.to_owned(),
-            1,
-            "rust".to_owned(),
+        let docs = test_doc(
+            uri,
+            "rust",
             concat!(
                 "// Failed to connect to database\n",
                 "fn connect() {\n",
                 "    let msg = \"Failed to connect to database\";\n",
                 "    let url = \"https://example.com\";\n",
                 "}\n",
-            )
-            .to_owned(),
-            1_048_576,
-            rstrans_extract::MergeLineComments::Enabled,
+            ),
         );
 
         // 1. Ordinary code symbol returns None (never obstructs rust-analyzer).
-        let on_code = handle_hover(
-            &hover_params(uri, 1, 4),
-            &docs,
-            &engine,
-            &cfg,
-            CancellationToken::new(),
-        )
-        .await;
-        assert!(on_code.is_none());
+        assert!(
+            handle_hover(
+                &hover_params(uri, 1, 4),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .is_none()
+        );
 
         // 2. Non-meaningful URL string returns None when filter_trivial_strings is enabled.
-        let on_url = handle_hover(
-            &hover_params(uri, 3, 18),
-            &docs,
-            &engine,
-            &cfg,
-            CancellationToken::new(),
-        )
-        .await;
-        assert!(on_url.is_none());
+        assert!(
+            handle_hover(
+                &hover_params(uri, 3, 18),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .is_none()
+        );
 
         // 3. Meaningful string literal returns translated hover.
         cfg.hover.content_mode = HoverDisplayMode::AppendBelow;
-        let on_str = handle_hover(
-            &hover_params(uri, 2, 20),
-            &docs,
-            &engine,
-            &cfg,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("meaningful string hover");
-        match on_str.contents {
-            HoverContents::Markup(m) => {
-                assert!(m.value.contains("Failed to connect to database"));
-                assert!(m.value.contains("连接数据库失败"));
-            }
-            _ => panic!("expected markdown hover"),
-        }
+        let on_str = hover_markdown(
+            handle_hover(
+                &hover_params(uri, 2, 20),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("meaningful string hover"),
+        );
+        assert!(on_str.value.contains("Failed to connect to database"));
+        assert!(on_str.value.contains("连接数据库失败"));
 
         // 4. Respects translate_comments = false and hover.enabled = false.
         cfg.hover.translate_comments = false;
@@ -244,26 +235,9 @@ mod tests {
 
     #[tokio::test]
     async fn translates_trivial_string_when_filter_trivial_strings_disabled() {
-        let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "choices": [{ "message": { "content": "示例链接" } }]
-            })))
-            .mount(&mock)
-            .await;
-
-        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
-        let docs = DocumentManager::new();
+        let (_mock, mut cfg, engine) = mock_chat_engine("示例链接").await;
         let uri = "file:///tmp/trivial.rs";
-        docs.open(
-            uri.to_owned(),
-            1,
-            "rust".to_owned(),
-            "let url = \"https://example.com\";\n".to_owned(),
-            1_048_576,
-            rstrans_extract::MergeLineComments::Enabled,
-        );
+        let docs = test_doc(uri, "rust", "let url = \"https://example.com\";\n");
 
         assert!(
             handle_hover(
@@ -278,68 +252,49 @@ mod tests {
         );
 
         cfg.extract.filter_trivial_strings = false;
-        let hover = handle_hover(
-            &hover_params(uri, 0, 14),
-            &docs,
-            &engine,
-            &cfg,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("unfiltered trivial string should translate");
-        match hover.contents {
-            HoverContents::Markup(m) => assert_eq!(m.value, "示例链接"),
-            _ => panic!("expected markdown hover"),
-        }
+        let hover = hover_markdown(
+            handle_hover(
+                &hover_params(uri, 0, 14),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("unfiltered trivial string should translate"),
+        );
+        assert_eq!(hover.value, "示例链接");
     }
 
     #[tokio::test]
     async fn hover_preserves_multiline_doxygen_tags_and_line_breaks() {
-        let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "choices": [{
-                    "message": {
-                        "content": "[\"构造草图\", \"哈希函数数\", \"如果宽度或深度为零。\"]"
-                    }
-                }]
-            })))
-            .mount(&mock)
-            .await;
-
-        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        let (_mock, mut cfg, engine) =
+            mock_chat_engine("[\"构造草图\", \"哈希函数数\", \"如果宽度或深度为零。\"]").await;
         cfg.hover.enabled = true;
         cfg.hover.content_mode = HoverDisplayMode::Replace;
-        let docs = DocumentManager::new();
         let uri = "file:///tmp/hover_doxygen.cpp";
-        docs.open(
-            uri.to_owned(),
-            1,
-            "cpp".to_owned(),
+        let docs = test_doc(
+            uri,
+            "cpp",
             concat!(
                 "/** @brief Construct sketch\n",
                 " * @param depth Number of hash functions\n",
                 " * @throws std::invalid_argument if width or depth are zero.\n",
                 " */\n",
-            )
-            .to_owned(),
-            1_048_576,
-            rstrans_extract::MergeLineComments::Enabled,
+            ),
         );
 
-        let hovered = handle_hover(
-            &hover_params(uri, 1, 6),
-            &docs,
-            &engine,
-            &cfg,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("doxygen hover");
-        let HoverContents::Markup(mc) = hovered.contents else {
-            panic!("expected markup hover");
-        };
+        let mc = hover_markdown(
+            handle_hover(
+                &hover_params(uri, 1, 6),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("doxygen hover"),
+        );
         assert_eq!(
             mc.value,
             "@brief 构造草图  \n@param depth 哈希函数数  \n@throws std::invalid_argument 如果宽度或深度为零。"
@@ -348,89 +303,54 @@ mod tests {
 
     #[tokio::test]
     async fn hover_preserves_blank_paragraph_breaks_between_comment_paragraphs() {
-        let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "choices": [{
-                    "message": {
-                        "content": "[\"第一段。\", \"第二段。\"]"
-                    }
-                }]
-            })))
-            .mount(&mock)
-            .await;
-
-        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        let (_mock, mut cfg, engine) = mock_chat_engine("[\"第一段。\", \"第二段。\"]").await;
         cfg.hover.enabled = true;
         cfg.hover.content_mode = HoverDisplayMode::Replace;
-        let docs = DocumentManager::new();
         let uri = "file:///tmp/hover_para.rs";
-        docs.open(
-            uri.to_owned(),
-            1,
-            "rust".to_owned(),
-            "// First paragraph.\n//\n// Second paragraph.\n".to_owned(),
-            1_048_576,
-            rstrans_extract::MergeLineComments::Enabled,
+        let docs = test_doc(
+            uri,
+            "rust",
+            "// First paragraph.\n//\n// Second paragraph.\n",
         );
 
-        let hovered = handle_hover(
-            &hover_params(uri, 0, 5),
-            &docs,
-            &engine,
-            &cfg,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("paragraph hover");
-        let HoverContents::Markup(mc) = hovered.contents else {
-            panic!("expected markup hover");
-        };
+        let mc = hover_markdown(
+            handle_hover(
+                &hover_params(uri, 0, 5),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("paragraph hover"),
+        );
         assert_eq!(mc.value, "第一段。\n\n第二段。");
     }
 
     #[tokio::test]
     async fn hover_preserves_multiline_string_literal_breaks_and_at_tokens_verbatim() {
-        let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "choices": [{
-                    "message": {
-                        "content": "[\"第一行。\", \"@throw away 第二行\"]"
-                    }
-                }]
-            })))
-            .mount(&mock)
-            .await;
-
-        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        let (_mock, mut cfg, engine) =
+            mock_chat_engine("[\"第一行。\", \"@throw away 第二行\"]").await;
         cfg.hover.enabled = true;
         cfg.hover.content_mode = HoverDisplayMode::Replace;
-        let docs = DocumentManager::new();
         let uri = "file:///tmp/hover_multiline_str.rs";
-        docs.open(
-            uri.to_owned(),
-            1,
-            "rust".to_owned(),
-            "let msg = \"First line.\r\n@throw away second line\";\n".to_owned(),
-            1_048_576,
-            rstrans_extract::MergeLineComments::Enabled,
+        let docs = test_doc(
+            uri,
+            "rust",
+            "let msg = \"First line.\r\n@throw away second line\";\n",
         );
 
-        let hovered = handle_hover(
-            &hover_params(uri, 0, 14),
-            &docs,
-            &engine,
-            &cfg,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("multiline string hover");
-        let HoverContents::Markup(mc) = hovered.contents else {
-            panic!("expected markup hover");
-        };
+        let mc = hover_markdown(
+            handle_hover(
+                &hover_params(uri, 0, 14),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("multiline string hover"),
+        );
         assert_eq!(
             mc.value, "第一行。  \n@throw away 第二行",
             "string literal hover must preserve line breaks and keep @throw away verbatim"
@@ -439,56 +359,41 @@ mod tests {
 
     #[tokio::test]
     async fn hover_modes_prepend_replace_disabled_strings_and_provider_error() {
-        let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "choices": [{ "message": { "content": "前置译文" } }]
-            })))
-            .mount(&mock)
-            .await;
-
-        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        let (mock, mut cfg, engine) = mock_chat_engine("前置译文").await;
         cfg.hover.enabled = true;
-        let docs = DocumentManager::new();
         let uri = "file:///tmp/hover_modes.rs";
-        docs.open(
-            uri.to_owned(),
-            1,
-            "rust".to_owned(),
-            "// Original comment\nlet msg = \"Meaningful error text\";\n".to_owned(),
-            1_048_576,
-            rstrans_extract::MergeLineComments::Enabled,
+        let docs = test_doc(
+            uri,
+            "rust",
+            "// Original comment\nlet msg = \"Meaningful error text\";\n",
         );
 
         cfg.hover.content_mode = HoverDisplayMode::PrependAbove;
-        let p = handle_hover(
-            &hover_params(uri, 0, 5),
-            &docs,
-            &engine,
-            &cfg,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("prepend hover");
-        let HoverContents::Markup(mc) = p.contents else {
-            panic!("expected markup")
-        };
+        let mc = hover_markdown(
+            handle_hover(
+                &hover_params(uri, 0, 5),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("prepend hover"),
+        );
         assert!(mc.value.starts_with("前置译文") && mc.value.ends_with("Original comment"));
 
         cfg.hover.content_mode = HoverDisplayMode::Replace;
-        let r = handle_hover(
-            &hover_params(uri, 0, 5),
-            &docs,
-            &engine,
-            &cfg,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("replace hover");
-        let HoverContents::Markup(rc) = r.contents else {
-            panic!("expected markup")
-        };
+        let rc = hover_markdown(
+            handle_hover(
+                &hover_params(uri, 0, 5),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("replace hover"),
+        );
         assert_eq!(rc.value, "前置译文");
 
         cfg.hover.translate_strings = false;
@@ -498,7 +403,7 @@ mod tests {
                 &docs,
                 &engine,
                 &cfg,
-                CancellationToken::new()
+                CancellationToken::new(),
             )
             .await
             .is_none()
@@ -515,19 +420,13 @@ mod tests {
             .is_none()
         );
 
-        mock.reset().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(500))
-            .mount(&mock)
-            .await;
-        docs.open(
-            uri.to_owned(),
+        mount_chat_status(&mock, 500).await;
+        open_test_doc_version(
+            &docs,
+            uri,
             2,
-            "rust".to_owned(),
-            "// Brand new uncached failure comment\n".to_owned(),
-            1_048_576,
-            rstrans_extract::MergeLineComments::Enabled,
+            "rust",
+            "// Brand new uncached failure comment\n",
         );
         assert!(
             handle_hover(
@@ -535,7 +434,7 @@ mod tests {
                 &docs,
                 &engine,
                 &cfg,
-                CancellationToken::new()
+                CancellationToken::new(),
             )
             .await
             .is_none()
@@ -544,46 +443,30 @@ mod tests {
 
     #[tokio::test]
     async fn hover_string_literal_verbatim_lines_preserves_soft_newlines_doxygen_and_fences() {
-        let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "choices": [{
-                    "message": {
-                        "content": "[\"第一软行\", \"第二软行\", \"@param foo 说明\", \"```rust\", \"令 x = 1;\"]"
-                    }
-                }]
-            })))
-            .mount(&mock)
-            .await;
-
-        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        let (mock, mut cfg, engine) = mock_chat_engine(
+            "[\"第一软行\", \"第二软行\", \"@param foo 说明\", \"```rust\", \"令 x = 1;\"]",
+        )
+        .await;
         cfg.hover.enabled = true;
         cfg.hover.content_mode = HoverDisplayMode::Replace;
-        let docs = DocumentManager::new();
         let uri = "file:///tmp/hover_verbatim_str.rs";
-        docs.open(
-            uri.to_owned(),
-            1,
-            "rust".to_owned(),
-            "let msg = \"first soft line\nsecond soft line\n@param foo bar\n```rust\nlet x = 1;\n```\";\n"
-                .to_owned(),
-            1_048_576,
-            rstrans_extract::MergeLineComments::Enabled,
+        let docs = test_doc(
+            uri,
+            "rust",
+            "let msg = \"first soft line\nsecond soft line\n@param foo bar\n```rust\nlet x = 1;\n```\";\n",
         );
 
-        let hovered = handle_hover(
-            &hover_params(uri, 0, 14),
-            &docs,
-            &engine,
-            &cfg,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("verbatim string hover");
-        let HoverContents::Markup(mc) = hovered.contents else {
-            panic!("expected markup hover");
-        };
+        let mc = hover_markdown(
+            handle_hover(
+                &hover_params(uri, 0, 14),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("verbatim string hover"),
+        );
         assert_eq!(mc.kind, MarkupKind::Markdown);
         assert_eq!(
             mc.value,
@@ -601,30 +484,16 @@ mod tests {
 
     #[tokio::test]
     async fn hover_utf16_cursor_position_on_emoji_and_cjk_lines() {
-        let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "choices": [{ "message": { "content": "连接超时" } }]
-            })))
-            .mount(&mock)
-            .await;
-
-        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        let (_mock, mut cfg, engine) = mock_chat_engine("连接超时").await;
         cfg.hover.enabled = true;
         cfg.hover.content_mode = HoverDisplayMode::Replace;
-        let docs = DocumentManager::new();
         let uri = "file:///tmp/hover_utf16.rs";
         // Line 0: `let s = "😀中文"; ` -> 9 + 2 (surrogate pair) + 2 + 3 = 16 UTF-16 units before `//`
         // Line 1: `/* 😀中 */ let m = ` -> 3 + 2 + 1 + 12 = 18 UTF-16 units before `"`
-        docs.open(
-            uri.to_owned(),
-            1,
-            "rust".to_owned(),
-            "let s = \"😀中文\"; // Hello world\n/* 😀中 */ let m = \"Connection timed out\";\n"
-                .to_owned(),
-            1_048_576,
-            rstrans_extract::MergeLineComments::Enabled,
+        let docs = test_doc(
+            uri,
+            "rust",
+            "let s = \"😀中文\"; // Hello world\n/* 😀中 */ let m = \"Connection timed out\";\n",
         );
 
         // Col 15 is the space just before `//` -> must return None.
@@ -692,108 +561,75 @@ mod tests {
 
     #[tokio::test]
     async fn hover_display_modes_format_multiline_comments_with_hard_breaks_and_fences() {
-        let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "choices": [{ "message": { "content": "[\"第一行。\", \"第二行。\"]" } }]
-            })))
-            .mount(&mock)
-            .await;
-
-        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        let (_mock, mut cfg, engine) = mock_chat_engine("[\"第一行。\", \"第二行。\"]").await;
         cfg.hover.enabled = true;
-        let docs = DocumentManager::new();
         let uri = "file:///tmp/hover_fence_modes.rs";
-        docs.open(
-            uri.to_owned(),
-            1,
-            "rust".to_owned(),
-            "/// First line.\n/// ```rust\n/// let x = 1;\n/// ```\n/// Second line.\n".to_owned(),
-            1_048_576,
-            rstrans_extract::MergeLineComments::Enabled,
+        let docs = test_doc(
+            uri,
+            "rust",
+            "/// First line.\n/// ```rust\n/// let x = 1;\n/// ```\n/// Second line.\n",
         );
 
         let expected_orig = "First line.  \n```rust\nlet x = 1;\n```\nSecond line.";
         let expected_trans = "第一行。  \n```rust\nlet x = 1;\n```\n第二行。";
 
         cfg.hover.content_mode = HoverDisplayMode::AppendBelow;
-        let append = handle_hover(
-            &hover_params(uri, 0, 5),
-            &docs,
-            &engine,
-            &cfg,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("append hover");
-        let HoverContents::Markup(a_mc) = append.contents else {
-            panic!("expected markup");
-        };
+        let a_mc = hover_markdown(
+            handle_hover(
+                &hover_params(uri, 0, 5),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("append hover"),
+        );
         assert_eq!(
             a_mc.value,
             format!("{expected_orig}\n\n---\n\n{expected_trans}")
         );
 
         cfg.hover.content_mode = HoverDisplayMode::PrependAbove;
-        let prepend = handle_hover(
-            &hover_params(uri, 0, 5),
-            &docs,
-            &engine,
-            &cfg,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("prepend hover");
-        let HoverContents::Markup(p_mc) = prepend.contents else {
-            panic!("expected markup");
-        };
+        let p_mc = hover_markdown(
+            handle_hover(
+                &hover_params(uri, 0, 5),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("prepend hover"),
+        );
         assert_eq!(
             p_mc.value,
             format!("{expected_trans}\n\n---\n\n{expected_orig}")
         );
 
         cfg.hover.content_mode = HoverDisplayMode::Replace;
-        let replace = handle_hover(
-            &hover_params(uri, 0, 5),
-            &docs,
-            &engine,
-            &cfg,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("replace hover");
-        let HoverContents::Markup(r_mc) = replace.contents else {
-            panic!("expected markup");
-        };
+        let r_mc = hover_markdown(
+            handle_hover(
+                &hover_params(uri, 0, 5),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("replace hover"),
+        );
         assert_eq!(r_mc.value, expected_trans);
     }
 
     #[tokio::test]
     async fn hover_skip_if_target_lang_skips_target_comment_and_translates_when_disabled() {
-        let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "choices": [{ "message": { "content": "重新润色后的中文注释" } }]
-            })))
-            .mount(&mock)
-            .await;
-
-        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        let (mock, mut cfg, engine) = mock_chat_engine("重新润色后的中文注释").await;
         cfg.hover.enabled = true;
         cfg.hover.content_mode = HoverDisplayMode::Replace;
         cfg.languages.skip_if_target_lang = true;
-        let docs = DocumentManager::new();
         let uri = "file:///tmp/hover_zh.rs";
-        docs.open(
-            uri.to_owned(),
-            1,
-            "rust".to_owned(),
-            "// 这是一条目标语言中文注释\n".to_owned(),
-            1_048_576,
-            rstrans_extract::MergeLineComments::Enabled,
-        );
+        let docs = test_doc(uri, "rust", "// 这是一条目标语言中文注释\n");
 
         assert!(
             handle_hover(
@@ -814,51 +650,36 @@ mod tests {
         );
 
         cfg.languages.skip_if_target_lang = false;
-        let hover = handle_hover(
-            &hover_params(uri, 0, 5),
-            &docs,
-            &engine,
-            &cfg,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("hover when skipIfTargetLang=false");
-        let HoverContents::Markup(mc) = hover.contents else {
-            panic!("expected markup");
-        };
+        let mc = hover_markdown(
+            handle_hover(
+                &hover_params(uri, 0, 5),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("hover when skipIfTargetLang=false"),
+        );
         assert_eq!(mc.value, "重新润色后的中文注释");
     }
 
     #[tokio::test]
     async fn hover_returns_none_for_whitespace_string_fence_only_and_bare_doxygen_comments() {
-        let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "choices": [{ "message": { "content": "不应返回" } }]
-            })))
-            .mount(&mock)
-            .await;
-
-        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        let (mock, mut cfg, engine) = mock_chat_engine("不应返回").await;
         cfg.hover.enabled = true;
         cfg.extract.filter_trivial_strings = false;
-        let docs = DocumentManager::new();
         let uri = "file:///tmp/hover_empty_targets.cpp";
-        docs.open(
-            uri.to_owned(),
-            1,
-            "cpp".to_owned(),
+        let docs = test_doc(
+            uri,
+            "cpp",
             concat!(
                 "const char* ws = \"   \t  \";\n",
                 "/** @return */\n",
                 "// ```rust\n",
                 "// let x = 1;\n",
                 "// ```\n",
-            )
-            .to_owned(),
-            1_048_576,
-            rstrans_extract::MergeLineComments::Enabled,
+            ),
         );
 
         for (line, col) in [(0, 19), (1, 5), (2, 5)] {
@@ -884,26 +705,13 @@ mod tests {
 
     #[tokio::test]
     async fn hover_returns_none_when_upstream_echoes_original_or_returns_429() {
-        let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "choices": [{ "message": { "content": "Unchanged line" } }]
-            })))
-            .mount(&mock)
-            .await;
-
-        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        let (mock, mut cfg, engine) = mock_chat_engine("Unchanged line").await;
         cfg.hover.enabled = true;
-        let docs = DocumentManager::new();
         let uri = "file:///tmp/hover_echo_429.rs";
-        docs.open(
-            uri.to_owned(),
-            1,
-            "rust".to_owned(),
-            "// Unchanged line\nfn a() {}\n\n// Rate limited comment\n".to_owned(),
-            1_048_576,
-            rstrans_extract::MergeLineComments::Enabled,
+        let docs = test_doc(
+            uri,
+            "rust",
+            "// Unchanged line\nfn a() {}\n\n// Rate limited comment\n",
         );
 
         assert!(
@@ -919,12 +727,7 @@ mod tests {
             "echoed original text must return None"
         );
 
-        mock.reset().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "60"))
-            .mount(&mock)
-            .await;
+        mount_chat_429(&mock).await;
         assert!(
             handle_hover(
                 &hover_params(uri, 3, 5),
@@ -941,27 +744,10 @@ mod tests {
 
     #[tokio::test]
     async fn hover_pre_cancelled_token_makes_zero_upstream_requests() {
-        let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "choices": [{ "message": { "content": "不应调用" } }]
-            })))
-            .mount(&mock)
-            .await;
-
-        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        let (mock, mut cfg, engine) = mock_chat_engine("不应调用").await;
         cfg.hover.enabled = true;
-        let docs = DocumentManager::new();
         let uri = "file:///tmp/hover_cancel.rs";
-        docs.open(
-            uri.to_owned(),
-            1,
-            "rust".to_owned(),
-            "// Brand new uncached comment\n".to_owned(),
-            1_048_576,
-            rstrans_extract::MergeLineComments::Enabled,
-        );
+        let docs = test_doc(uri, "rust", "// Brand new uncached comment\n");
         let cancel = CancellationToken::new();
         cancel.cancel();
         assert!(
@@ -978,29 +764,12 @@ mod tests {
 
     #[tokio::test]
     async fn hover_works_when_browse_mode_is_off_and_fixes_cjk_emphasis() {
-        let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "choices": [{ "message": { "content": "**注意：**释放资源" } }]
-            })))
-            .mount(&mock)
-            .await;
-
-        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        let (_mock, mut cfg, engine) = mock_chat_engine("**注意：**释放资源").await;
         cfg.browse.mode = crate::config::BrowseMode::Off;
         cfg.hover.enabled = true;
         cfg.hover.content_mode = HoverDisplayMode::Replace;
-        let docs = DocumentManager::new();
         let uri = "file:///tmp/hover_browse_off.rs";
-        docs.open(
-            uri.to_owned(),
-            1,
-            "rust".to_owned(),
-            "/*\n * **Note:** release resources\n */\n".to_owned(),
-            1_048_576,
-            rstrans_extract::MergeLineComments::Enabled,
-        );
+        let docs = test_doc(uri, "rust", "/*\n * **Note:** release resources\n */\n");
 
         let hovered = handle_hover(
             &hover_params(uri, 1, 6),
@@ -1018,35 +787,19 @@ mod tests {
                 Position::new(2, 3),
             ))
         );
-        let HoverContents::Markup(mc) = hovered.contents else {
-            panic!("expected markup");
-        };
-        assert_eq!(mc.value, "**注意：** 释放资源");
+        assert_eq!(hover_markdown(hovered).value, "**注意：** 释放资源");
     }
 
     #[tokio::test]
     async fn hover_merged_line_comments_and_out_of_bounds_cursor() {
-        let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "choices": [{ "message": { "content": "合并后的完整注释。" } }]
-            })))
-            .mount(&mock)
-            .await;
-
-        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        let (_mock, mut cfg, engine) = mock_chat_engine("合并后的完整注释。").await;
         cfg.hover.enabled = true;
         cfg.hover.content_mode = HoverDisplayMode::Replace;
-        let docs = DocumentManager::new();
         let uri = "file:///tmp/hover_merged.rs";
-        docs.open(
-            uri.to_owned(),
-            1,
-            "rust".to_owned(),
-            "// First part of\n// merged comment\n// block.\n\nfn demo() {}\n".to_owned(),
-            1_048_576,
-            rstrans_extract::MergeLineComments::Enabled,
+        let docs = test_doc(
+            uri,
+            "rust",
+            "// First part of\n// merged comment\n// block.\n\nfn demo() {}\n",
         );
 
         let expected_range = Some(lsp_types::Range::new(
@@ -1085,30 +838,17 @@ mod tests {
 
     #[tokio::test]
     async fn hover_translates_strings_when_comments_disabled_and_handles_typescript_jsdoc() {
-        let mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "choices": [{ "message": { "content": "请求超时" } }]
-            })))
-            .mount(&mock)
-            .await;
-
-        let (mut cfg, engine) = make_test_engine(format!("{}/v1", mock.uri()));
+        let (_mock, mut cfg, engine) = mock_chat_engine("请求超时").await;
         cfg.hover.enabled = true;
         cfg.hover.translate_comments = false;
         cfg.hover.translate_strings = true;
         cfg.hover.content_mode = HoverDisplayMode::PrependAbove;
 
-        let docs = DocumentManager::new();
         let uri = "file:///tmp/hover_str_only.rs";
-        docs.open(
-            uri.to_owned(),
-            1,
-            "rust".to_owned(),
-            "// Ignored comment\nlet err = \"Request timed out\";\n".to_owned(),
-            1_048_576,
-            rstrans_extract::MergeLineComments::Enabled,
+        let docs = test_doc(
+            uri,
+            "rust",
+            "// Ignored comment\nlet err = \"Request timed out\";\n",
         );
 
         assert!(
@@ -1123,53 +863,41 @@ mod tests {
             .is_none(),
             "comment hover must be suppressed when translate_comments=false"
         );
-        let str_hover = handle_hover(
-            &hover_params(uri, 1, 14),
-            &docs,
-            &engine,
-            &cfg,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("string hover still active when translate_comments=false");
-        let HoverContents::Markup(mc) = str_hover.contents else {
-            panic!("expected markup");
-        };
+        let mc = hover_markdown(
+            handle_hover(
+                &hover_params(uri, 1, 14),
+                &docs,
+                &engine,
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("string hover still active when translate_comments=false"),
+        );
         assert_eq!(mc.value, "请求超时\n\n---\n\nRequest timed out");
 
         // TypeScript JSDoc hover keeps `{string}` type + identifier verbatim.
-        let ts_mock = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "choices": [{ "message": { "content": "用户标识符。" } }]
-            })))
-            .mount(&ts_mock)
-            .await;
-        let (mut ts_cfg, ts_engine) = make_test_engine(format!("{}/v1", ts_mock.uri()));
+        let (_ts_mock, mut ts_cfg, ts_engine) = mock_chat_engine("用户标识符。").await;
         ts_cfg.hover.enabled = true;
         ts_cfg.hover.content_mode = HoverDisplayMode::Replace;
         let ts_uri = "file:///tmp/hover_jsdoc.ts";
-        docs.open(
-            ts_uri.to_owned(),
-            1,
-            "typescript".to_owned(),
-            "/** @param {string} userId User identifier. */\n".to_owned(),
-            1_048_576,
-            rstrans_extract::MergeLineComments::Enabled,
-        );
-        let ts_hover = handle_hover(
-            &hover_params(ts_uri, 0, 8),
+        open_test_doc(
             &docs,
-            &ts_engine,
-            &ts_cfg,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("jsdoc hover");
-        let HoverContents::Markup(ts_mc) = ts_hover.contents else {
-            panic!("expected markup");
-        };
+            ts_uri,
+            "typescript",
+            "/** @param {string} userId User identifier. */\n",
+        );
+        let ts_mc = hover_markdown(
+            handle_hover(
+                &hover_params(ts_uri, 0, 8),
+                &docs,
+                &ts_engine,
+                &ts_cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("jsdoc hover"),
+        );
         assert_eq!(ts_mc.value, "@param {string} userId 用户标识符。");
     }
 }

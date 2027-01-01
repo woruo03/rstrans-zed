@@ -11,7 +11,7 @@ use crate::protect::ProtectionStyle;
 use crate::providers::{
     TRANSIENT_RETRY_DELAY, TranslateMode, TranslationProvider, append_path_segment,
     build_http_client_for_url, ensure_non_empty_translations, normalize_base_url,
-    normalize_source_lang, send_checked_text,
+    normalize_source_lang, send_checked_text, sensitive_header_value,
 };
 use crate::store::BoxFuture;
 
@@ -41,26 +41,21 @@ impl Google2Provider {
     pub fn new(
         id: String,
         base_url: &str,
-        api_key: Option<String>,
+        api_key: Option<&str>,
         proxy: Option<&str>,
         timeout_ms: u64,
     ) -> Result<Self, EngineError> {
         let endpoint = append_path_segment(&normalize_base_url(base_url), "/v1/translateHtml");
         let client = build_http_client_for_url(&endpoint, proxy, timeout_ms)?;
         let resolved_key = api_key
-            .map(|k| k.trim().to_owned())
+            .map(str::trim)
             .filter(|k| !k.is_empty())
             .ok_or_else(|| {
                 EngineError::Config(format!(
                     "provider '{id}' (google2) requires an explicit API key via apiKey or apiKeyEnv"
                 ))
             })?;
-        let mut api_key = reqwest::header::HeaderValue::from_str(&resolved_key).map_err(|_| {
-            EngineError::Config(format!(
-                "provider '{id}' (google2) API key contains invalid HTTP header characters"
-            ))
-        })?;
-        api_key.set_sensitive(true);
+        let api_key = sensitive_header_value(&id, "google2", resolved_key)?;
         Ok(Self {
             id,
             endpoint,
@@ -89,10 +84,6 @@ impl Google2Provider {
 }
 
 impl TranslationProvider for Google2Provider {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
     fn provider_type(&self) -> ProviderType {
         ProviderType::Google2
     }
@@ -282,20 +273,14 @@ mod tests {
             "missing api key must fail"
         );
         assert!(
-            Google2Provider::new(
-                "g2".to_owned(),
-                DEFAULT_BASE_URL,
-                Some("   ".to_owned()),
-                None,
-                3000,
-            )
-            .is_err(),
+            Google2Provider::new("g2".to_owned(), DEFAULT_BASE_URL, Some("   "), None, 3000)
+                .is_err(),
             "whitespace-only api key must fail"
         );
         let provider = Google2Provider::new(
             "g2".to_owned(),
             DEFAULT_BASE_URL,
-            Some("secret-key-123".to_owned()),
+            Some("secret-key-123"),
             None,
             3000,
         )
@@ -312,7 +297,7 @@ mod tests {
         let bad_header = Google2Provider::new(
             "g2".to_owned(),
             DEFAULT_BASE_URL,
-            Some("bad\u{200b}key".to_owned()),
+            Some("bad\u{200b}key"),
             None,
             3000,
         );
@@ -334,7 +319,7 @@ mod tests {
             let err = Google2Provider::new(
                 "g2".to_owned(),
                 DEFAULT_BASE_URL,
-                Some(bad_key.to_owned()),
+                Some(bad_key),
                 None,
                 3_000,
             )
@@ -348,7 +333,7 @@ mod tests {
         let trimmed = Google2Provider::new(
             "g2".to_owned(),
             DEFAULT_BASE_URL,
-            Some("  valid-trimmed-key  ".to_owned()),
+            Some("  valid-trimmed-key  "),
             None,
             3_000,
         )
@@ -387,14 +372,9 @@ mod tests {
                 .mount(&srv)
                 .await;
 
-            let provider = Google2Provider::new(
-                "g2".to_owned(),
-                &srv.uri(),
-                Some("k".to_owned()),
-                None,
-                5_000,
-            )
-            .expect("provider");
+            let provider =
+                Google2Provider::new("g2".to_owned(), &srv.uri(), Some("k"), None, 5_000)
+                    .expect("provider");
             let err = provider
                 .translate_batch(
                     &["hello"],
@@ -430,14 +410,9 @@ mod tests {
             .expect(1)
             .mount(&srv_bad)
             .await;
-        let provider_bad = Google2Provider::new(
-            "g2".to_owned(),
-            &srv_bad.uri(),
-            Some("k".to_owned()),
-            None,
-            5_000,
-        )
-        .expect("provider");
+        let provider_bad =
+            Google2Provider::new("g2".to_owned(), &srv_bad.uri(), Some("k"), None, 5_000)
+                .expect("provider");
         let err = provider_bad
             .translate_batch(
                 &["hello"],
@@ -478,14 +453,8 @@ mod tests {
             .mount(&srv)
             .await;
 
-        let provider = Google2Provider::new(
-            "g2".to_owned(),
-            &srv.uri(),
-            Some("k".to_owned()),
-            None,
-            5_000,
-        )
-        .expect("provider");
+        let provider = Google2Provider::new("g2".to_owned(), &srv.uri(), Some("k"), None, 5_000)
+            .expect("provider");
         let err = provider
             .translate_batch(
                 &["hello"],
@@ -507,14 +476,9 @@ mod tests {
             .expect(1)
             .mount(&srv_cancel)
             .await;
-        let provider_c = Google2Provider::new(
-            "g2".to_owned(),
-            &srv_cancel.uri(),
-            Some("k".to_owned()),
-            None,
-            5_000,
-        )
-        .expect("provider");
+        let provider_c =
+            Google2Provider::new("g2".to_owned(), &srv_cancel.uri(), Some("k"), None, 5_000)
+                .expect("provider");
         let cancel = CancellationToken::new();
         let trigger = cancel.clone();
         tokio::spawn(async move {

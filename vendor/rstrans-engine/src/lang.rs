@@ -2,7 +2,7 @@
 
 use crate::protect::{advance_eol, find_fenced_code_block_end, try_skip_inline_code_span};
 
-/// Script bucket counters used by [`detect_language`].
+/// Script bucket counters used by language detection.
 #[derive(Default)]
 struct ScriptCounts {
     cjk: usize,
@@ -299,6 +299,7 @@ impl ScriptCounts {
     }
 }
 
+#[cfg(any(test, feature = "test-util"))]
 fn detect_language_from_counts(counts: &ScriptCounts) -> &'static str {
     let total = counts.total_letters();
     if total == 0 {
@@ -343,14 +344,14 @@ fn detect_language_from_counts(counts: &ScriptCounts) -> &'static str {
 ///
 /// Returns one of `"zh"`, `"ja"`, `"ko"`, `"en"`, `"ru"`, `"ar"`, `"el"`, `"th"`, `"he"`,
 /// or `"und"` when no alphabetic or ideographic characters are present.
+#[cfg(any(test, feature = "test-util"))]
 pub fn detect_language(text: &str) -> &'static str {
     detect_language_from_counts(&ScriptCounts::from_text(text))
 }
 
-/// Return the lowercase base language subtag (e.g. `"zh-CN"` -> `"zh"`).
-fn base_lang(code: &str) -> String {
-    let first = code.trim().split(['-', '_']).next().unwrap_or_default();
-    first.to_ascii_lowercase()
+/// Return the base language subtag slice (e.g. `"  ZH_Hant "` -> `"ZH"`).
+fn base_lang_subtag(code: &str) -> &str {
+    code.trim().split(['-', '_']).next().unwrap_or_default()
 }
 
 /// Return `true` when `text` appears to already be written in `target`.
@@ -369,17 +370,19 @@ pub fn is_target_language(text: &str, target: &str) -> bool {
         return false;
     }
 
-    let target_base = base_lang(target);
-    match target_base.as_str() {
-        "zh" => counts.kana == 0 && counts.cjk > 0 && counts.cjk * 2 > total,
-        "ja" => counts.kana > 0 && (counts.kana + counts.cjk) * 10 >= total * 3,
-        "ko" => counts.hangul > 0 && counts.hangul * 10 >= total * 3,
-        "ru" | "uk" | "bg" => counts.cyrillic > 0 && counts.cyrillic * 2 >= total,
-        "ar" | "fa" | "ur" => counts.arabic > 0 && counts.arabic * 2 >= total,
-        "el" => counts.greek > 0 && counts.greek * 2 >= total,
-        "th" => counts.thai > 0 && counts.thai * 2 >= total,
-        "he" => counts.hebrew > 0 && counts.hebrew * 2 >= total,
-        "en" => {
+    let [b0, b1] = base_lang_subtag(target).as_bytes() else {
+        return false;
+    };
+    match &[b0.to_ascii_lowercase(), b1.to_ascii_lowercase()] {
+        b"zh" => counts.kana == 0 && counts.cjk > 0 && counts.cjk * 2 > total,
+        b"ja" => counts.kana > 0 && (counts.kana + counts.cjk) * 10 >= total * 3,
+        b"ko" => counts.hangul > 0 && counts.hangul * 10 >= total * 3,
+        b"ru" | b"uk" | b"bg" => counts.cyrillic > 0 && counts.cyrillic * 2 >= total,
+        b"ar" | b"fa" | b"ur" => counts.arabic > 0 && counts.arabic * 2 >= total,
+        b"el" => counts.greek > 0 && counts.greek * 2 >= total,
+        b"th" => counts.thai > 0 && counts.thai * 2 >= total,
+        b"he" => counts.hebrew > 0 && counts.hebrew * 2 >= total,
+        b"en" => {
             counts.cjk == 0
                 && counts.kana == 0
                 && counts.hangul == 0
@@ -401,15 +404,19 @@ pub(crate) fn is_noise_text(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{base_lang, detect_language, is_noise_text, is_target_language};
+    use super::{base_lang_subtag, detect_language, is_noise_text, is_target_language};
 
     #[test]
     fn base_lang_normalizes_case_and_delimiters() {
-        assert_eq!(base_lang("zh-CN"), "zh", "zh-CN -> zh");
-        assert_eq!(base_lang("  ZH_Hant "), "zh", "trimmed ZH_Hant -> zh");
-        assert_eq!(base_lang("en-US"), "en", "en-US -> en");
-        assert_eq!(base_lang("ja"), "ja", "ja -> ja");
-        assert_eq!(base_lang(""), "", "empty stays empty");
+        assert_eq!(base_lang_subtag("zh-CN"), "zh", "zh-CN -> zh");
+        assert_eq!(
+            base_lang_subtag("  ZH_Hant "),
+            "ZH",
+            "trimmed ZH_Hant -> ZH"
+        );
+        assert_eq!(base_lang_subtag("en-US"), "en", "en-US -> en");
+        assert_eq!(base_lang_subtag("ja"), "ja", "ja -> ja");
+        assert_eq!(base_lang_subtag(""), "", "empty stays empty");
     }
 
     #[test]

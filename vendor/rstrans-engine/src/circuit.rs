@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rstrans_protocol::config::CircuitBreakerConfig;
+#[cfg(any(test, feature = "test-util"))]
 use rstrans_protocol::types::CircuitBreakerStateKind;
 
 pub use crate::error::TripReason;
@@ -36,13 +37,6 @@ pub enum ProviderEnabled {
     Disabled,
 }
 
-impl ProviderEnabled {
-    /// Convert to protocol boolean field.
-    pub fn as_flag(self) -> bool {
-        matches!(self, Self::Enabled)
-    }
-}
-
 impl From<bool> for ProviderEnabled {
     fn from(enabled: bool) -> Self {
         if enabled {
@@ -51,15 +45,6 @@ impl From<bool> for ProviderEnabled {
             Self::Disabled
         }
     }
-}
-
-/// Outcome of a circuit breaker state-mutating method.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Transition {
-    /// The breaker transitioned to a new state kind.
-    Changed(CircuitBreakerStateKind),
-    /// The breaker stayed in the same state kind.
-    Unchanged,
 }
 
 /// Typed 3-state circuit breaker machine.
@@ -78,8 +63,6 @@ enum CircuitState {
         cooldown: Duration,
         /// Total consecutive trips without a successful probe.
         consecutive_trips: u32,
-        /// Reason that triggered this open state.
-        reason: TripReason,
     },
     /// Cooldown elapsed; allows strictly one probe request at a time.
     HalfOpen {
@@ -87,11 +70,10 @@ enum CircuitState {
         probe_in_flight: bool,
         /// Total consecutive trips inherited from `Open`.
         consecutive_trips: u32,
-        /// Reason that triggered the preceding `Open` state.
-        reason: TripReason,
     },
 }
 
+#[cfg(any(test, feature = "test-util"))]
 impl CircuitState {
     /// Return the protocol-facing state kind enum.
     fn kind(&self) -> CircuitBreakerStateKind {
@@ -110,7 +92,6 @@ struct CircuitInner {
     clock: Arc<dyn Clock>,
     epoch: u64,
     probe_token: u64,
-    last_error: Option<String>,
 }
 
 impl CircuitInner {
@@ -152,112 +133,67 @@ impl CircuitInner {
         }
     }
 
-    fn apply_success(&mut self) -> Transition {
-        let prev = self.state.kind();
-        if prev != CircuitBreakerStateKind::Closed {
+    fn apply_success(&mut self) {
+        if !matches!(self.state, CircuitState::Closed { .. }) {
             self.epoch = self.epoch.wrapping_add(1);
         }
         self.probe_token = self.probe_token.wrapping_add(1);
         self.state = CircuitState::Closed {
             consecutive_failures: 0,
         };
-        self.last_error = None;
-        if prev == CircuitBreakerStateKind::Closed {
-            Transition::Unchanged
-        } else {
-            Transition::Changed(CircuitBreakerStateKind::Closed)
-        }
     }
 
     fn apply_failure(
         &mut self,
         reason: TripReason,
         retry_after: Option<Duration>,
-        error_msg: Option<String>,
         expected_epoch: Option<u64>,
-    ) -> Transition {
+    ) {
         // Ignore failures originating from a request started before the breaker tripped or reset.
         if let Some(ep) = expected_epoch
             && ep != self.epoch
         {
-            return Transition::Unchanged;
+            return;
         }
 
-        if let Some(msg) = error_msg {
-            self.last_error = Some(msg);
-        }
-
-        let prev = self.state.kind();
         self.probe_token = self.probe_token.wrapping_add(1);
-
         let now = self.clock.now();
-        let next_state = match &self.state {
+        self.state = match &self.state {
             CircuitState::Closed {
                 consecutive_failures,
             } => {
-                if reason.trips_immediately() {
+                let next_failures = consecutive_failures.saturating_add(1);
+                let threshold = self.config.failure_threshold.max(1);
+                if reason.trips_immediately() || next_failures >= threshold {
                     self.epoch = self.epoch.wrapping_add(1);
                     let cooldown = self.compute_cooldown(reason, 0, retry_after);
                     CircuitState::Open {
                         opened_at: now,
                         cooldown,
                         consecutive_trips: 1,
-                        reason,
                     }
                 } else {
-                    let next_failures = consecutive_failures.saturating_add(1);
-                    let threshold = self.config.failure_threshold.max(1);
-                    if next_failures >= threshold {
-                        self.epoch = self.epoch.wrapping_add(1);
-                        let cooldown = self.compute_cooldown(reason, 0, retry_after);
-                        CircuitState::Open {
-                            opened_at: now,
-                            cooldown,
-                            consecutive_trips: 1,
-                            reason,
-                        }
-                    } else {
-                        CircuitState::Closed {
-                            consecutive_failures: next_failures,
-                        }
+                    CircuitState::Closed {
+                        consecutive_failures: next_failures,
                     }
                 }
             }
             CircuitState::Open {
                 consecutive_trips, ..
-            } => {
-                // Explicit failure while already open extends the cooldown window.
-                self.epoch = self.epoch.wrapping_add(1);
-                let cooldown = self.compute_cooldown(reason, *consecutive_trips, retry_after);
-                CircuitState::Open {
-                    opened_at: now,
-                    cooldown,
-                    consecutive_trips: consecutive_trips.saturating_add(1),
-                    reason,
-                }
             }
-            CircuitState::HalfOpen {
+            | CircuitState::HalfOpen {
                 consecutive_trips, ..
             } => {
-                // Any failure during a HalfOpen probe immediately trips back to Open.
+                // Failures while Open or during a HalfOpen probe escalate back to Open.
                 self.epoch = self.epoch.wrapping_add(1);
                 let cooldown = self.compute_cooldown(reason, *consecutive_trips, retry_after);
                 CircuitState::Open {
                     opened_at: now,
                     cooldown,
                     consecutive_trips: consecutive_trips.saturating_add(1),
-                    reason,
                 }
             }
         };
-
-        let next_kind = next_state.kind();
-        self.state = next_state;
-        if prev == next_kind {
-            Transition::Unchanged
-        } else {
-            Transition::Changed(next_kind)
-        }
     }
 
     fn remaining_open_secs(&self) -> Option<u64> {
@@ -295,7 +231,7 @@ pub enum AcquirePermit {
 
 impl AcquirePermit {
     /// Record a successful call, consuming this permit so any `ProbeGuard` is cleanly resolved.
-    pub fn record_success(self, breaker: &CircuitBreaker) -> Transition {
+    pub fn record_success(self, breaker: &CircuitBreaker) {
         match self {
             Self::Normal { epoch } => breaker.record_success_with_epoch(epoch),
             Self::Probe(guard) => guard.record_success(),
@@ -308,13 +244,12 @@ impl AcquirePermit {
         breaker: &CircuitBreaker,
         reason: TripReason,
         retry_after: Option<Duration>,
-        error_msg: Option<String>,
-    ) -> Transition {
+    ) {
         match self {
             Self::Normal { epoch } => {
-                breaker.record_failure_inner(reason, retry_after, error_msg, Some(epoch))
+                breaker.record_failure_inner(reason, retry_after, Some(epoch));
             }
-            Self::Probe(guard) => guard.record_failure(reason, retry_after, error_msg),
+            Self::Probe(guard) => guard.record_failure(reason, retry_after),
         }
     }
 }
@@ -334,31 +269,26 @@ pub struct ProbeGuard {
 impl ProbeGuard {
     /// Resolve this probe as successful, transitioning the breaker to `Closed`.
     ///
-    /// Returns [`Transition::Unchanged`] if the breaker has already transitioned or been reset.
-    pub fn record_success(mut self) -> Transition {
+    /// No-op if the breaker has already transitioned or been reset.
+    pub fn record_success(mut self) {
         self.resolved = true;
         let mut inner = lock_circuit(&self.inner);
         if inner.probe_token != self.token {
-            return Transition::Unchanged;
+            return;
         }
-        inner.apply_success()
+        inner.apply_success();
     }
 
     /// Resolve this probe as failed, immediately tripping the breaker back to `Open`.
     ///
-    /// Returns [`Transition::Unchanged`] if the breaker has already transitioned or been reset.
-    pub fn record_failure(
-        mut self,
-        reason: TripReason,
-        retry_after: Option<Duration>,
-        error_msg: Option<String>,
-    ) -> Transition {
+    /// No-op if the breaker has already transitioned or been reset.
+    pub fn record_failure(mut self, reason: TripReason, retry_after: Option<Duration>) {
         self.resolved = true;
         let mut inner = lock_circuit(&self.inner);
         if inner.probe_token != self.token {
-            return Transition::Unchanged;
+            return;
         }
-        inner.apply_failure(reason, retry_after, error_msg, None)
+        inner.apply_failure(reason, retry_after, None);
     }
 }
 
@@ -399,9 +329,26 @@ impl CircuitBreaker {
                 clock,
                 epoch: 0,
                 probe_token: 0,
-                last_error: None,
             })),
         }
+    }
+
+    fn grant_half_open_probe(
+        &self,
+        inner: &mut CircuitInner,
+        consecutive_trips: u32,
+    ) -> AcquirePermit {
+        inner.probe_token = inner.probe_token.wrapping_add(1);
+        let token = inner.probe_token;
+        inner.state = CircuitState::HalfOpen {
+            probe_in_flight: true,
+            consecutive_trips,
+        };
+        AcquirePermit::Probe(ProbeGuard {
+            inner: Arc::clone(&self.inner),
+            token,
+            resolved: false,
+        })
     }
 
     /// Attempt to acquire permission to call the provider.
@@ -418,98 +365,61 @@ impl CircuitBreaker {
                 opened_at,
                 cooldown,
                 consecutive_trips,
-                reason,
             } => {
                 let elapsed = now.saturating_duration_since(opened_at);
                 if elapsed < cooldown {
                     let rem = cooldown.saturating_sub(elapsed);
                     Err(ceil_secs(rem).max(1))
                 } else {
-                    inner.probe_token = inner.probe_token.wrapping_add(1);
-                    let token = inner.probe_token;
-                    inner.state = CircuitState::HalfOpen {
-                        probe_in_flight: true,
-                        consecutive_trips,
-                        reason,
-                    };
-                    Ok(AcquirePermit::Probe(ProbeGuard {
-                        inner: Arc::clone(&self.inner),
-                        token,
-                        resolved: false,
-                    }))
+                    Ok(self.grant_half_open_probe(&mut inner, consecutive_trips))
                 }
             }
             CircuitState::HalfOpen {
                 probe_in_flight,
                 consecutive_trips,
-                reason,
             } => {
                 if probe_in_flight {
                     Err(1)
                 } else {
-                    inner.probe_token = inner.probe_token.wrapping_add(1);
-                    let token = inner.probe_token;
-                    inner.state = CircuitState::HalfOpen {
-                        probe_in_flight: true,
-                        consecutive_trips,
-                        reason,
-                    };
-                    Ok(AcquirePermit::Probe(ProbeGuard {
-                        inner: Arc::clone(&self.inner),
-                        token,
-                        resolved: false,
-                    }))
+                    Ok(self.grant_half_open_probe(&mut inner, consecutive_trips))
                 }
             }
         }
     }
 
-    fn record_success_with_epoch(&self, epoch: u64) -> Transition {
+    fn record_success_with_epoch(&self, epoch: u64) {
         let mut inner = lock_circuit(&self.inner);
         if inner.epoch != epoch {
-            return Transition::Unchanged;
+            return;
         }
-        inner.apply_success()
+        inner.apply_success();
     }
 
     /// Record a failed call with the classified [`TripReason`] and optional `Retry-After`.
-    pub fn record_failure(&self, reason: TripReason, retry_after: Option<Duration>) -> Transition {
-        self.record_failure_inner(reason, retry_after, None, None)
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn record_failure(&self, reason: TripReason, retry_after: Option<Duration>) {
+        self.record_failure_inner(reason, retry_after, None);
     }
 
     fn record_failure_inner(
         &self,
         reason: TripReason,
         retry_after: Option<Duration>,
-        error_msg: Option<String>,
         expected_epoch: Option<u64>,
-    ) -> Transition {
+    ) {
         let mut inner = lock_circuit(&self.inner);
-        inner.apply_failure(reason, retry_after, error_msg, expected_epoch)
+        inner.apply_failure(reason, retry_after, expected_epoch);
     }
 
     /// Reset the breaker to a clean `Closed` state.
-    ///
-    /// Returns [`Transition::Changed`] when the breaker state, failure count, or last error
-    /// was cleared so callers emit a single fresh status snapshot.
-    pub fn reset(&self) -> Transition {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn reset(&self) {
         let mut inner = lock_circuit(&self.inner);
-        let had_metadata = inner.last_error.is_some()
-            || matches!(
-                inner.state,
-                CircuitState::Closed {
-                    consecutive_failures
-                } if consecutive_failures > 0
-            );
-        let transition = inner.apply_success();
+        let was_closed = matches!(inner.state, CircuitState::Closed { .. });
+        inner.apply_success();
         // Always bump epoch on explicit reset so stale pre-reset permits are ignored.
-        if transition == Transition::Unchanged {
+        if was_closed {
             inner.epoch = inner.epoch.wrapping_add(1);
-        }
-        if transition == Transition::Unchanged && had_metadata {
-            Transition::Changed(CircuitBreakerStateKind::Closed)
-        } else {
-            transition
         }
     }
 
@@ -520,14 +430,14 @@ impl CircuitBreaker {
     }
 
     /// Return the current state kind.
-    #[cfg(feature = "test-util")]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn state_kind(&self) -> CircuitBreakerStateKind {
         let inner = lock_circuit(&self.inner);
         inner.state.kind()
     }
 
     /// Return the current consecutive trip count.
-    #[cfg(feature = "test-util")]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn consecutive_trips(&self) -> u32 {
         let inner = lock_circuit(&self.inner);
         match &inner.state {
@@ -563,11 +473,16 @@ impl CircuitBreaker {
 ///
 /// Negative, zero, past, empty, or unparseable values return `None`.
 pub fn parse_retry_after(header_value: &str) -> Option<Duration> {
-    parse_retry_after_at(header_value, SystemTime::now())
+    parse_retry_after_at_inner(header_value, SystemTime::now())
 }
 
 /// Parse `Retry-After` relative to an explicit `now` timestamp (useful for deterministic tests).
+#[cfg(any(test, feature = "test-util"))]
 pub fn parse_retry_after_at(header_value: &str, now: SystemTime) -> Option<Duration> {
+    parse_retry_after_at_inner(header_value, now)
+}
+
+fn parse_retry_after_at_inner(header_value: &str, now: SystemTime) -> Option<Duration> {
     let trimmed = header_value.trim();
     if trimmed.is_empty() {
         return None;
@@ -771,48 +686,21 @@ mod tests {
         }
     }
 
-    fn current_kind(cb: &CircuitBreaker) -> CircuitBreakerStateKind {
-        lock_circuit(&cb.inner).state.kind()
-    }
-
-    fn current_trips(cb: &CircuitBreaker) -> u32 {
-        match &lock_circuit(&cb.inner).state {
-            CircuitState::Closed { .. } => 0,
-            CircuitState::Open {
-                consecutive_trips, ..
-            }
-            | CircuitState::HalfOpen {
-                consecutive_trips, ..
-            } => *consecutive_trips,
-        }
-    }
-
-    fn current_last_error(cb: &CircuitBreaker) -> Option<String> {
-        lock_circuit(&cb.inner).last_error.clone()
-    }
-
     #[test]
     fn closed_to_open_to_half_open_to_closed_full_lifecycle() {
         let clock = Arc::new(TestClock::new());
         let clock_dyn: Arc<dyn Clock> = Arc::<TestClock>::clone(&clock);
         let cb = CircuitBreaker::with_clock(cb_config(20, 60, 200, 3, 0.0), clock_dyn);
 
-        assert_eq!(current_kind(&cb), CircuitBreakerStateKind::Closed);
+        assert_eq!(cb.state_kind(), CircuitBreakerStateKind::Closed);
         assert_eq!(cb.retry_after_secs(), None);
 
         let permit = cb.acquire().expect("Closed must issue Normal permit");
         assert!(matches!(permit, AcquirePermit::Normal { epoch: 0 }));
-        let tr = permit.record_failure(
-            &cb,
-            TripReason::RateLimited429,
-            None,
-            Some("429 hit".to_owned()),
-        );
-        assert_eq!(tr, Transition::Changed(CircuitBreakerStateKind::Open));
-        assert_eq!(current_kind(&cb), CircuitBreakerStateKind::Open);
-        assert_eq!(current_trips(&cb), 1);
+        permit.record_failure(&cb, TripReason::RateLimited429, None);
+        assert_eq!(cb.state_kind(), CircuitBreakerStateKind::Open);
+        assert_eq!(cb.consecutive_trips(), 1);
         assert_eq!(cb.retry_after_secs(), Some(20));
-        assert_eq!(current_last_error(&cb).as_deref(), Some("429 hit"));
 
         assert_eq!(cb.acquire().expect_err("Open rejects calls"), 20);
 
@@ -825,19 +713,17 @@ mod tests {
             .acquire()
             .expect("elapsed cooldown transitions to HalfOpen");
         assert!(matches!(probe, AcquirePermit::Probe(_)));
-        assert_eq!(current_kind(&cb), CircuitBreakerStateKind::HalfOpen);
+        assert_eq!(cb.state_kind(), CircuitBreakerStateKind::HalfOpen);
         assert_eq!(cb.retry_after_secs(), Some(1));
         assert_eq!(
             cb.acquire().expect_err("second caller blocked in HalfOpen"),
             1
         );
 
-        let closed = probe.record_success(&cb);
-        assert_eq!(closed, Transition::Changed(CircuitBreakerStateKind::Closed));
-        assert_eq!(current_kind(&cb), CircuitBreakerStateKind::Closed);
-        assert_eq!(current_trips(&cb), 0);
+        probe.record_success(&cb);
+        assert_eq!(cb.state_kind(), CircuitBreakerStateKind::Closed);
+        assert_eq!(cb.consecutive_trips(), 0);
         assert_eq!(cb.retry_after_secs(), None);
-        assert_eq!(current_last_error(&cb), None);
     }
 
     #[test]
@@ -846,41 +732,33 @@ mod tests {
         let clock_dyn: Arc<dyn Clock> = Arc::<TestClock>::clone(&clock);
         let cb = CircuitBreaker::with_clock(cb_config(10, 40, 50, 2, 0.0), clock_dyn);
 
-        assert_eq!(
-            cb.record_failure(TripReason::RateLimited429, None),
-            Transition::Changed(CircuitBreakerStateKind::Open)
-        );
-        assert_eq!(current_trips(&cb), 1);
+        cb.record_failure(TripReason::RateLimited429, None);
+        assert_eq!(cb.state_kind(), CircuitBreakerStateKind::Open);
+        assert_eq!(cb.consecutive_trips(), 1);
         assert_eq!(cb.retry_after_secs(), Some(10));
 
         // 1st HalfOpen probe fails -> 10 * 2^1 = 20s
         clock.advance(Duration::from_secs(10));
         let p1 = cb.acquire().expect("probe 1");
-        assert_eq!(
-            p1.record_failure(&cb, TripReason::ConsecutiveFailures, None, None),
-            Transition::Changed(CircuitBreakerStateKind::Open)
-        );
-        assert_eq!(current_trips(&cb), 2);
+        p1.record_failure(&cb, TripReason::ConsecutiveFailures, None);
+        assert_eq!(cb.state_kind(), CircuitBreakerStateKind::Open);
+        assert_eq!(cb.consecutive_trips(), 2);
         assert_eq!(cb.retry_after_secs(), Some(20));
 
         // 2nd HalfOpen probe fails -> 10 * 2^2 = 40s
         clock.advance(Duration::from_secs(20));
         let p2 = cb.acquire().expect("probe 2");
-        assert_eq!(
-            p2.record_failure(&cb, TripReason::ConsecutiveFailures, None, None),
-            Transition::Changed(CircuitBreakerStateKind::Open)
-        );
-        assert_eq!(current_trips(&cb), 3);
+        p2.record_failure(&cb, TripReason::ConsecutiveFailures, None);
+        assert_eq!(cb.state_kind(), CircuitBreakerStateKind::Open);
+        assert_eq!(cb.consecutive_trips(), 3);
         assert_eq!(cb.retry_after_secs(), Some(40));
 
         // 3rd HalfOpen probe fails -> 10 * 2^3 = 80s capped at 50s
         clock.advance(Duration::from_secs(40));
         let p3 = cb.acquire().expect("probe 3");
-        assert_eq!(
-            p3.record_failure(&cb, TripReason::RateLimited429, None, None),
-            Transition::Changed(CircuitBreakerStateKind::Open)
-        );
-        assert_eq!(current_trips(&cb), 4);
+        p3.record_failure(&cb, TripReason::RateLimited429, None);
+        assert_eq!(cb.state_kind(), CircuitBreakerStateKind::Open);
+        assert_eq!(cb.consecutive_trips(), 4);
         assert_eq!(cb.retry_after_secs(), Some(50));
     }
 
@@ -890,44 +768,28 @@ mod tests {
         let clock_dyn: Arc<dyn Clock> = Arc::<TestClock>::clone(&clock);
         let cb = CircuitBreaker::with_clock(cb_config(15, 60, 120, 3, 0.0), clock_dyn);
 
-        assert_eq!(
-            cb.record_failure(TripReason::ConsecutiveFailures, None),
-            Transition::Unchanged
-        );
-        assert_eq!(
-            cb.record_failure(TripReason::ConsecutiveFailures, None),
-            Transition::Unchanged
-        );
-        assert_eq!(current_kind(&cb), CircuitBreakerStateKind::Closed);
+        cb.record_failure(TripReason::ConsecutiveFailures, None);
+        cb.record_failure(TripReason::ConsecutiveFailures, None);
+        assert_eq!(cb.state_kind(), CircuitBreakerStateKind::Closed);
 
         // Success in Closed resets consecutive_failures back to 0 without changing state.
         let p = cb.acquire().expect("closed permit");
-        assert_eq!(p.record_success(&cb), Transition::Unchanged);
-        assert_eq!(current_kind(&cb), CircuitBreakerStateKind::Closed);
+        p.record_success(&cb);
+        assert_eq!(cb.state_kind(), CircuitBreakerStateKind::Closed);
 
         // Need a fresh full streak of 3 failures to trip now.
-        assert_eq!(
-            cb.record_failure(TripReason::ConsecutiveFailures, None),
-            Transition::Unchanged
-        );
-        assert_eq!(
-            cb.record_failure(TripReason::ConsecutiveFailures, None),
-            Transition::Unchanged
-        );
-        assert_eq!(current_kind(&cb), CircuitBreakerStateKind::Closed);
-        assert_eq!(
-            cb.record_failure(TripReason::ConsecutiveFailures, None),
-            Transition::Changed(CircuitBreakerStateKind::Open)
-        );
+        cb.record_failure(TripReason::ConsecutiveFailures, None);
+        cb.record_failure(TripReason::ConsecutiveFailures, None);
+        assert_eq!(cb.state_kind(), CircuitBreakerStateKind::Closed);
+        cb.record_failure(TripReason::ConsecutiveFailures, None);
+        assert_eq!(cb.state_kind(), CircuitBreakerStateKind::Open);
         assert_eq!(cb.retry_after_secs(), Some(15));
 
         // failure_threshold == 0 clamps safely to 1.
         let clock_dyn2: Arc<dyn Clock> = Arc::<TestClock>::clone(&clock);
         let cb_zero = CircuitBreaker::with_clock(cb_config(10, 30, 60, 0, 0.0), clock_dyn2);
-        assert_eq!(
-            cb_zero.record_failure(TripReason::ConsecutiveFailures, None),
-            Transition::Changed(CircuitBreakerStateKind::Open)
-        );
+        cb_zero.record_failure(TripReason::ConsecutiveFailures, None);
+        assert_eq!(cb_zero.state_kind(), CircuitBreakerStateKind::Open);
     }
 
     #[test]
@@ -939,32 +801,24 @@ mod tests {
         };
 
         let cb_429 = mk(&clock);
-        assert_eq!(
-            cb_429.record_failure(TripReason::RateLimited429, None),
-            Transition::Changed(CircuitBreakerStateKind::Open)
-        );
+        cb_429.record_failure(TripReason::RateLimited429, None);
+        assert_eq!(cb_429.state_kind(), CircuitBreakerStateKind::Open);
         assert_eq!(cb_429.retry_after_secs(), Some(15));
 
         let cb_403 = mk(&clock);
-        assert_eq!(
-            cb_403.record_failure(TripReason::QuotaForbidden403, None),
-            Transition::Changed(CircuitBreakerStateKind::Open)
-        );
+        cb_403.record_failure(TripReason::QuotaForbidden403, None);
+        assert_eq!(cb_403.state_kind(), CircuitBreakerStateKind::Open);
         assert_eq!(cb_403.retry_after_secs(), Some(15));
 
         let cb_cap = mk(&clock);
-        assert_eq!(
-            cb_cap.record_failure(TripReason::CaptchaDetected, None),
-            Transition::Changed(CircuitBreakerStateKind::Open)
-        );
+        cb_cap.record_failure(TripReason::CaptchaDetected, None);
+        assert_eq!(cb_cap.state_kind(), CircuitBreakerStateKind::Open);
         assert_eq!(cb_cap.retry_after_secs(), Some(90));
 
-        // Explicit failure while already Open escalates cooldown and returns Unchanged.
-        assert_eq!(
-            cb_cap.record_failure(TripReason::CaptchaDetected, None),
-            Transition::Unchanged
-        );
-        assert_eq!(current_trips(&cb_cap), 2);
+        // Explicit failure while already Open escalates cooldown.
+        cb_cap.record_failure(TripReason::CaptchaDetected, None);
+        assert_eq!(cb_cap.state_kind(), CircuitBreakerStateKind::Open);
+        assert_eq!(cb_cap.consecutive_trips(), 2);
         assert_eq!(cb_cap.retry_after_secs(), Some(180));
     }
 
@@ -999,24 +853,26 @@ mod tests {
         let clock_dyn: Arc<dyn Clock> = Arc::<TestClock>::clone(&clock);
         let cb = CircuitBreaker::with_clock(cb_config(10, 30, 60, 3, 0.0), clock_dyn);
 
-        // Clean Closed reset returns Unchanged.
-        assert_eq!(cb.reset(), Transition::Unchanged);
+        // Clean Closed reset stays Closed and bumps epoch so pre-reset permits are ignored.
+        let pre_reset = cb.acquire().expect("closed permit before reset");
+        cb.reset();
+        assert_eq!(cb.state_kind(), CircuitBreakerStateKind::Closed);
+        pre_reset.record_failure(&cb, TripReason::RateLimited429, None);
+        assert_eq!(cb.state_kind(), CircuitBreakerStateKind::Closed);
 
-        // Closed with partial failure streak returns Changed(Closed) on reset.
+        // Closed with partial failure streak resets failure count back to 0.
         cb.record_failure(TripReason::ConsecutiveFailures, None);
-        assert_eq!(
-            cb.reset(),
-            Transition::Changed(CircuitBreakerStateKind::Closed)
-        );
+        cb.record_failure(TripReason::ConsecutiveFailures, None);
+        cb.reset();
+        cb.record_failure(TripReason::ConsecutiveFailures, None);
+        assert_eq!(cb.state_kind(), CircuitBreakerStateKind::Closed);
 
         // Open -> HalfOpen -> acquire stale probe -> reset -> re-open -> HalfOpen -> acquire new probe.
         cb.record_failure(TripReason::RateLimited429, None);
         clock.advance(Duration::from_secs(10));
         let stale_probe = cb.acquire().expect("stale probe");
-        assert_eq!(
-            cb.reset(),
-            Transition::Changed(CircuitBreakerStateKind::Closed)
-        );
+        cb.reset();
+        assert_eq!(cb.state_kind(), CircuitBreakerStateKind::Closed);
 
         cb.record_failure(TripReason::RateLimited429, None);
         clock.advance(Duration::from_secs(10));
@@ -1030,15 +886,14 @@ mod tests {
         );
         assert_eq!(cb.retry_after_secs(), Some(1));
 
-        // Stale probe record_success after reset returns Unchanged.
+        // Stale probe record_success after reset + re-open must NOT close the circuit.
         cb.record_failure(TripReason::RateLimited429, None);
         clock.advance(Duration::from_secs(20));
         let probe_for_stale_ok = cb.acquire().expect("probe before reset");
         cb.reset();
-        assert_eq!(
-            probe_for_stale_ok.record_success(&cb),
-            Transition::Unchanged
-        );
+        cb.record_failure(TripReason::RateLimited429, None);
+        probe_for_stale_ok.record_success(&cb);
+        assert_eq!(cb.state_kind(), CircuitBreakerStateKind::Open);
 
         drop(active_probe);
     }
@@ -1050,14 +905,12 @@ mod tests {
         let cb = CircuitBreaker::with_clock(cb_config(10, 30, 60, 5, 0.0), clock_dyn);
 
         cb.record_failure(TripReason::ConsecutiveFailures, None);
-        assert_eq!(current_kind(&cb), CircuitBreakerStateKind::Closed);
+        assert_eq!(cb.state_kind(), CircuitBreakerStateKind::Closed);
 
         // Lower failure_threshold to 2 while keeping existing 1 failure -> next failure trips!
         cb.update_config(cb_config(25, 60, 100, 2, 0.0));
-        assert_eq!(
-            cb.record_failure(TripReason::ConsecutiveFailures, None),
-            Transition::Changed(CircuitBreakerStateKind::Open)
-        );
+        cb.record_failure(TripReason::ConsecutiveFailures, None);
+        assert_eq!(cb.state_kind(), CircuitBreakerStateKind::Open);
         assert_eq!(cb.retry_after_secs(), Some(25));
     }
 
@@ -1093,14 +946,12 @@ mod tests {
             t.await.expect("join probe waiter");
         }
         assert_eq!(winners.load(Ordering::SeqCst), 1);
-        assert_eq!(current_kind(&cb), CircuitBreakerStateKind::HalfOpen);
+        assert_eq!(cb.state_kind(), CircuitBreakerStateKind::HalfOpen);
         let next_probe = cb
             .acquire()
             .expect("released HalfOpen slot must accept next probe");
-        assert_eq!(
-            next_probe.record_success(&cb),
-            Transition::Changed(CircuitBreakerStateKind::Closed)
-        );
+        next_probe.record_success(&cb);
+        assert_eq!(cb.state_kind(), CircuitBreakerStateKind::Closed);
     }
 
     #[test]
@@ -1174,8 +1025,6 @@ mod tests {
     fn provider_enabled_and_u64_to_f64_lossy_conversions() {
         assert_eq!(ProviderEnabled::from(true), ProviderEnabled::Enabled);
         assert_eq!(ProviderEnabled::from(false), ProviderEnabled::Disabled);
-        assert!(ProviderEnabled::Enabled.as_flag());
-        assert!(!ProviderEnabled::Disabled.as_flag());
 
         assert!((u64_to_f64_lossy(0) - 0.0).abs() < f64::EPSILON);
         assert!((u64_to_f64_lossy(42) - 42.0).abs() < f64::EPSILON);

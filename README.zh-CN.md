@@ -367,7 +367,7 @@ cargo fmt --check
 cargo check --workspace
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-# 运行全工作区单元测试、CLI 测试与端到端测试（781 项）
+# 运行全工作区单元测试、CLI 测试与端到端测试（794 项）
 cargo test --workspace
 
 # 生成全工作区文档（无警告）

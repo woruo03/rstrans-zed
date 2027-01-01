@@ -44,9 +44,6 @@ impl TranslateMode {
 
 /// Dyn-safe trait implemented by each translation backend adapter.
 pub trait TranslationProvider: Send + Sync + fmt::Debug {
-    /// Unique configured instance ID.
-    fn id(&self) -> &str;
-
     /// Backend protocol type.
     fn provider_type(&self) -> ProviderType;
 
@@ -175,8 +172,13 @@ pub fn build_provider(
         ProviderType::Google2 => {
             let base = resolve_endpoint(cfg, google2::DEFAULT_BASE_URL);
             let api_key = resolve_optional_api_key(cfg);
-            let provider =
-                google2::Google2Provider::new(cfg.id.clone(), &base, api_key, proxy, timeout_ms)?;
+            let provider = google2::Google2Provider::new(
+                cfg.id.clone(),
+                &base,
+                api_key.as_deref(),
+                proxy,
+                timeout_ms,
+            )?;
             Ok(Arc::new(provider))
         }
         ProviderType::Google => {
@@ -277,6 +279,21 @@ pub(crate) fn push_form_component(out: &mut String, input: &str) {
             }
         }
     }
+}
+
+/// Build a validated, sensitivity-marked HTTP header value for a provider API key.
+pub(crate) fn sensitive_header_value(
+    provider_id: &str,
+    kind: &str,
+    raw: &str,
+) -> Result<reqwest::header::HeaderValue, EngineError> {
+    let mut value = reqwest::header::HeaderValue::from_str(raw).map_err(|_| {
+        EngineError::Config(format!(
+            "provider '{provider_id}' ({kind}) API key contains invalid HTTP header characters"
+        ))
+    })?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 /// Resolve optional API key from `cfg.api_key` or the environment variable in `cfg.api_key_env`.

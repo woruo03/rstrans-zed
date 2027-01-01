@@ -22,7 +22,7 @@ use crate::error::EngineError;
 use crate::protect::ProtectionStyle;
 use crate::providers::{
     TranslateMode, TranslationProvider, build_http_client_for_url, detect_captcha_html,
-    ensure_non_empty_translations, push_form_component, send_checked_text,
+    ensure_non_empty_translations, normalize_source_lang, push_form_component, send_checked_text,
     send_checked_text_with_url, truncate_body,
 };
 use crate::store::BoxFuture;
@@ -244,6 +244,7 @@ impl BingProvider {
             cancel,
             |cached| cached.token != stale_token && Instant::now() < cached.expires_at,
             async {
+                tracing::debug!(provider = %self.id, "bing web 401; refreshing translator tokens");
                 Ok(Arc::new(
                     self.fetch_web_auth_locked(translator_url, cancel).await?,
                 ))
@@ -300,13 +301,12 @@ impl BingProvider {
         let iid_param = format!("{}.{call_idx}", auth.iid);
         let referer = format!("{}/translator", auth.origin);
 
-        let trimmed_src = source_lang.trim();
-        let from_lang: Cow<'_, str> =
-            if trimmed_src.is_empty() || trimmed_src.eq_ignore_ascii_case("auto") {
-                Cow::Borrowed("auto-detect")
-            } else {
-                normalize_bing_lang(trimmed_src)
-            };
+        let norm_src = normalize_source_lang(source_lang);
+        let from_lang: Cow<'_, str> = if norm_src == "auto" {
+            Cow::Borrowed("auto-detect")
+        } else {
+            normalize_bing_lang(norm_src)
+        };
         let to_lang = normalize_bing_lang(target_lang);
 
         let form_body = encode_form_urlencoded(&[
@@ -366,7 +366,10 @@ impl BingProvider {
             jwt_cache,
             cancel,
             |c| c.token.as_ref() != stale_token && Instant::now() < c.expires_at,
-            self.fetch_jwt_locked(auth_url, cancel),
+            async {
+                tracing::debug!(provider = %self.id, "bing edge 401; refreshing JWT");
+                self.fetch_jwt_locked(auth_url, cancel).await
+            },
         )
         .await?;
         Ok(cached.token)
@@ -406,9 +409,8 @@ impl BingProvider {
         let body_items: Vec<BingItem<'_>> = items.iter().map(|&text| BingItem { text }).collect();
 
         let normalized_target = normalize_bing_lang(target_lang);
-        let trimmed_src = source_lang.trim();
-        let normalized_src = (!trimmed_src.is_empty() && !trimmed_src.eq_ignore_ascii_case("auto"))
-            .then(|| normalize_bing_lang(trimmed_src));
+        let norm_src = normalize_source_lang(source_lang);
+        let normalized_src = (norm_src != "auto").then(|| normalize_bing_lang(norm_src));
         let mut query = vec![
             ("api-version", "3.0"),
             ("to", normalized_target.as_ref()),
@@ -431,10 +433,6 @@ impl BingProvider {
 }
 
 impl TranslationProvider for BingProvider {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
     fn provider_type(&self) -> ProviderType {
         ProviderType::Bing
     }

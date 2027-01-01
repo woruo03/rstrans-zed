@@ -25,7 +25,6 @@ pub(crate) fn mock_openai_config(base_url: String) -> ZedConfig {
         }],
         ..ZedConfig::default()
     };
-    cfg.languages.target = "zh-CN".to_owned();
     cfg.hover.enabled = true;
     cfg.browse.mode = BrowseMode::Both;
     cfg
